@@ -10,15 +10,53 @@
  * failed session.
  */
 import assert from "node:assert/strict";
-import { mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
+import { WorkspaceService } from "./services.js";
 import { Store } from "./store.js";
 
 function tempDir(): string {
   return mkdtempSync(join(tmpdir(), "af-store-"));
 }
+
+test("local workspace writes preserve retired native-state data only on disk", async () => {
+  const dir = tempDir();
+  try {
+    const file = join(dir, "db.json");
+    const nativeStates = [{ id: "ns_legacy", path: join(dir, "retired"), extra: { flags: [null, true] } }];
+    const original = JSON.stringify({ workspaces: [], nativeStates });
+    writeFileSync(file, original);
+
+    const store = await Store.open(dir);
+    assert.equal(readFileSync(file, "utf8"), original, "opening must not rewrite the file");
+    assert.equal(Object.hasOwn(store.snapshot(), "nativeStates"), false);
+    const workspace = await new WorkspaceService(store).create({ name: "Local", type: "local", path: join(dir, "local") });
+
+    const saved = JSON.parse(readFileSync(file, "utf8"));
+    assert.deepEqual(saved.nativeStates, nativeStates);
+    const reopened = await Store.open(dir);
+    const local = new WorkspaceService(reopened).requireUsable(workspace.id);
+    assert.equal(local.type, "local");
+    assert.equal(local.path, join(dir, "local"));
+    assert.equal(local.status, "ready");
+    assert.equal(Object.hasOwn(reopened.snapshot(), "nativeStates"), false);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("writes to a new store do not create retired native-state data", async () => {
+  const dir = tempDir();
+  try {
+    const store = await Store.open(dir);
+    await new WorkspaceService(store).create({ name: "Local", type: "local", path: join(dir, "local") });
+    assert.equal(Object.hasOwn(JSON.parse(readFileSync(store.file, "utf8")), "nativeStates"), false);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
 
 test("two Stores on one directory flush concurrently without clobbering each other", async () => {
   const dir = tempDir();

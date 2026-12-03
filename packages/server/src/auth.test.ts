@@ -401,6 +401,8 @@ describe("workspace lock compatibility", () => {
 test("historical container-era records stay readable but never execute or open a retired workspace", async (t) => {
   const dataDir = mkdtempSync(join(tmpdir(), "af-retired-container-"));
   const volumePath = join(dataDir, "old-volume");
+  const nativePath = join(dataDir, "old-state");
+  const nativeStates = [{ id: "ns_old", path: nativePath }];
   const staticDir = join(dataDir, "web");
   for (const dir of [volumePath, staticDir]) mkdirSync(dir);
   writeFileSync(join(staticDir, "index.html"), "<title>App shell</title>");
@@ -436,14 +438,14 @@ test("historical container-era records stay readable but never execute or open a
   };
   writeFileSync(join(dataDir, "db.json"), JSON.stringify({
     runtimes: [docker, pi, host], workspaces: [volume, board], tasks: [task], runs: [run],
-    kanbanCards: [card], kanbanSessions: [session],
+    kanbanCards: [card], kanbanSessions: [session], nativeStates,
   }));
   const legacyConfig = JSON.stringify({ docker: { defaultImage: "old:latest" }, providers: [] });
   writeFileSync(join(dataDir, "config.json"), legacyConfig);
 
   const accesses: string[] = [];
   function track(operation: string, path: unknown): void {
-    if (typeof path === "string" && [volumePath].some((dir) => path === dir || path.startsWith(`${dir}/`))) {
+    if (typeof path === "string" && [volumePath, nativePath].some((dir) => path === dir || path.startsWith(`${dir}/`))) {
       accesses.push(`${operation}: ${path}`);
     }
   }
@@ -489,6 +491,9 @@ test("historical container-era records stay readable but never execute or open a
     assert.deepEqual(await get(`/api/runtimes/${pi.id}`), pi);
     assert.deepEqual(await get(`/api/workspaces/${volume.id}`), volume);
     assert.deepEqual(await get(`/api/runs/${run.id}`), run);
+    assert.equal((await request("GET", "/api/native-states")).status, 404);
+    assert.equal((await request("GET", `/api/native-states/${nativeStates[0].id}`)).status, 404);
+    assert.equal(Object.hasOwn((await get("/api/dashboard")).counts, "nativeStates"), false);
     const selectable = await get("/api/runtimes?usableInTask=true") as Array<{ id: string }>;
     assert.ok(selectable.some(({ id }) => id === host.id));
     for (const runtime of [docker, pi]) {
@@ -527,7 +532,8 @@ test("historical container-era records stay readable but never execute or open a
     const local = await request("POST", "/api/workspaces", { name: "New local directory", type: "local", path: join(dataDir, "new-local") });
     assert.equal(local.status, 201, "creating a local directory still works without probing legacy paths");
     assert.deepEqual(await get(`/api/workspaces/${volume.id}`), volume, "no workspace updates landed");
-    assert.deepEqual(accesses, [], "history endpoints and refused operations must not touch the retired volume path");
+    assert.deepEqual(JSON.parse(readFileSync(join(dataDir, "db.json"), "utf8")).nativeStates, nativeStates);
+    assert.deepEqual(accesses, [], "history reads and local writes must not touch retired volume or native-state paths");
   } finally {
     t.mock.restoreAll();
     syncBuiltinESMExports();

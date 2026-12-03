@@ -110,6 +110,8 @@ export function emptyDatabase(): Database {
  */
 export class Store {
   private db: Database = emptyDatabase();
+  /** Opaque legacy JSON kept out of the database model and carried only into disk writes. */
+  #retiredNativeStates: unknown;
   private seq = 1;
   private dirty = false;
   private saving: Promise<void> = Promise.resolve();
@@ -140,17 +142,13 @@ export class Store {
          * eventShards index.
          */
         events?: unknown;
-        /**
-         * Container-era native-state records: dropped on load. The harness
-         * state directory they describe lived inside a container, so there is
-         * nothing here to attach to; the files themselves are never touched.
-         */
         nativeStates?: unknown;
       };
       delete parsed.sessions;
       delete parsed.events;
-      delete parsed.nativeStates;
-      this.db = { ...emptyDatabase(), ...parsed };
+      const { nativeStates, ...data } = parsed;
+      this.#retiredNativeStates = nativeStates;
+      this.db = { ...emptyDatabase(), ...data };
       if (!Array.isArray(this.db.providers)) this.db.providers = [];
       if (!Array.isArray(this.db.models)) this.db.models = [];
       if (!Array.isArray(this.db.runtimes)) this.db.runtimes = [];
@@ -213,7 +211,10 @@ export class Store {
     this.dirty = false;
     await mkdir(dirname(this.file), { recursive: true });
     const tmp = `${this.file}.${randomUUID()}.tmp`;
-    await writeFile(tmp, JSON.stringify(this.db, null, 2), "utf8");
+    const data = this.#retiredNativeStates === undefined
+      ? this.db
+      : { ...this.db, nativeStates: this.#retiredNativeStates };
+    await writeFile(tmp, JSON.stringify(data, null, 2), "utf8");
     await rename(tmp, this.file);
   }
 
@@ -370,6 +371,7 @@ export class Store {
   /** Wipe everything (used by tests / `af reset`). */
   async reset(): Promise<void> {
     this.db = emptyDatabase();
+    this.#retiredNativeStates = undefined;
     this.seq = 1;
     await this.persist();
     await rm(this.file, { force: true });

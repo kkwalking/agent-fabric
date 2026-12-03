@@ -430,7 +430,7 @@ AgentFabric 只有一种执行形态：**Workspace 是本机上的一个目录�
 
 * **执行边界**：只支持「本机」。任何声明容器化执行的新配置都会被拒绝：`kind: "docker"`、`containerized`、`executionBackend`、`image`、`command`、`resourceLimits`、`networkPolicy`、`filesystemPolicy` 以及 `config` 下的 `mountPath` / `nativeStateMountPath` / `containerCommand` 一律不被接受。`af runtimes add` 只接受受支持的 `--kind`，没有 `--host` / `--isolated` / `--image` / `--command`。`af run` 不接受 `--lifecycle` / `--idle-timeout`。
 * **历史记录**：容器时代留下的 Runtime 记录（`kind: "docker"`、`containerized: true` 或非 host 的 `executionBackend`）仍可通过 `GET /api/runtimes` / `af runtimes list --json` 查看，但**不会**出现在任务可选列表，也不能被启用、编辑或删除；尝试执行返回 `runtime-unavailable`。本机即使装有同种 Harness，也不会自动切到本地执行。
-* **旧数据**：旧 `type: "volume"` Workspace 可查看但不可执行（`workspace-unavailable`）；旧容器 Native State 记录在加载时被丢弃，磁盘上的文件原地保留，AgentFabric 不读取、不挂载、不删除、也不迁移。历史 Task / Run 仍可查看，但原容器会话不能在本机 Resume。继续工作请选择受支持的本地 Runtime 和本机工作区，以 Handoff 开新会话。
+* **旧数据**：旧 `type: "volume"` Workspace 可查看但不可执行（`workspace-unavailable`）；旧容器 Native State 记录仅作为原样 JSON 保留在 `db.json`，普通写回不会移除它们，新库不创建该字段。这些记录不通过 API 暴露，也不参与执行；AgentFabric 不访问它们指向的状态文件，不挂载、不删除，也不迁移。历史 Task / Run 仍可查看，但原容器会话不能在本机 Resume。继续工作请选择受支持的本地 Runtime 和本机工作区，以 Handoff 开新会话。
 * **范围**：移除的是 AgentFabric 自身的容器执行能力，不限制用户在项目或本地 Harness 中自行使用 Docker。
 
 ### Workspace
