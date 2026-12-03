@@ -215,30 +215,6 @@ function writeFixture(dir) {
   const db = {
     providers: [], models: [], runtimes: [], secrets: [], profiles: [],
     sources: [],
-    // One credential and one project, so the two deletes that ask for
-    // confirmation have a row to act on. Without them the check below finds no
-    // button and can only report that it checked nothing.
-    sourceCredentials: [
-      {
-        id: "cred_verify",
-        name: "verify-credential",
-        type: "https-token",
-        host: "example.invalid",
-        username: "verify",
-        createdAt: now,
-        updatedAt: now,
-      },
-    ],
-    projects: [
-      {
-        id: "proj_verify",
-        name: "verify-project",
-        source: { type: "directory", path: "/tmp/af-verify-project", defaultBranch: "main" },
-        createdAt: now,
-        updatedAt: now,
-      },
-    ],
-    workspaceLocks: [],
     runs: [], eventShards: [], artifacts: [], handoffs: [],
     runtimeSessions: [], nativeStates: [], kanbanSessions: [],
     config: {},
@@ -1495,11 +1471,12 @@ try {
        history.pushState({}, "", "/settings/docker");
        window.dispatchEvent(new PopStateEvent("popstate"));
        await new Promise((r) => setTimeout(r, 2200));
-       const probe = await (await fetch("/api/settings/file")).status;
-       const status = document.querySelector('[role=status]');
+       const status = document.querySelector('.settings-page [role=status]');
        const text = status?.innerText ?? "";
+       const page = status?.closest(".settings-page");
        const out = {
          panel: Boolean(document.querySelector(".settings-overlay")),
+         readOnly: Boolean(page && !page.querySelector("input, .settings-save-row")),
          text: text.slice(0, 160),
          // One of the four states must be named; a blank or generic line would
          // leave the user where they started.
@@ -1523,6 +1500,7 @@ try {
   );
   check(dockerUi.panel === true && dockerUi.namesState === true, `the Docker section reports a real state (${JSON.stringify(dockerUi.text.slice(0, 80))})`);
   check(dockerUi.hasRecheck === true && dockerUi.reprobed === true, "Re-check actually probes the daemon again");
+  check(dockerUi.readOnly, "the Docker diagnostics page has no configuration fields or Save button");
 
   // 5h. Empty data: the very first screen of a fresh install.
   //     Skipped in fixture mode, where the data exists by construction.
@@ -1545,7 +1523,7 @@ try {
              .filter((t) => t.startsWith("Error:")),
          };
          // Every other page must also open clean on an empty install.
-         const pages = ["/runs", "/projects", "/runtimes", "/sessions", "/handoffs", "/usage", "/kanban", "/trash"];
+         const pages = ["/runs", "/runtimes", "/sessions", "/handoffs", "/usage", "/kanban", "/trash"];
          out.pageErrors = [];
          for (const p of pages) {
            history.pushState({}, "", p);
@@ -1703,7 +1681,7 @@ try {
   check(more.items.length >= 6, `rail menu lists ${more.items.length} entries: ${more.items.join(", ")}`);
   check(more.onScreen, "the rail menu is fully on screen");
 
-  // 7. Settings opens with its sections, and credentials live there.
+  // 7. Settings opens with the supported sections.
   const settings = await evaluate(
     cdp,
     `(async () => {
@@ -1720,7 +1698,6 @@ try {
        }
        const trashTitle = document.querySelector(".settings-page-title")?.textContent?.trim() ?? null;
        const trashRows = document.querySelectorAll(".settings-body .task-item").length;
-       // The credentials page is a settings section now; visit it by URL.
        history.pushState({}, "", "/settings/credentials");
        window.dispatchEvent(new PopStateEvent("popstate"));
        await new Promise((r) => setTimeout(r, 1000));
@@ -1737,6 +1714,10 @@ try {
   );
   check(settings.panel, `settings panel opens with ${settings.sections.length} sections: ${settings.sections.join(", ")}`);
   check(!settings.sections.some((s) => /凭据|credential/i.test(s)), `source credentials are gone from settings (${settings.sections.join(", ")})`);
+  check(
+    !settings.sections.some((s) => /^(自动重试|Automatic retry)$/i.test(s)),
+    `Settings omits the automatic retry section (${settings.sections.join(", ")})`
+  );
   check(
     settings.trashNav && /回收站|Trash/i.test(settings.trashTitle ?? ""),
     `Trash opens inside Settings (${JSON.stringify(settings.trashTitle)})`
@@ -1832,7 +1813,6 @@ try {
     ["/runs", "Runs"],
     ["/usage", "Usage"],
     ["/handoffs", "Handoffs"],
-    ["/projects", "Projects"],
     ["/runtimes", "Runtimes"],
     ["/sessions", "Native sessions"],
     ["/trash", "Deleted tasks"],
@@ -2116,13 +2096,14 @@ try {
        if (out.opened) {
          // Three well-spaced stops across the panel, rather than a burst that
          // lands in the first page's mount.
-         for (const id of ["proxy", "harness", "retry"]) {
+         for (const id of ["proxy", "harness", "docker"]) {
            history.pushState({}, "", "/settings/" + id);
            window.dispatchEvent(new PopStateEvent("popstate"));
            await new Promise((r) => setTimeout(r, 1100));
            const header = document.querySelector(".settings-header");
          out.sections.push({
            id,
+           title: document.querySelector(".settings-page-title")?.textContent?.trim() ?? "",
            inHeader: Boolean(header?.querySelector(".settings-file-state")),
            inBody: document.querySelectorAll(".settings-body .settings-file-state, .settings-body .settings-filecard").length,
            path: header?.querySelector(".settings-file-path")?.textContent?.trim() ?? "",
@@ -2136,7 +2117,9 @@ try {
   check(
     settingsFile.opened === true &&
       (settingsFile.sections ?? []).length >= 3 &&
-      settingsFile.sections.every((s) => s.inHeader && s.inBody === 0 && s.path.length > 0 && s.label.length > 0),
+      settingsFile.sections.every((s) => s.inHeader && s.inBody === 0 && s.path.length > 0 && s.label.length > 0) &&
+      new Set((settingsFile.sections ?? []).map((s) => s.title)).size === (settingsFile.sections ?? []).length &&
+      (settingsFile.sections ?? []).every((s) => s.title.length > 0),
     `every settings page carries the file status once, in the header (${(settingsFile.sections ?? [])
       .map((s) => `${s.id}:${s.inHeader ? "header" : "missing"}${s.inBody ? `+${s.inBody}dup` : ""}`)
       .join(" ")})`
@@ -3437,58 +3420,6 @@ try {
   check(confirmOps.native === 0, `no native window.confirm is used (${confirmOps.native} call(s))`);
   check(confirmOps.cleared === true, "cancelling the confirmation closes it and deletes nothing");
 
-  // FIXTURE-DATA ONLY (9d2 - needs the seeded project and credential)
-  if (!emptyMode) {
-  // 9d2. The two deletes that were missed by hand. Both destroy something that
-  //      cannot be reconstructed — the Project is the only description of where
-  //      the code comes from, and a credential's secret is never returned by the
-  //      API again — so both must open the in-app confirmation before deleting.
-  //
-  //      Each is checked where it actually lives: the Projects list row, and the
-  //      credential table inside the settings panel.
-  const guardedDeletes = await evaluate(
-    cdp,
-    `(async () => {
-       const process__DEBUG__ = false;
-       const openDeleteConfirm = async (path, match) => {
-         history.pushState({}, "", path);
-         window.dispatchEvent(new PopStateEvent("popstate"));
-         await new Promise((r) => setTimeout(r, 1800));
-         const btn = [...document.querySelectorAll("main button, .settings-body button")]
-           .filter((b) => b.className.split(/\s+/).indexOf("danger") !== -1)
-           .find((b) => match.test(b.textContent));
-         if (!btn) return "no delete button on " + path;
-         const before = document.querySelectorAll(".modal, [role=dialog]").length;
-         if (process__DEBUG__) console.log("clicking", btn.textContent.trim(), "cls=" + btn.className, "modals-before=" + before);
-         btn.click();
-         await new Promise((r) => setTimeout(r, 700));
-         const opened = document.querySelectorAll(".modal, [role=dialog]").length > before;
-         for (const m of document.querySelectorAll(".modal, [role=dialog]")) {
-           const cancel = [...m.querySelectorAll("button")].find((b) => /cancel/i.test(b.textContent));
-           if (cancel) cancel.click();
-         }
-         await new Promise((r) => setTimeout(r, 300));
-         return opened ? null : "no confirmation for " + btn.textContent.trim() + " on " + path;
-       };
-       const out = [];
-       // A Project's delete lives on its detail page (the list row navigates
-       // there); the credential table is a settings section, which renders
-       // inside the panel rather than in <main>.
-       for (const [path, match] of []) { // Project and source-credential deletes were removed with the Project entity
-      void path; void match;
-         const problem = await openDeleteConfirm(path, match);
-         if (problem) out.push(problem);
-       }
-       return out;
-     })()`
-  );
-  check(
-    Array.isArray(guardedDeletes) && guardedDeletes.length === 0,
-    `no Project or credential delete is left to confirm (${Array.isArray(guardedDeletes) ? guardedDeletes.join("; ") || "none" : String(guardedDeletes)})`
-  );
-
-  }
-
   // 9e. Guidance must point at places that exist. The rail dropped the
   //     Workspaces and LLM pages, so a hint that still says "go to the
   //     Workspaces page" sends the user nowhere.
@@ -3497,7 +3428,7 @@ try {
     `(async () => {
        const stale = ["Workspaces 页面", "Runtimes 页面", "LLM 页面", "Proxy 页面", "Dashboard"];
        // Every reachable page, plus the task composer, is rendered text.
-       const pages = ["/tasks", "/new", "/projects", "/runtimes", "/sessions", "/handoffs", "/runs", "/usage", "/kanban"];
+       const pages = ["/tasks", "/new", "/runtimes", "/sessions", "/handoffs", "/runs", "/usage", "/kanban"];
        const found = [];
        for (const p of pages) {
          history.pushState({}, "", p);
@@ -3582,12 +3513,16 @@ try {
          return originalFetch(input, init);
        };
        try {
-         history.pushState({}, "", "/settings/retry");
+         history.pushState({}, "", "/settings/harness");
          window.dispatchEvent(new PopStateEvent("popstate"));
          await new Promise((r) => setTimeout(r, 1400));
-         const toggle = document.querySelector(".settings-page .settings-switch input");
-         // Make the page dirty: the save button only exists to save a change.
-         toggle?.click();
+         const input = document.querySelector('.settings-page input[placeholder="opencode"]');
+         const initialValue = input?.value;
+         const setValue = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, "value").set;
+         if (input) {
+           setValue.call(input, initialValue + "-verify-save");
+           input.dispatchEvent(new Event("input", { bubbles: true }));
+         }
          await new Promise((r) => setTimeout(r, 500));
          const saveBtn = [...document.querySelectorAll(".settings-page .settings-save-row button")]
            .find((b) => b.classList.contains("btn-primary"));
@@ -3600,8 +3535,10 @@ try {
            bannerText: (banner?.textContent ?? "").trim(),
            role: banner?.getAttribute("role") ?? null,
          };
-         // Put the toggle back so the run leaves no dirty state behind.
-         toggle?.click();
+         if (input) {
+           setValue.call(input, initialValue);
+           input.dispatchEvent(new Event("input", { bubbles: true }));
+         }
          return out;
        } finally {
          window.fetch = originalFetch;

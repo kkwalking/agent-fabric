@@ -23,7 +23,6 @@ import {
   HandoffService,
   RuntimeSessionService,
   NativeStateService,
-  WorkspaceLockService,
   seedDefaults,
   effectiveCapabilities,
   runtimeIsolation,
@@ -44,6 +43,7 @@ import {
   type ContinueTaskInput,
   type Run,
   type Task,
+  type WorkspaceLock,
   KanbanService,
 } from "@agentfabric/core";
 import { authorized as delegationAuthorized, loadDelegation } from "./delegation.js";
@@ -177,6 +177,20 @@ function staticDirCandidate(configured: string): string | undefined {
 const LOOPBACK_ORIGIN = /^http:\/\/(?:localhost|127\.0\.0\.1)(?::\d+)?$/;
 
 /**
+ * Keys an older build wrote that this build removed. A file still carrying
+ * them is accepted so the rest of the document can be applied; they are
+ * ignored and never written back. Any other unknown key is still refused.
+ */
+const DEPRECATED_CONFIG_KEYS = new Set(["docker", "autoRetry"]);
+
+/** Drops the removed keys so the rest of the document is what gets applied. */
+function withoutDeprecatedConfigKeys(config: AppConfig): AppConfig {
+  const copy = { ...(config as Record<string, unknown>) };
+  for (const key of DEPRECATED_CONFIG_KEYS) delete copy[key];
+  return copy as AppConfig;
+}
+
+/**
  * Keys in a hand-edited config file that this build does not know.
  *
  * A misspelled key would otherwise be stored and silently do nothing (the
@@ -187,7 +201,7 @@ const LOOPBACK_ORIGIN = /^http:\/\/(?:localhost|127\.0\.0\.1)(?::\d+)?$/;
 function unknownConfigKeys(config: AppConfig): string[] {
   const known = Object.keys(CONFIG_SCHEMA.properties);
   return Object.keys(config as Record<string, unknown>)
-    .filter((key) => !known.includes(key))
+    .filter((key) => !known.includes(key) && !DEPRECATED_CONFIG_KEYS.has(key))
     .sort();
 }
 
@@ -484,7 +498,6 @@ export async function createServer(options: ServerOptions): Promise<ServerHandle
   const handoffs = new HandoffService(store);
   const runtimeSessions = new RuntimeSessionService(store);
   const nativeStates = new NativeStateService(store);
-  const workspaceLocks = new WorkspaceLockService(store);
   const runs = new RunService(store, bus, registry, createDockerContainerOps(), undefined, {
     codex: codexThreadSource,
     "claude-code": claudeCodeThreadSource,
@@ -1153,8 +1166,11 @@ export async function createServer(options: ServerOptions): Promise<ServerHandle
     }
   });
 
-  // Workspace locks currently held (one writer per managed workspace, §36).
-  app.get("/api/workspace-locks", (_req, res) => ok(res, workspaceLocks.list()));
+  // Read-only compatibility for the Workspace lock list. This build no
+  // longer acquires or releases locks, but an older database can still hold
+  // them and external monitors may still poll the endpoint, so the records
+  // are returned exactly as stored.
+  app.get("/api/workspace-locks", (_req, res) => ok(res, store.list<WorkspaceLock>("workspaceLocks")));
 
   // Task Thread read model (v5 §24/§35): an aggregate of everything the
   // thread page renders — task, workspace, and per-run events, artifacts
@@ -1739,30 +1755,31 @@ export async function createServer(options: ServerOptions): Promise<ServerHandle
       if (unknown.length > 0) {
         return fail(res, new Error(`Unknown configuration key(s): ${unknown.join(", ")}`), 400);
       }
+      const config = withoutDeprecatedConfigKeys(file.parsed);
       if (file.revision === appliedConfig.revision) {
         return ok(res, { ok: true, applied: false, restarted: false, path: configFile });
       }
       let changed: string[] = [];
       try {
         const before = store.config();
-        await store.updateConfig(file.parsed);
+        await store.updateConfig(config);
         const at = new Date().toISOString();
         appliedConfig = { revision: file.revision, at };
         // A hand-edited provider list takes effect with the rest of the file:
         // the projection is rebuilt from the document just applied.
-        if (file.parsed.providers) {
-          const { providers: projected, models: projectedModels } = projectConfigProviders(file.parsed.providers);
+        if (config.providers) {
+          const { providers: projected, models: projectedModels } = projectConfigProviders(config.providers);
           store.replaceCollection("providers", projected);
           store.replaceCollection("models", projectedModels);
         }
-        changed = changedConfigKeys(before, file.parsed);
+        changed = changedConfigKeys(before, config);
         recordSettingsChange("file", changed, at);
         // A hand-edited `codex.bin` (and the rest) reaches the adapters here, on
         // a host that cannot restart itself: the environment copy and the kept
         // detection answers are both redone. A host that *can* restart does the
         // same in the fresh process's boot.
         if (options.restart === undefined) {
-          for (const line of applyConfiguredHarnessBins(file.parsed)) {
+          for (const line of applyConfiguredHarnessBins(config)) {
             console.log(`[agent-fabric] harness CLI from the config file: ${line}`);
           }
           forgetDetection();

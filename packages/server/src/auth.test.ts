@@ -284,6 +284,107 @@ describe("config round-trip", () => {
     const after = await get();
     assert.equal(after.notifications.urlSet, true);
   });
+
+  test("removed docker/autoRetry keys do not block applying the rest of an old file", async () => {
+    writeFileSync(
+      join(running.dataDir, "config.json"),
+      `${JSON.stringify(
+        {
+          $schema: "/api/settings/schema",
+          docker: { socket: "/var/run/docker.sock", defaultImage: "old:latest" },
+          autoRetry: { enabled: true, maxAttempts: 2 },
+          notifications: { enabled: true, url: "https://example.test/legacy-hook", timeoutMs: 2500 },
+        },
+        null,
+        2
+      )}\n`
+    );
+    const res = await fetch(`${running.base}/api/settings/apply`, {
+      method: "POST",
+      headers: bearer(running.token),
+    });
+    assert.equal(res.status, 200);
+    assert.deepEqual(await res.json(), {
+      ok: true,
+      applied: true,
+      restarted: false,
+      path: join(running.dataDir, "config.json"),
+    });
+
+    const config = await get();
+    assert.equal(config.notifications.urlSet, true, "the valid part of the file was applied");
+    assert.equal(config.notifications.timeoutMs, 2500);
+
+    // Ignored means not stored: the removed keys do not come back through the
+    // config read, while the file itself is left exactly as the user wrote it.
+    const db = JSON.parse(readFileSync(join(running.dataDir, "db.json"), "utf8")) as {
+      config?: Record<string, unknown>;
+    };
+    assert.equal("docker" in (db.config ?? {}), false);
+    assert.equal("autoRetry" in (db.config ?? {}), false);
+    const onDisk = JSON.parse(readFileSync(join(running.dataDir, "config.json"), "utf8")) as Record<string, unknown>;
+    assert.ok("docker" in onDisk, "the user's file is not migrated or rewritten");
+    assert.ok("autoRetry" in onDisk);
+  });
+
+  test("any other unknown config key is still refused by apply and validate", async () => {
+    writeFileSync(
+      join(running.dataDir, "config.json"),
+      `${JSON.stringify(
+        {
+          $schema: "/api/settings/schema",
+          autoRetrey: { enabled: true },
+          notifications: { enabled: true, url: "https://example.test/typo" },
+        },
+        null,
+        2
+      )}\n`
+    );
+
+    const validate = (await (
+      await fetch(`${running.base}/api/settings/validate`, { headers: bearer(running.token) })
+    ).json()) as { ok: boolean; unknownKeys: string[] };
+    assert.equal(validate.ok, false);
+    assert.deepEqual(validate.unknownKeys, ["autoRetrey"]);
+
+    const res = await fetch(`${running.base}/api/settings/apply`, {
+      method: "POST",
+      headers: bearer(running.token),
+    });
+    assert.equal(res.status, 400);
+    assert.match(((await res.json()) as { error?: string }).error ?? "", /Unknown configuration key\(s\): autoRetrey/);
+  });
+});
+
+describe("workspace lock compatibility", () => {
+  test("GET /api/workspace-locks returns records written by an older build", async () => {
+    const dataDir = mkdtempSync(join(tmpdir(), "af-locks-"));
+    const lock = {
+      id: "wslock_old",
+      workspaceId: "ws_old",
+      taskId: "task_old",
+      runId: "run_old",
+      acquiredAt: "2026-01-01T00:00:00.000Z",
+    };
+    writeFileSync(join(dataDir, "db.json"), JSON.stringify({ workspaceLocks: [lock] }));
+    const app = await createApp({ dataDir });
+    const server = await new Promise<Server>((resolve) => {
+      const s = app.listen(0, "127.0.0.1", () => resolve(s));
+    });
+    const { port } = server.address() as AddressInfo;
+    const token = readFileSync(tokenPath(dataDir), "utf8").trim();
+    try {
+      const res = await fetch(`http://127.0.0.1:${port}/api/workspace-locks`, { headers: bearer(token) });
+      assert.equal(res.status, 200);
+      assert.deepEqual(await res.json(), [lock], "stored records are returned as-is, not replaced with an empty list");
+
+      const unauth = await fetch(`http://127.0.0.1:${port}/api/workspace-locks`);
+      assert.equal(unauth.status, 401, "the read keeps the normal API authentication");
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+      rmSync(dataDir, { recursive: true, force: true });
+    }
+  });
 });
 
 describe("token storage", () => {

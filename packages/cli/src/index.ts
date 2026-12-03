@@ -47,19 +47,6 @@ function splitCommand(command: string): string[] {
   return words;
 }
 
-/**
- * The `validation` field for a project create/update body (v12 §3.2). Only
- * sent when `--validation-prompt` was given: an empty prompt is a config
- * error, and omitting the field means "no validation" (or, on update, "leave
- * the current config alone").
- */
-function validationBody(opts: Record<string, unknown>): Record<string, unknown> {
-  const prompt = typeof opts.validationPrompt === "string" ? opts.validationPrompt.trim() : "";
-  if (!prompt) return {};
-  const maxAttempts = opts.validationMaxAttempts ? Number(opts.validationMaxAttempts) : undefined;
-  return { validation: { prompt, ...(maxAttempts !== undefined ? { maxAttempts } : {}) } };
-}
-
 /** Global flags, mirrored onto subcommands further down. */
 const GLOBAL_FLAGS = ["--api <url>", "--json", "--token <t>"];
 
@@ -73,11 +60,6 @@ function buildProgram(): Command {
     .option("--json", "output raw JSON")
     .option("--token <t>", "API token (default: $AGENTFABRIC_TOKEN, then $AGENTFABRIC_DATA_DIR/token)")
     .showHelpAfterError()
-    // Global options may only be written before the subcommand: `--token` is
-    // also a subcommand option (`source-credentials`), and without positional
-    // parsing commander would hand that one to the global flag. The globals
-    // are mirrored onto the subcommands below, so `af runs list --json` keeps
-    // working.
     .enablePositionalOptions();
 
   // Global options live on the program; a subcommand's own `opts()` does not
@@ -85,11 +67,7 @@ function buildProgram(): Command {
   // `--json` wherever they are written on the command line. The token is
   // resolved lazily by the client, so a usage error is still reported before
   // a missing-credential error.
-  const cliToken = (cmd: Command): string | undefined =>
-    // `source-credentials` owns `--token` for the Git credential value, so
-    // only the global occurrence (written before the subcommand) is an API
-    // token there.
-    cmd.name() === "source-credentials" ? program.opts().token : (cmd.opts().token ?? program.opts().token);
+  const cliToken = (cmd: Command): string | undefined => cmd.opts().token ?? program.opts().token;
   const client = (cmd: Command): ApiClient => new ApiClient(cmd.optsWithGlobals().api ?? apiUrl(), cliToken(cmd));
   const json = (cmd: Command): boolean => Boolean(cmd.optsWithGlobals().json);
 
@@ -257,8 +235,8 @@ function buildProgram(): Command {
     .option("--image <image>", "docker image (for containerized runtimes)")
     .option("--command <cmd>", "command inside container (docker kind)")
     .option("--containerized", "run inside a Docker container")
-    .option("--isolated", "declare isolated (container-backed) execution — required for Project Coding Tasks")
-    .option("--host", "declare host execution (development / non-project tasks only)")
+    .option("--isolated", "declare isolated (container-backed) execution")
+    .option("--host", "declare host execution")
     .option("--description <text>", "description")
     .action(async (action: string, name: string | undefined, _opts: unknown, cmd: Command) => {
       const c = client(cmd);
@@ -282,10 +260,9 @@ function buildProgram(): Command {
       }
       if (action === "add") {
         if (!name) throw new Error("usage: af runtimes add <name> --kind <kind> [--image] [--containerized]");
-        // The declared execution backend decides whether a Project Coding
-        // Task may use this runtime (v11 hardening §4): `--isolated` (or
-        // `--containerized`) marks it eligible, `--host` marks it
-        // development-only. Never inferred from the runtime's name.
+        // The declared execution backend records where the harness runs:
+        // `--isolated` (or `--containerized`) means container-backed, `--host`
+        // means on this machine. Never inferred from the runtime's name.
         const isolated = Boolean(cmd.opts().isolated) || Boolean(cmd.opts().containerized);
         const r = await c.post<unknown>("/api/runtimes", {
           name,
@@ -322,9 +299,7 @@ function buildProgram(): Command {
     .argument("<action>", "list | add | import | save | usage | remove")
     .argument("[name]", "workspace name or id")
     .option("--path <dir>", "local directory path")
-    .option("--type <type>", "local | git | volume", "local")
-    .option("--repo <url>", "git repository URL")
-    .option("--branch <branch>", "git branch")
+    .option("--type <type>", "local | volume", "local")
     .option("--run <id>", "run id to attribute a save to")
     .action(async (action: string, name: string | undefined, _opts: unknown, cmd: Command) => {
       const c = client(cmd);
@@ -337,7 +312,7 @@ function buildProgram(): Command {
           type: w.type,
           source: w.source ?? "create",
           status: w.status ?? "ready",
-          path: w.path ?? w.repoUrl ?? "-",
+          path: w.path ?? "-",
           lastSavedAt: w.lastSavedAt ?? "-",
         }))));
         return;
@@ -348,20 +323,15 @@ function buildProgram(): Command {
           name,
           type: cmd.opts().type,
           path: cmd.opts().path,
-          repoUrl: cmd.opts().repo,
-          branch: cmd.opts().branch,
         });
         console.log(json(cmd) ? pretty(w) : `workspace created: ${(w as { id: string }).id}`);
         return;
       }
       if (action === "import") {
-        if (!name) throw new Error("usage: af workspaces import <name> --path <dir> (or --repo <url>)");
+        if (!name) throw new Error("usage: af workspaces import <name> --path <dir>");
         const w = await c.post<unknown>("/api/workspaces/import", {
           name,
-          type: cmd.opts().type,
           path: cmd.opts().path,
-          repoUrl: cmd.opts().repo,
-          branch: cmd.opts().branch,
         });
         console.log(json(cmd) ? pretty(w) : `workspace imported: ${(w as { id: string }).id} (${(w as { path?: string }).path ?? "-"})`);
         return;
@@ -466,190 +436,6 @@ function buildProgram(): Command {
       throw new Error(`unknown action: ${action}`);
     });
 
-  /* ---------------- source credentials (v11 §4) ---------------- */
-
-  program
-    .command("source-credentials")
-    .description("manage Git source credentials (values are stored as Secrets, never printed)")
-    .argument("<action>", "list | add-https | add-ssh | update | remove")
-    .argument("[name]", "credential name or id")
-    .option("--host <host>", "host the credential applies to (e.g. github.com)")
-    .option("--username <user>", "non-sensitive username")
-    .option("--token <token>", "HTTPS token (add-https)")
-    .option("--key-file <path>", "SSH private key file (add-ssh)")
-    .option("--passphrase <text>", "SSH key passphrase (add-ssh)")
-    .option("--known-hosts-file <path>", "known_hosts content for host verification")
-    .action(async (action: string, name: string | undefined, _opts: unknown, cmd: Command) => {
-      const c = client(cmd);
-      const opts = cmd.opts();
-      if (action === "list") {
-        const rows = await c.get<Record<string, unknown>[]>("/api/source-credentials");
-        if (json(cmd)) return console.log(pretty(rows));
-        console.log(table(rows.map((r) => ({
-          id: r.id,
-          name: r.name,
-          type: r.type,
-          host: r.host ?? "-",
-          username: r.username ?? "-",
-          secret: r.secretMasked ?? "-",
-        }))));
-        return;
-      }
-      if (action === "add-https") {
-        if (!name) throw new Error("usage: af source-credentials add-https <name> --token <token> [--username] [--host]");
-        const created = await c.post<{ id: string }>("/api/source-credentials", {
-          name,
-          type: "https-token",
-          host: opts.host,
-          username: opts.username,
-          value: opts.token,
-        });
-        console.log(json(cmd) ? pretty(created) : `source credential created: ${created.id}`);
-        return;
-      }
-      if (action === "add-ssh") {
-        if (!name) throw new Error("usage: af source-credentials add-ssh <name> --key-file <path> [--passphrase] [--known-hosts-file]");
-        if (!opts.keyFile) throw new Error("--key-file is required for an SSH credential");
-        const value = readFileSync(resolve(opts.keyFile), "utf8");
-        const knownHosts = opts.knownHostsFile ? readFileSync(resolve(opts.knownHostsFile), "utf8") : undefined;
-        const created = await c.post<{ id: string }>("/api/source-credentials", {
-          name,
-          type: "ssh-key",
-          host: opts.host,
-          username: opts.username ?? "git",
-          value,
-          passphrase: opts.passphrase,
-          knownHosts,
-        });
-        console.log(json(cmd) ? pretty(created) : `source credential created: ${created.id}`);
-        return;
-      }
-      if (action === "update") {
-        if (!name) throw new Error("usage: af source-credentials update <id> [--token] [--key-file] [--host] [--username]");
-        const body: Record<string, unknown> = {};
-        if (opts.token) body.value = opts.token;
-        if (opts.keyFile) body.value = readFileSync(resolve(opts.keyFile), "utf8");
-        if (opts.passphrase) body.passphrase = opts.passphrase;
-        if (opts.host !== undefined) body.host = opts.host;
-        if (opts.username !== undefined) body.username = opts.username;
-        const updated = await c.put<unknown>(`/api/source-credentials/${name}`, body);
-        console.log(json(cmd) ? pretty(updated) : `source credential updated: ${name}`);
-        return;
-      }
-      if (action === "remove") {
-        if (!name) throw new Error("usage: af source-credentials remove <id>");
-        const r = await c.delete<unknown>(`/api/source-credentials/${name}`);
-        console.log(json(cmd) ? pretty(r) : "source credential removed");
-        return;
-      }
-      throw new Error(`unknown action: ${action}`);
-    });
-
-  /* ---------------- projects (v11 §2/§3) ---------------- */
-
-  program
-    .command("projects")
-    .description("manage projects (a long-lived codebase AgentFabric develops against)")
-    .argument("<action>", "list | show | add | update | remove | tasks | start")
-    .argument("[name]", "project name or id")
-    .argument("[instruction]", "task instruction (for start)")
-    .option("--repo <url>", "Git remote URL")
-    .option("--credential <id>", "source credential id (omit for a public repository)")
-    .option("--branch <name>", "default branch")
-    .option("--runtime <id>", "default runtime for the project's tasks")
-    .option("--model <id>", "default model for the project's tasks")
-    .option("--validation-prompt <text>", "natural-language acceptance standard a validation agent checks (omit = no validation)")
-    .option("--validation-max-attempts <n>", "judge verdicts allowed per validation cycle (default 3)")
-    .option("--base <ref>", "base ref for a new task (for start)")
-    .option("--working-branch <name>", "working branch for a new task (for start)")
-    .option("--branch-mode <mode>", "new | continue (for start)")
-    .option("--lifecycle <mode>", "container lifecycle for the whole task: ephemeral | keep-alive | persistent (for start)")
-    .option("--idle-timeout <ms>", "keep-alive idle timeout in ms (for start)")
-    .option("--follow", "stream the run's events live (for start)")
-    .action(async (action: string, name: string | undefined, instruction: string | undefined, _opts: unknown, cmd: Command) => {
-      const c = client(cmd);
-      const opts = cmd.opts();
-      if (action === "list") {
-        const rows = await c.get<Record<string, unknown>[]>("/api/projects");
-        if (json(cmd)) return console.log(pretty(rows));
-        console.log(table(rows.map((p) => ({
-          id: p.id,
-          name: p.name,
-          repo: (p.source as { remoteUrl: string }).remoteUrl,
-          provider: (p.source as { provider?: string }).provider ?? "-",
-          branch: (p.source as { defaultBranch?: string }).defaultBranch ?? "-",
-          credential: (p.source as { credentialId?: string }).credentialId ?? "(public)",
-        }))));
-        return;
-      }
-      if (action === "add") {
-        if (!name) throw new Error("usage: af projects add <name> --repo <url> [--credential <id>] [--branch main] [--validation-prompt \"...\"]");
-        if (!opts.repo) throw new Error("--repo is required");
-        const p = await c.post<{ id: string }>("/api/projects", {
-          name,
-          source: { remoteUrl: opts.repo, credentialId: opts.credential, defaultBranch: opts.branch },
-          execution: { runtimeId: opts.runtime, modelId: opts.model },
-          ...validationBody(opts),
-        });
-        console.log(json(cmd) ? pretty(p) : `project created: ${p.id}`);
-        return;
-      }
-      if (!name) throw new Error(`usage: af projects ${action} <id>`);
-      if (action === "show") {
-        const [p, projectTasks] = await Promise.all([
-          c.get<Record<string, unknown>>(`/api/projects/${name}`),
-          c.get<Record<string, unknown>[]>(`/api/projects/${name}/tasks`),
-        ]);
-        if (json(cmd)) return console.log(pretty({ project: p, tasks: projectTasks }));
-        console.log(pretty(p));
-        console.log("\ntasks:");
-        console.log(table(projectTasks.map(taskRow)));
-        return;
-      }
-      if (action === "update") {
-        const body: Record<string, unknown> = {};
-        if (opts.repo) body.source = { remoteUrl: opts.repo, credentialId: opts.credential, defaultBranch: opts.branch };
-        if (opts.runtime || opts.model) body.execution = { runtimeId: opts.runtime, modelId: opts.model };
-        Object.assign(body, validationBody(opts));
-        const p = await c.put<unknown>(`/api/projects/${name}`, body);
-        console.log(json(cmd) ? pretty(p) : `project updated: ${name}`);
-        return;
-      }
-      if (action === "remove") {
-        const r = await c.delete<unknown>(`/api/projects/${name}`);
-        console.log(json(cmd) ? pretty(r) : "project removed");
-        return;
-      }
-      if (action === "tasks") {
-        const rows = await c.get<Record<string, unknown>[]>(`/api/projects/${name}/tasks`);
-        if (json(cmd)) return console.log(pretty(rows));
-        console.log(table(rows.map(taskRow)));
-        return;
-      }
-      if (action === "start") {
-        if (!instruction) throw new Error('usage: af projects start <id> "<instruction>" [--base main] [--working-branch af/...]');
-        const result = await c.post<{ task: { id: string }; run: { id: string } }>(`/api/projects/${name}/tasks`, {
-          instruction,
-          baseRef: opts.base,
-          workingBranch: opts.workingBranch,
-          branchMode: opts.branchMode,
-          runtimeId: opts.runtime,
-          modelId: opts.model,
-          lifecycle: opts.lifecycle
-            ? { mode: opts.lifecycle, idleTimeoutMs: opts.idleTimeout ? Number(opts.idleTimeout) : undefined }
-            : opts.idleTimeout
-              ? { mode: "keep-alive", idleTimeoutMs: Number(opts.idleTimeout) }
-              : undefined,
-        });
-        console.log(
-          json(cmd) ? pretty(result) : `task ${result.task.id} -> run ${result.run.id} (project lifecycle started)`
-        );
-        if (opts.follow) await followRun(c, result.run.id, json(cmd));
-        return;
-      }
-      throw new Error(`unknown action: ${action}`);
-    });
-
   /* ---------------- run ---------------- */
 
   program
@@ -719,7 +505,7 @@ function buildProgram(): Command {
   program
     .command("tasks")
     .description("manage tasks (a task is the long-term goal; runs execute it)")
-    .argument("<action>", "list | show | continue | options | detail | cancel | retry-run | retry-validation | retry-publish")
+    .argument("<action>", "list | show | continue | options | detail | cancel | retry-run")
     .argument("[id]", "task id")
     .argument("[prompt]", "prompt (for continue / retry-run)")
     .option("--runtime <id>", "target runtime id (for continue)")
@@ -736,40 +522,18 @@ function buildProgram(): Command {
         return;
       }
       if (!id) throw new Error(`usage: af tasks ${action} <id>`);
-      // Project-based task lifecycle (v11 §31/§32/§40).
       if (action === "detail") {
         const detail = await c.get<Record<string, unknown>>(`/api/tasks/${id}/detail`);
         if (json(cmd)) return console.log(pretty(detail));
         const task = detail.task as Record<string, unknown>;
-        const execution = (task.execution ?? {}) as Record<string, unknown>;
-        const source = detail.source as Record<string, unknown> | null;
         console.log(`task       : ${task.id}  ${task.title}`);
-        console.log(`project    : ${(detail.project as { name?: string } | null)?.name ?? "-"}`);
-        console.log(`source     : ${(source?.remoteUrl as string) ?? "-"}`);
-        console.log(`base ref   : ${detail.baseRef ?? "-"}`);
-        console.log(`base commit: ${detail.baseCommitSha ?? "-"}`);
-        console.log(`branch     : ${detail.workingBranch ?? "-"}`);
         console.log(`workspace  : ${(detail.workspace as { path?: string } | null)?.path ?? "-"}`);
         console.log(`phase      : ${detail.phase} (${detail.status})`);
-        console.log(`agent      : ${(execution.agent as { status?: string } | undefined)?.status ?? "-"}`);
-        const validation = execution.validation as
-          | { status?: string; attempts?: number; rounds?: unknown[]; verdict?: { passed?: boolean; summary?: string } }
-          | undefined;
-        console.log(
-          `validation : ${validation?.status ?? "-"}` +
-            (validation?.attempts ? ` · ${validation.attempts} verdict(s)` : "") +
-            (validation?.rounds?.length ? ` over ${validation.rounds.length} round(s)` : "")
-        );
-        if (validation?.verdict) {
-          console.log(`verdict    : ${validation.verdict.passed ? "passed" : "failed"} — ${validation.verdict.summary ?? ""}`);
-        }
-        console.log(`publish    : ${(execution.publish as { status?: string } | undefined)?.status ?? "-"}`);
-        console.log(`final      : ${(execution.publish as { finalCommitSha?: string } | undefined)?.finalCommitSha ?? "-"}`);
-        console.log(`remote     : ${(execution.publish as { remoteBranch?: string } | undefined)?.remoteBranch ?? "-"}`);
-        const failure = execution.failure as { stage?: string; code?: string; message?: string } | undefined;
+        console.log(`agent      : ${(detail.agent as { status?: string } | undefined)?.status ?? "-"}`);
+        const failure = detail.failure as { stage: string; code: string; message: string } | undefined;
         if (failure) console.log(`failure    : [${failure.stage}/${failure.code}] ${failure.message}`);
-        const retry = detail.retry as { agent: boolean; validation: boolean; publish: boolean };
-        console.log(`retry      : agent=${retry.agent} validation=${retry.validation} publish=${retry.publish}`);
+        const retry = detail.retry as { agent: boolean };
+        console.log(`retry      : agent=${retry.agent}`);
         return;
       }
       if (action === "cancel") {
@@ -781,18 +545,6 @@ function buildProgram(): Command {
       if (action === "retry-run") {
         const result = await c.post<{ run: { id: string } }>(`/api/tasks/${id}/retry-run`, { instruction: prompt });
         console.log(json(cmd) ? pretty(result) : `new run ${result.run.id} on the same workspace`);
-        return;
-      }
-      if (action === "retry-validation") {
-        const t = await c.post<Record<string, unknown>>(`/api/tasks/${id}/retry-validation`);
-        console.log(json(cmd) ? pretty(t) : "validation retried (the agent was not re-run)");
-        return;
-      }
-      if (action === "retry-publish") {
-        const t = await c.post<Record<string, unknown>>(`/api/tasks/${id}/retry-publish`);
-        const execution = (t.execution ?? {}) as Record<string, unknown>;
-        const publish = (execution.publish ?? {}) as Record<string, unknown>;
-        console.log(json(cmd) ? pretty(t) : `publish -> ${publish.status ?? "-"} (${publish.remoteBranch ?? "-"}) — the agent was not re-run`);
         return;
       }
       if (action === "show") {
@@ -1077,12 +829,9 @@ function buildProgram(): Command {
 
   // Positional options make commander stop scanning for global flags at the
   // subcommand name, so mirror them onto every subcommand to keep invocations
-  // like `af runs list --json` working. `source-credentials` is the exception:
-  // its `--token <token>` is the Git credential value, and the API token has
-  // to be written before the subcommand there.
+  // like `af runs list --json` working.
   for (const cmd of program.commands) {
-    const flags = cmd.name() === "source-credentials" ? GLOBAL_FLAGS.filter((flag) => !flag.startsWith("--token")) : GLOBAL_FLAGS;
-    for (const flag of flags) cmd.addOption(new Option(flag).hideHelp());
+    for (const flag of GLOBAL_FLAGS) cmd.addOption(new Option(flag).hideHelp());
   }
 
   return program;
@@ -1090,29 +839,8 @@ function buildProgram(): Command {
 
 /* ---------------- helpers ---------------- */
 
-/**
- * One table row per task. Project-based tasks show their lifecycle
- * (phase / agent / validation / publish) instead of only the raw ids, so
- * `af tasks list` answers "is it developing, testing or publishing".
- */
 function taskRow(t: Record<string, unknown>): Record<string, unknown> {
-  const execution = (t.execution ?? {}) as Record<string, unknown>;
-  const project = t.projectId ? String(t.projectId) : "-";
-  if (!t.projectId) {
-    return { id: t.id, title: t.title, runtime: t.runtimeId ?? "-", workspace: t.workspaceId ?? "-", createdAt: t.createdAt };
-  }
-  const failure = execution.failure as { code?: string } | undefined;
-  return {
-    id: t.id,
-    title: String(t.title).slice(0, 32),
-    project,
-    branch: t.workingBranch ?? "-",
-    phase: execution.phase ?? "-",
-    agent: (execution.agent as { status?: string } | undefined)?.status ?? "-",
-    validation: (execution.validation as { status?: string } | undefined)?.status ?? "-",
-    publish: (execution.publish as { status?: string } | undefined)?.status ?? "-",
-    error: failure?.code ?? "",
-  };
+  return { id: t.id, title: t.title, runtime: t.runtimeId ?? "-", workspace: t.workspaceId ?? "-", createdAt: t.createdAt };
 }
 
 async function followRun(c: ApiClient, runId: string, rawJson: boolean): Promise<void> {

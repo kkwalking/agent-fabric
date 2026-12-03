@@ -26,7 +26,6 @@ import type {
   RuntimeSessionRef,
   RuntimeNativeState,
   Handoff,
-  WorkspaceLock,
   TaskExecution,
 } from "./types.js";
 
@@ -961,9 +960,6 @@ export class TaskService {
       for (const s of this.store.list<RuntimeSessionRef>("runtimeSessions").filter((s) => s.taskId === task.id)) {
         await this.store.remove("runtimeSessions", s.id);
       }
-      for (const lock of this.store.list<WorkspaceLock>("workspaceLocks").filter((l) => l.taskId === task.id)) {
-        await this.store.remove("workspaceLocks", lock.id);
-      }
       // Managed workspaces exist only to serve their task: they go with it.
       for (const ws of this.store.list<Workspace>("workspaces").filter((w) => w.taskId === task.id && w.ownership === "managed")) {
         if (ws.path) await rm(ws.path, { recursive: true, force: true });
@@ -1282,76 +1278,6 @@ export class UsageService {
         .map(([date, v]) => ({ date, ...v }))
         .sort((a, b) => a.date.localeCompare(b.date)),
     };
-  }
-}
-
-/* ------------------------------------------------------------------ */
-/* Workspace locks (v11 §36)                                          */
-/* ------------------------------------------------------------------ */
-
-/**
- * One writer per managed workspace (v11 §36). A lock is held for the whole
- * lifecycle of the Run that owns the working tree and released at cleanup;
- * a lock whose run is no longer active is stale and may be reclaimed, which
- * is what makes crash recovery possible without a separate reconciliation.
- */
-export class WorkspaceLockService {
-  constructor(private store: Store) {}
-
-  get(workspaceId: ID): WorkspaceLock | undefined {
-    return this.store.list<WorkspaceLock>("workspaceLocks").find((l) => l.workspaceId === workspaceId);
-  }
-
-  list(): WorkspaceLock[] {
-    return this.store.list<WorkspaceLock>("workspaceLocks");
-  }
-
-  /**
-   * Acquires the workspace for one run. `isRunActive` decides whether an
-   * existing lock is live: an active holder blocks the acquisition
-   * (`workspace-locked`), a stale one is reclaimed.
-   */
-  async acquire(
-    workspaceId: ID,
-    holder: { taskId: ID; runId: ID },
-    isRunActive: (runId: ID) => boolean
-  ): Promise<WorkspaceLock> {
-    const existing = this.get(workspaceId);
-    if (existing && existing.runId !== holder.runId && isRunActive(existing.runId)) {
-      throw new DomainError(
-        "workspace-locked",
-        `Workspace ${workspaceId} is already being written by run ${existing.runId}`,
-        `held by task ${existing.taskId} since ${existing.acquiredAt}`
-      );
-    }
-    if (existing) await this.store.remove("workspaceLocks", existing.id);
-    return this.store.insert<WorkspaceLock>("workspaceLocks", {
-      id: newId("wslock"),
-      workspaceId,
-      taskId: holder.taskId,
-      runId: holder.runId,
-      acquiredAt: now(),
-    });
-  }
-
-  /** Releases the lock when it is held by `runId` (idempotent). */
-  async release(workspaceId: ID, runId?: ID): Promise<boolean> {
-    const existing = this.get(workspaceId);
-    if (!existing) return false;
-    if (runId && existing.runId !== runId) return false;
-    return this.store.remove("workspaceLocks", existing.id);
-  }
-
-  /** Drops locks whose run is no longer active (boot-time recovery). */
-  async releaseStale(isRunActive: (runId: ID) => boolean): Promise<ID[]> {
-    const released: ID[] = [];
-    for (const lock of this.list()) {
-      if (!isRunActive(lock.runId)) {
-        await this.store.remove("workspaceLocks", lock.id);
-        released.push(lock.workspaceId);
-      }
-    }
-    return released;
   }
 }
 

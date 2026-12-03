@@ -322,7 +322,7 @@ interface SessionOutcome {
 }
 
 /**
- * The projection table (spec kanban-task-unification §2), as data.
+ * The switch below maps each session status to its Run and Task outcomes.
  *
  * `awaiting_review` / `needs_attention` complete the **Run**: the agent's turn
  * is over and the work waits for the user. The Task stays `running` — it is
@@ -330,11 +330,7 @@ interface SessionOutcome {
  * stage to advance it to.
  *
  * `errorCode` replaces the generic `kanban-agent-failed` when the caller knows
- * which failure this was. Without it every distinct way a turn can die — a
- * refused secret scope, an unsupported `session/resume`, a handshake error —
- * landed on the Task under one code, which also made
- * `autoRetry.planAutoRetry`'s `isTransientErrorCode()` branch unreachable: a
- * retryable blip and a permanent misconfiguration were indistinguishable.
+ * which failure this was, so the Task records the specific cause.
  */
 function sessionOutcome(status: KanbanSessionStatus, at: string, errorCode?: string): SessionOutcome {
   switch (status) {

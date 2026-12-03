@@ -15,7 +15,6 @@
 export type ErrorCode =
   /* Workspace */
   | "workspace-create-failed"
-  | "workspace-locked"
   | "workspace-invalid"
   | "workspace-not-found"
   | "workspace-duplicate"
@@ -36,13 +35,12 @@ export type ErrorCode =
   | "task-state-invalid"
   | "task-busy"
   | "policy-denied"
-  /* Git helpers (diff capture / repository probes) */
+  /* Git operations and repository probes */
   | "source-url-invalid"
   | "source-not-found"
   | "source-network-failed"
   | "source-credential-invalid"
   | "base-ref-not-found"
-  | "git-state-invalid"
   | "git-commit-failed"
   | "git-push-failed"
   | "git-push-auth-failed"
@@ -94,7 +92,6 @@ export type FailureStage = "workspace" | "runtime" | "agent";
 
 const STAGE_BY_CODE: Partial<Record<ErrorCode, FailureStage>> = {
   "workspace-create-failed": "workspace",
-  "workspace-locked": "workspace",
   "workspace-invalid": "workspace",
   "workspace-duplicate": "workspace",
   "runtime-create-failed": "runtime",
@@ -150,7 +147,6 @@ export function isDomainError(err: unknown): err is DomainError {
 export function httpStatusForCode(code: ErrorCode): number {
   if (code.endsWith("-not-found")) return 404;
   if (
-    code === "workspace-locked" ||
     code === "workspace-duplicate" ||
     code === "task-busy" ||
     // The action is refused because of what the record currently is (a board
@@ -200,18 +196,4 @@ export type RetryKind = "agent" | "none";
 
 export function retryKindForFailure(stage: FailureStage | undefined): RetryKind {
   return stage ? "agent" : "none";
-}
-
-/**
- * Whether a failure is transient — the environment broke, not the work.
- * Automatic retry keys off this one classification.
- */
-export function isTransientErrorCode(code: string): boolean {
-  switch (code) {
-    case "source-network-failed":
-    case "git-push-failed":
-      return true;
-    default:
-      return false;
-  }
 }

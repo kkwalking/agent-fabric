@@ -68,7 +68,7 @@ AgentFabric 是一个开源 Agent Runtime Orchestration 平台。它不定义 Ag
 | Runtime Native Session | 只保存 Harness 原生 Session 的不透明引用（RuntimeSessionRef），同 Harness 走 Native Resume，跨 Harness 走 Handoff；不存在统一的 AgentFabric Session |
 | Runtime Native State | Harness 私有状态的持久化目录（Opaque），容器销毁后仍可恢复 Native Session |
 | Events & Logs | 统一标准事件，REST 查询 + SSE 实时流 |
-| Artifacts | 代码、Diff、Report、Test Result、Build Output、最终结果 |
+| Artifacts | Run 产物（报告 / 文本，由 harness 通过 `ctx.addArtifact` 写入），REST 查询与内容读取 |
 | Usage & Cost | Input/Output/Cached/Reasoning Token、请求数、时长、估算成本，按 Model/Provider/日期聚合；Web UI 以日历热力图展示活动（可按费用 / Token 切换指标，时间窗口可选 4 / 12 / 26 / 52 周，默认 26 周）；金额按实际精度显示，不足一美分时不留六位零（`$0`、`$0.012`） |
 | Secrets | 统一管理、值不出现在日志/事件、按需注入容器 |
 | Agent Profile | 复用 Runtime/Model/Policy/Env/Tools 组合（API 与 CLI 可用） |
@@ -281,7 +281,7 @@ Agent Profiles 目前仅通过 API 与 CLI 提供，Web UI 未开放入口。
 
 Settings 是一个带左侧导航的弹窗，按分区呈现，而不是把原始 JSON 甩给用户：
 
-`通用`（含界面语言）、`模型`、`代理`、`通知`、`Local Harness`、`Docker`、`自动重试`、`回收站`、`关于`。导航在左侧，URL 随之变化（`/settings/proxy`），刷新或重新打开都停在同一页；旧的 `/proxy`、`/llm` 书签分别落到「代理」「模型」分区。
+`通用`（含界面语言）、`模型`、`代理`、`通知`、`Local Harness`、`Docker`、`回收站`、`关于`。导航在左侧，URL 随之变化（`/settings/proxy`），刷新或重新打开都停在同一页；旧的 `/proxy`、`/llm` 书签分别落到「代理」「模型」分区。
 
 * **Harness CLI 自动检测**：`opencode` / `pi` / `codex` / `dsh` / `claude` 五个 CLI 的路径默认**自动检测**，配置文件里对应的 `bin` 留空即可。检测不是 `which`——macOS 上从 Dock 启动的 App 拿到的是 launchd 的 `PATH`（只有 `/usr/bin:/bin:/usr/sbin:/sbin`），npm、bun、nvm、pnpm、asdf、mise、Homebrew 装的 CLI 全都不在里面，于是「装了五个 agent」的机器会被告知「本机没有安装任何 agent CLI」。检测按四条规则依次找，命中即止：
 
@@ -319,8 +319,8 @@ Settings 是一个带左侧导航的弹窗，按分区呈现，而不是把原�
 * **站内跳转就是链接**：页内所有会跳到另一个页面的文字用 `components.tsx` 的 `AppLink`，它渲染成带真实 `href` 的 `<a>` 并且在普通左键点击时接管为前端路由跳转。这样键盘能 Tab 到、读屏会念成链接、右键能复制地址、`⌘/Ctrl+点击` 能开新标签页——裸 `<a onClick>` 没有 `href`，上面这些一个都没有。带修饰键的点击一律交给浏览器，不做 `preventDefault`。反过来，**只做动作不跳转的东西不能是 `<a>`**（例如「切换运行时」只是把焦点移到输入框），应该是 `<button>`。
 * **对话框把键盘留在里面**：`Modal` 打开时把焦点交给对话框里的第一个控件，Tab / Shift+Tab 在首尾循环，按 Esc 关闭后**焦点回到打开它的那个控件**上。只有 `aria-modal="true"` 是不够的——那只是一个声明，键盘照样能 Tab 到遮罩后面的页面上，用户会在看不见的地方按按钮。 名称也来自**看得见的那部分**：`Modal` 用 `aria-labelledby` 指向标题元素，而不是另传一份 `aria-label`——两份文案会各自漂移，读屏用户听到的名字和屏幕上写的话就不是一回事。
 * **配置文件**：所有设置都落在一个文件里——`<dataDir>/config.json`（默认 `~/.fabric/config.json`，`0600`）。页面顶部是「打开配置文件」：在宿主机默认文本编辑器里打开它（macOS 用 `open -t`，绕开 `.json` 的关联程序）。文件顶部带 `$schema: /api/settings/schema`，编辑器据此补全键名并显示每个字段的说明；该 schema 端点不需要 token（它是格式描述，不含用户数据），否则编辑器拿不到。
-* **手工编辑怎么生效**：页面上的表单保存后立即写入文件；手工改文件后，文件卡片会显示「文件已在磁盘上修改，但尚未应用」，点 `应用并重启` 才生效（`POST /api/settings/apply`）。重启是**原地重启**：同一个进程内拉起一个新的服务器实例，所以 `npm start` 这种没有看守进程的启动方式也能恢复；桌面端等同理（只换服务器，不动窗口）。
-* **保存失败必须说出来**：每个可编辑页面（代理、通知、Local Harness、Docker、自动重试）的保存按钮下面就是结果区——写入失败时用红色行写明「没有保存成功，页面上的值没有写入配置」并附上服务端的错误原因（`role="alert"`，读屏会播报），页面的值保持不动、`dirty` 状态不消失，可以重试。以前这几页的保存是 `try/finally` 没有 `catch`，失败被吞掉，按钮弹回原状、看起来像保存成功了。
+* **手工编辑怎么生效**：页面上的表单保存后立即写入文件；手工改文件后，文件卡片会显示「文件已在磁盘上修改，但尚未应用」，点 `应用并重启` 才生效（`POST /api/settings/apply`）。重启是**原地重启**：同一个进程内拉起一个新的服务器实例，所以 `npm start` 这种没有看守进程的启动方式也能恢复；桌面端等同理（只换服务器，不动窗口）。配置文件里的键必须与 schema 一致；已移除的旧键（如 `docker`、`autoRetry`）会让 `应用并重启` 以 `Unknown configuration key(s)` 拒绝整份文件，手工删掉即可。
+* **保存失败必须说出来**：每个可编辑页面（代理、通知、Local Harness）的保存按钮下面就是结果区——写入失败时用红色行写明「没有保存成功，页面上的值没有写入配置」并附上服务端的错误原因（`role="alert"`，读屏会播报），页面的值保持不动、`dirty` 状态不消失，可以重试。以前这几页的保存是 `try/finally` 没有 `catch`，失败被吞掉，按钮弹回原状、看起来像保存成功了。
 * **文件坏了不会把服务带崩**：正在运行的服务不会因为配置文件暂时不合法而退出——文件卡片显示解析错误，运行中的配置保持不变，`应用并重启` 被禁用。只有在服务**启动时**配置文件不合法，才会拒绝启动（带上错误信息）。
 * **只有一个写入者**：`GET/PUT /api/config` 与「应用」都会把整份结果写回文件；启动时只有当文件不存在才创建它，已存在的文件不会被启动流程改写，因此编辑器里未保存的改动不会被覆盖，「revision 一致/不一致」也才有意义。
 * **保存是合并**：`PUT /api/config` 以**磁盘上现有的键**为底，替换请求里给出的分区，其余分区原样保留；`server` 分区由启动流程拥有（记录本次实际绑定的地址），保存不会改动它。读侧投影（`urlSet`、脱敏后的 webhook）永远不会被当成设置写回文件。
@@ -333,7 +333,7 @@ Settings 是一个带左侧导航的弹窗，按分区呈现，而不是把原�
   * **就地运行**：Task 的 Workspace 就是那个目录本身，平台**不复制**一份（`workspaceId` 指向的 Workspace，`path` 就是你的目录）。这也是任务树能把它归到那个文件夹下的原因。新建任务与看板走的是同一条执行路径。
   * **一个目录只有一条 Workspace**：如果这个目录已经是普通工作区（侧边栏里挂着它的历史会话），看板沿用**那一条**并把 `board` 设置写进去，不再新建第二条同名记录——两个同名目录会让看板的 Task 落在用户没在看的那个分组里。这条规则由 `WorkspaceService` 自己守着，不只看板：`POST /api/workspaces`、`/api/workspaces/import` 与改 `path` 的 `PUT` 遇到已被占用的目录都返回 `409 workspace-duplicate`，消息里给出**已有那条**的 id 与名字。侧边栏按 `workspaceId` 分组，同一目录两条记录就会显示成两个同名分组。
   * **Stopped ≠ Failed**：在卡片上按 Stop 只会把 agent 标成 `cancelled`，任务不会出现失败徽章或重试按钮；服务重启打断的会话才写 `failure`（Run 仍是 `cancelled`）。对**正在运行**的卡片再点 start 是幂等的，不会悄悄换掉正在跑的 agent（要换会话请用 restart）。同一张卡片的启动是**按卡片串行**的：连点两下、请求重试、两个窗口同时点 start，都只会有一个 agent、一个 Run、一条 Task——第二个请求返回的是那同一个会话，不是第二个进程（之前并发启动会各起一个 agent，一张卡变成多条 Task）。
-  * 状态映射（写入时投影，读取不重算）：会话 `running` → Run `running`；turn 结束（`awaiting_review` / `needs_attention`）→ Run `completed`，Task 仍是 `running` 且 `execution.agent.status = completed`（等你）；`failed` → Run `failed` + `execution.failure.code = kanban-agent-failed`；服务重启中断 → Run `cancelled` + `kanban-session-interrupted`；`stopped` → Run `cancelled`。`validation` / `publish` 永远是 `pending`——看板不跑判定也不 publish，不会伪造通过。
+  * 状态映射（写入时投影，读取不重算）：会话 `running` → Run `running`；turn 结束（`awaiting_review` / `needs_attention`）→ Run `completed`，Task 仍是 `running` 且 `execution.agent.status = completed`（等你）；`failed` → Run `failed` + `execution.failure.code = kanban-agent-failed`；服务重启中断 → Run `cancelled` + `kanban-session-interrupted`；`stopped` → Run `cancelled`。
   * 看板不物理删除历史：删卡片（含「清空 Done」）只把 Task 软删除（回收站 30 天可恢复）并删掉进程句柄与聊天记录，工作区目录与 Run 历史都留着。
 * **看板工作区与侧边栏是同一份记录**：`GET /api/kanban/workspaces` 只返回带 `board` 设置的工作区；「选目录 → 添加」走 `POST /api/kanban/workspaces { rootPath }`（不 clone、不 `git init`），改名与删除都用通用的 `/api/workspaces/:id`。
 
@@ -353,7 +353,7 @@ Settings 是一个带左侧导航的弹窗，按分区呈现，而不是把原�
 * **DSH 模型与推理强度**：模型不由 argv 指定，而是 ACP 的 `model` config option。可在 **新建 Card** 时填模型（写 `deepseek-v4-pro`、`DeepSeek-V4-Pro` 或直接的 `["provider","model"]` 都行）并选推理强度，服务端在第一次 turn 前用 `session/set_config_option` 应用；卡片详情显示会话**实际**所在的 provider / model / reasoning effort。**聊天顶栏**有两个下拉：模型（按 provider 分组，选项来自 DSH 的实时目录）与推理强度，随时切换、对下一个 turn 生效，并广播给同一会话的其他标签页；在右侧还能看到上下文 token 用量。填了 DSH 不提供的模型会明确失败（`kanban-agent-model-unavailable`），不会静默回落到默认模型。
 * **DSH 权限模式**：三档就是 DSH 自己的权限预设（沙箱 × 审批捆绑）——**仅可查看**（read-only sandbox，审批会问）、**工作区内修改**（workspace-write，审批会问；缺省档）、**完全权限**（danger-full-access，不再询问）。ACP 没有「切换 mode」的接口，所以档位在启动时以 `DSH_PERMISSION_MODE` 环境变量交给 `dsh --profile acp`，acp profile 的 base 层据此设置沙箱与审批策略，新会话按对应预设固定；不改用户的 `~/.dsh/profiles/acp`。审批请求**从不由看板自动回答**：DSH 的审批就是一次沙箱升权（被拒的写入用更宽的 `sandbox_permissions` 加一句 `justification` 重试），批准即授予更宽模式，所以一律以允许 / 拒绝卡片插进聊天、session 标 `needs_attention`、卡片移到 Review，答完回 `running`。
 * **重启恢复**：服务端退出后所有非终态 session 标记为 `interrupted`，卡片保留原列，用户可 restart；不自动重跑 agent。DSH 的聊天记录与 `nativeSessionId` 都已持久化：重启后旧卡片仍可打开查看完整对话，并用 **Resume session** 接回原会话（见上一条）；**Start new session** 则是全新会话（旧 session 记录与聊天文件保留到卡片被删除）。
-* **边界**：看板 agent 作为宿主机子进程运行（PTY 或 ACP stdio），不经过 Docker 隔离运行时；实现原理见 `docs/kanban-dsh-acp.md`；第一期没有 diff / review / commit / PR、依赖链与 auto-review。完整规格见 `specs/v13.md`。
+* **边界**：看板 agent 作为宿主机子进程运行（PTY 或 ACP stdio），不经过 Docker 隔离运行时；实现原理见 `docs/kanban-dsh-acp.md`；第一期没有 diff / review / commit / PR、依赖链与 auto-review。
 
 ### New task（`/new`）：工作区 + 运行时
 
@@ -457,7 +457,6 @@ Workspace 是持久、Runtime-neutral 的一等资源，**就是一个本机目�
 * **Attach**：Run 时挂载进容器（Docker 运行时）或作为进程 cwd（本机 harness）。
 * **Save**：Run 结束后校验并记录 `lastSavedAt` / `lastSavedRunId`；目录消失时 `status = "missing"`。
 * **Usage**：`GET /api/workspaces/:id/usage` 查看被哪些 Task/Run 引用。
-* **Lock**：同一个 Workspace 同一时刻只有一个 active writer；`GET /api/workspace-locks` 可查看当前持有的锁。
 
 ### Task：从工作区创建任务
 
@@ -478,7 +477,6 @@ Runtime / Model           （可选覆盖工作区的默认值）
 * **唯一一等实体**：`path` 是绝对路径，`name` 是显示名；可选 `runtimeId` / `modelId` 作为新任务的默认值，可选 `board` 保存看板设置。没有 `projectId` / `ownership` / `workingBranch` / `baseCommitSha`。
 * **原地执行**：Task 的 `workspaceId` 指向它，agent 进程的 cwd 就是 `path`。平台不复制、不接管、不删除这个目录。
 * **Durable**：Runtime Container 生命周期 ≠ Workspace 生命周期。容器可随时销毁重建，目录与其中未提交的修改始终保留。
-* **Workspace Lock**：同一个 Workspace 同一时刻只有一个 active writer。第二个写入者拿到 `workspace-locked`，而不是让两个 Run 同时改同一棵目录；锁在 Run 结束/取消时释放。
 
 ### Run：一个 Task 可以拥有多个 Run
 
@@ -500,7 +498,7 @@ Runtime 声明自己的 **execution backend**（`executionBackend: "isolated" | 
 
 `ExecutionSupervisor`（`packages/core/src/supervisor.ts`）位于 **Control Plane**，负责一次 Run 的执行：
 
-* **Workspace lifecycle**：prepare / lock / attach / preserve / cleanup；
+* **Workspace lifecycle**：prepare / attach / preserve / cleanup；
 * **Runtime lifecycle**：create / monitor / timeout / stop / cancel / destroy；
 * **Runtime provisioning**：Harness / Agent / Model / environment / Native State mount / Workspace mount；
 * **Execution monitoring**：process exit、heartbeat、stdout-stderr、结构化事件、cancellation、timeout；
@@ -510,7 +508,7 @@ Source（clone / fetch / checkout / branch）、Credential、Finalization、Publ
 
 ### Cancellation
 
-用户随时可以取消正在执行的 Task / Run（`POST /api/tasks/:id/cancel`）：终止 Runtime 进程、进入 cleanup、**Workspace 保留**（当前文件修改不删除）、释放 Workspace lock、Task 状态准确记为 `cancelled`。之后可以基于同一个 Workspace 继续新的 Run。
+用户随时可以取消正在执行的 Task / Run（`POST /api/tasks/:id/cancel`）：终止 Runtime 进程、进入 cleanup、**Workspace 保留**（当前文件修改不删除）、Task 状态准确记为 `cancelled`。之后可以基于同一个 Workspace 继续新的 Run。
 
 ### Task Detail / 可观测性
 
@@ -531,7 +529,7 @@ Agent Status
 失败带稳定 `code` 与 `stage`，API 按 stage 映射 HTTP 状态：
 
 ```text
-Workspace     workspace-create-failed · workspace-locked · workspace-invalid · workspace-not-found
+Workspace     workspace-create-failed · workspace-invalid · workspace-not-found
 Runtime       runtime-create-failed · runtime-start-failed · runtime-lost · runtime-timeout
               runtime-not-usable
 Agent         agent-start-failed · agent-failed · agent-timeout · agent-cancelled
@@ -539,7 +537,7 @@ Platform      task-not-found · task-state-invalid · task-busy · policy-denied
               config-invalid · invalid-request
 ```
 
-HTTP 映射：授权/策略类为 **403**；并发/状态冲突类（`workspace-locked`、`task-busy`、`task-state-invalid`）为 **409**；`runtime-*` 为 **502**；`config-invalid` / `invalid-request` 为 **400**。
+HTTP 映射：授权/策略类为 **403**；并发/状态冲突类（`task-busy`、`task-state-invalid`）为 **409**；`runtime-*` 为 **502**；`config-invalid` / `invalid-request` 为 **400**。
 
 ### API
 
@@ -552,12 +550,12 @@ Workspace
   PUT    /api/workspaces/:id               更新（含看板设置 board）
   DELETE /api/workspaces/:id               删除记录（不动磁盘目录）
   GET    /api/workspaces/:id/usage         被哪些 Task/Run 引用
+  GET    /api/workspace-locks              只读：旧版本写入的 Workspace 写锁记录（本版本不再加锁）
 
 Task lifecycle
   GET    /api/tasks/:id/detail             Task Detail 读模型
   POST   /api/tasks/:id/cancel             取消（终止 Runtime，Workspace 保留）
   POST   /api/tasks/:id/retry-run          新 Run 继续同一 Workspace
-  GET    /api/workspace-locks              当前持有的 Workspace 写锁
 ```
 
 `GET /api/dashboard` 的 `counts` 只包含 tasks / runs / workspaces 等现存实体；Project 与 Source Credential 相关端点随实体删除。
@@ -791,8 +789,6 @@ Execution Policy 在 Run 中强制执行：
 
 默认 Run 超时 `DEFAULT_RUN_TIMEOUT_MS` = 30 分钟。Policy 可在 Agent Profile、Task、Run 各层给出，Run 级覆盖 Task 级。
 
-Validation 阶段同样受这份 policy 约束：validation 容器与 agent 容器用**同一个 resolver**（`policy.ts`）解析出同一份 `network`，`network.enabled=false` 时验证容器也是 `--network none`。validation 执行的是仓库里的不可信代码，网络权限绝不能比 agent 更大。
-
 ## 任务完成通知（Webhook）
 
 一个 Coding Task 可能跑几十分钟，通知让「任务结束了」不必靠盯着页面。配置在 `config.notifications`（Settings → 通知，或 `PUT /api/config`）：
@@ -809,36 +805,12 @@ Validation 阶段同样受这份 policy 约束：validation 容器与 agent 容�
 }
 ```
 
-* **只在终态触发**：`task.completed` / `task.failed` / `task.cancelled` 各一次。中间阶段（如 `agent.completed`）不通知——此时 validation / finalization / publish 都还没跑完，提前说「完成」会在之后被推翻。
-* **载荷来自记录本身**：`event`、`taskId`、`status`、`phase`、逐阶段 `stages`（原样拷贝，不重算）、`failure{stage,code,message}`、`finalCommitSha`、`workingBranch`、`durationMs`、`link`（`/tasks/<id>`，主机名由接收方决定）。instruction 默认截断到 300 字符并置 `instructionTruncated`。
+* **只在终态触发**：`task.completed` / `task.failed` / `task.cancelled` 各一次。中间阶段不通知——提前说「完成」可能被随后的失败推翻。
+* **载荷来自记录本身**：`event`、`taskId`、`status`、`phase`、逐阶段 `stages`（原样拷贝，不重算）、`failure{stage,code,message}`、`durationMs`、`link`（`/tasks/<id>`，主机名由接收方决定）。instruction 默认截断到 300 字符并置 `instructionTruncated`。
 * **通知永远不能改变 Task 的结果**：投递发生在终态写入**之后**，且 `deliverTaskNotification` 不抛异常——失败以 `DeliveryResult` 返回，写成 Run 上的 `notification-failed` 事件（带 `attempts` / `errorKind`）。Webhook 挂掉不会让任务变 failed。
 * **重试策略**：网络错误、超时、429、5xx 重试；其余 4xx（token 错、路径错）立即放弃——重复不会让它变对。
 * **URL 与 Header 都是密钥**：事件、日志、`GET /api/config` 里 URL 一律脱敏为 `scheme://host/***`（Slack/飞书 webhook 的路径就是 token），响应体里的回显也会被擦掉；`headers` 的值同样全部替换为 `***`（webhook 常用 `Authorization: Bearer …` 认证），只保留 header 名。`GET /api/config` 额外给出 `urlSet` 表明「是否已配置」而不暴露是哪一个。写回时（`af config` 是「读出 → 改一个字段 → 写回」；Settings 页只提交改动的那一个分区，见「Settings」一节）若收到恰好等于脱敏形式的 URL 或 header 值，按「未改动」处理并保留原值——占位符本身是合法 URL / 合法字符串，原样入库会静默把真 webhook 换成它；一个被打上 `***` 掩码、但存储里并不存在的 header 名按 `config-invalid` 明确报错（400），而不是把掩码存进去。
 * **配置写入口做形状校验**：`notifications` 不是对象、`url` 不是字符串、`headers` 的值不是字符串都会以 `config-invalid`（HTTP 400）拒绝，存储中的原配置保持不变——一个被写坏的配置会让之后每次读取与投递都失败，必须在入口挡住。
-
-## 自动重试（环境类失败）
-
-一个跑了几十分钟的 Task 因为 docker 抽风、网络抖动、push 超时而失败，重试一次往往就好——不必等人盯页面。策略在 `config.autoRetry`（Settings → 自动重试，或 `PUT /api/config`）；这一项不需要重启，下一次重试判定就按新值走：
-
-```jsonc
-{
-  "autoRetry": {
-    "enabled": true,        // 默认 true；显式 false 关闭
-    "maxAttempts": 2,       // 一次失败事件内的总尝试数（含首次），默认 2 = 自动重试 1 次
-    "baseDelayMs": 30000,   // 退避基数：第 N 次等待 base × 2^(N-1)
-    "maxDelayMs": 300000    // 退避上限
-  }
-}
-```
-
-* **只重试「环境坏了」，不重试「活干砸了」**。可自动重试的失败码只有这些：`source-network-failed`（clone/fetch/push 网络类；若失败发生在 push 且修订版已冻结，重推冻结 SHA 而不是重跑 agent）、`git-push-failed`（远端状态复核后仍失败的 push）、`validation-runtime-failed` / `validation-runtime-unavailable`（沙箱起不来、跑挂了）。`agent-failed` / `agent-timeout` / `validation-failed`（测试没过）/ `git-push-auth-failed` 等一律**不**自动重试——要么烧模型预算，要么掩盖真实信号，保持人工决策。
-* **按阶段走既有操作，绝不发明通用 Retry Task**（v11 §31）：重试调用的就是 UI / API 上的 Retry Agent Run / Retry Validation / Retry Publish，三者语义不变。
-* **预算属于一次失败事件**：`maxAttempts` 计的是同一失败事件内的总尝试数（含首次）；只有 Task 成功到达 `completed` 才清零。手动 retry 不重置计数，但三个手动入口永远可用。
-* **全程可见**：`task.retry.scheduled`（含 `kind` / `attempt` / `delayMs` / `code`）、`task.retry.started`、`task.retry.skipped`（`reason` 为 `budget-exhausted` / `cancelled` / `superseded` / `guard`）都写在失败 run 的事件流上；Task 记录上的 `execution.autoRetry{attempts,code,nextAt,at}` 给出「已安排 / 已用次数」，Task 详情页在退避期间显示倒计时。
-* **通知只报最终结局**：中间失败尝试不发 webhook（发了会被随后的重试推翻）；重试成功发 `task.completed`，预算耗尽发 `task.failed`——各恰好一次。
-* **取消永远优先**：退避期间取消会中止重试（`task.retry.skipped`，reason `cancelled`）；被取消的 Task 无论失败码是什么都不会被重试唤醒（包括「取消落进 validation、沙箱把它报成 runtime 失败」这条路）。
-* **不跨进程重启恢复**：进程死了，待发的重试一并作废（对齐 v11-hardening §18「重启后不得自动重新运行 Agent」）——恢复时清掉 `nextAt`、投递被抑制的终态通知，留一条诚实的失败记录，手动 retry 是下一步。
-* 范围之外：agent 失败/超时、validation 断言失败不自动重试；没有 per-Task 重试配置（只有全局 `config.autoRetry`）；不做并发队列或调度器。
 
 ## Proxy
 
@@ -850,13 +822,12 @@ Validation 阶段同样受这份 policy 约束：validation 容器与 agent 容�
 
 ## 数据与安全
 
-* 数据保存在 `~/.fabric/db.json`（可用 `AGENTFABRIC_DATA_DIR` 覆盖到任意目录），原子写入。Workspace / WorkspaceLock 与既有集合一样存在同一个 store 里。
+* 数据保存在 `~/.fabric/db.json`（可用 `AGENTFABRIC_DATA_DIR` 覆盖到任意目录），原子写入。Workspace 与既有集合一样存在同一个 store 里。
 * Run 事件不进 db.json：事件负载按 run 分片，append-only 追加到 `~/.fabric/events/<runId>.jsonl`；db.json 只保留每 run 一行的索引（`eventShards`：文件、条数、字节数、`lastSeq` 高水位，`lastSeq` 同时用于重启后恢复全局 seq 计数器）。读取按需从分片文件载入。
 * Workspace 记录只保存用户给的绝对路径，平台不复制也不删除该目录；记录本身随 `db.json` 一起持久化。
 * Secrets 值仅在创建时返回一次，其余接口返回掩码；Secrets 不进入日志与事件；按 `secretIds` 注入 Runtime 环境变量。
 * **Secret 值在 db.json 中静态加密**（AES-256-GCM）：密钥是 `<dataDir>/secret.key`（32 字节随机，hex 存储，`0600`，首次使用时生成），存储格式为 `enc:v1:<iv>:<authTag>:<ciphertext>`。没有兜底路径：不是 `enc:v1:` 格式的存量值按 `secret-legacy-format` 明确报错（升级前的明文 Secret 需重新录入一次），认证失败的按 `secret-decrypt-failed` 报错——绝不返回密文、空串或垃圾数据。`secret.key` 丢失或替换后旧值不可恢复。
 * API Key 通过 `Provider.apiKeySecretId` 引用 Secret，Provider 记录中只有掩码；`GET /api/providers/:id/api-key` 需带 `X-AgentFabric-Reveal: 1` 请求头确认，返回的明文不进入任何日志。
-* Git 凭据只在单次 Git 操作期间 materialize 到 `AGENTFABRIC_DATA_DIR/git-credentials/<op>-<random>`（操作结束立即删除）：HTTPS 走 `GIT_ASKPASS` + 子进程环境变量，SSH 走 `0600` 私钥文件 + `core.sshCommand`（`StrictHostKeyChecking=yes`）。远端 URL 始终不含凭据，`.git/config` 里也没有。
 * Skill / MCP provisioning 落在 `AGENTFABRIC_DATA_DIR/provisioning/<runId>`，Run 结束即删除；生成的 MCP 配置是 `0600` 文件（可能含注入的 Secret 值），同样不进入日志与 API 响应。
 * 通知 Webhook 的 URL 与 header 值本身即凭据（Slack Incoming Webhook 的路径就是 token），因此在事件、日志与 `GET /api/config` 中一律脱敏（URL → `scheme://host/***`，header 值 → `***`）；配置错误的通知在 Run 上以 `notification-failed` 事件可见，绝不静默丢弃。
 * 存储层只保存生成时算出来的结果，读路径不重新解析、不重新投影、不做格式修补。
@@ -868,8 +839,6 @@ Validation 阶段同样受这份 policy 约束：validation 容器与 agent 容�
 # （可用 AGENTFABRIC_API 或全局 --api <url> 覆盖，--json 输出原始 JSON）
 # API Token 按 --token > AGENTFABRIC_TOKEN > <dataDir>/token 的顺序解析；找不到就报错，
 # 绝不发出未认证的请求。token 值不会出现在任何输出里，只有文件路径。
-# 注意 --token 的两种含义：写在子命令之前是 API token（全局选项），
-# `af source-credentials add-https --token` 是 Git 凭据值（子命令选项）。
 # 可重复选项（providers --header、models --param、agents --tool、run --tool）
 # 每次出现追加一个值：`--tool read --tool edit` 得到两个工具；给 `providers update`
 # 传 --header 同样生效（此前被静默丢弃）；`providers --enabled false` 可把已禁用的
@@ -969,15 +938,15 @@ packages/
              Kanban 会话（node-pty 终端 / DSH ACP 聊天 / WebSocket / agent 启动契约）
   cli/       af 命令行（对接 REST API）
   web/       React + Vite Web UI
-docker/      pi.Dockerfile / dsh.Dockerfile（容器化 Pi / DSH 的参考镜像）
+docker/      opencode.Dockerfile / pi.Dockerfile / dsh.Dockerfile（容器化 Harness 的参考镜像）
 docs/        harness-image-contract.md（容器化 Harness 镜像必须满足的契约）、
-             interaction-audit-2026-10-25.md（交互逻辑审查报告：已审交互面、发现的问题与修法、验证现状）、
-             refactor-verification-2026-11-01.md（重构后深度核查报告：40 类问题、修法取舍、回归测试清单）、
+             ui-design-system.md（视觉令牌与组件验收标准）、
+             interaction-audit-2026-10-25.md（历史交互审查报告）、
+             refactor-verification-2026-11-01.md（历史重构核查报告）、
              kanban-dsh-acp.md / .html（Kanban 卡片驱动 DSH 的 ACP 实现原理，HTML 为可视化版）
 scripts/     build-harness-images.sh（构建 Harness 镜像）、
              e2e-workspace-board-task.mjs（工作区→看板→Task 执行走查，`npm run e2e`）、
              fix-node-pty.js（修复 node-pty 预建 spawn-helper 的可执行位）
-specs/       各阶段设计文档（历史归档，实现以代码为准）
 ```
 
 ## 已知边界
@@ -986,9 +955,9 @@ specs/       各阶段设计文档（历史归档，实现以代码为准）
 * 持久化使用 JSON 文件，面向单机部署。
 * Codex / Claude Code 仅支持本地执行，容器化被明确拒绝。
 * DSH 没有官方容器镜像，容器化执行需自备镜像（参考 `docker/dsh.Dockerfile`）；Pi 同理（`docker/pi.Dockerfile`）。两者都不会自动构建镜像，也不会回退到普通 node 镜像——未配置 `runtime.image` 时拒绝启动。
-* Network `allowedHosts` / `blockedHosts` 与 Filesystem `allowedPaths` / `deniedPaths` 未做细粒度强制（仅支持整体开关与只读挂载：`enabled=false` → `--network none`，`readOnly` → 只读挂载）。agent 容器与 validation 容器都遵守同一个整体开关。
+* Network `allowedHosts` / `blockedHosts` 与 Filesystem `allowedPaths` / `deniedPaths` 未做细粒度强制（仅支持整体开关与只读挂载：`enabled=false` → `--network none`，`readOnly` → 只读挂载）。agent 容器遵守这个整体开关。
 * Agent Profiles 的 Web UI 入口未开放（API 与 CLI 可用）。
-* Workspace 的 Snapshot / Fork / Diff 等高级能力未提供（Managed Workspace 的 Lock 已提供；Task 的最终 diff 以 artifact 形式提供）。
+* Workspace 的 Snapshot / Fork / Diff 等高级能力未提供。
 * **Secret 加密不做数据迁移**：升级前写入的明文 Secret 在读取时按 `secret-legacy-format` 明确报错，需要重新录入一次（值本身无法从旧记录恢复）。`secret.key` 必须随数据目录一起备份，丢失后已加密的值不可恢复。
 * 通知只在**终态**触发一次，没有「开始 / 进度 / 卡住」类事件，也没有按事件类型分别配置订阅。
 * **Kanban（v13）本期边界**：
@@ -998,8 +967,9 @@ specs/       各阶段设计文档（历史归档，实现以代码为准）
   * 第一期没有 diff / review / commit / PR、依赖链与 auto-review；Review 列只表示「agent 完成一轮」，不是代码审查。
   * 第一期只做「创建」：不能在看板里编辑已有卡片的 prompt / 标题 / agent / 执行模式（改需求请在详情里 restart 或新建卡片），也不支持粘贴 / 拖拽图片。
   * 没有单独的「Start in plan mode」开关（用 agent 的 **Plan** 权限模式表达同一意图），也没有 forge 的 auto-review（commit / PR）选项——Review 列由 hooks / ACP turn 自动推进且不产生提交。Worktree 卡片在新目录里首次启动时，Claude Code 可能弹一次工作区信任确认，属于 CLI 自身行为。
-  * DSH 没有官方交互 TUI；看板改用 ACP（`dsh --profile acp`）在卡片详情里渲染聊天，但 ACP app 是自动化面：没有 DSH 的 plan / todo / 终端卡片呈现，没有 `session/load`（本期不做 resume），也没有 DSH 的模型选择器（ACP 的 `configOptions` 未接到卡片的 model）。一个卡片同时只跑一个 ACP 进程；聊天记录只在内存，重启后旧卡片的聊天打不开，只能 restart 起新会话。本次改动前启动的卡片没有 `transport` 字段，按纯输出终端展示（不迁移）。DSH 需要 0.2.1+（自带 acp profile）；首次 `dsh --profile acp` 会从模板生成 profile，探测失败以 `kanban-agent-profile-missing` 报错。Claude Code / Pi / OpenCode 是否可用取决于本机 PATH，缺失时启动报 `kanban-agent-not-installed`。Pi 没有 hooks，进 Review 需要 Mark for review。
-  * 会话输出不落盘：终端字节与 ACP 聊天记录都只在内存，服务重启后不能回放上一次会话；WS 不自动重连。
+  * DSH 没有官方交互 TUI；看板改用 ACP（`dsh --profile acp`）在卡片详情里渲染聊天。ACP app 是自动化面：没有 DSH 的 plan / todo / 终端卡片呈现。一个卡片同时只跑一个 ACP 进程。DSH 需要 0.2.1+（自带 acp profile）；首次 `dsh --profile acp` 会从模板生成 profile，探测失败以 `kanban-agent-profile-missing` 报错。Claude Code / Pi / OpenCode 是否可用取决于本机 PATH，缺失时启动报 `kanban-agent-not-installed`。Pi 没有 hooks，进 Review 需要 Mark for review。
+  * 终端字节只在内存，服务重启后不能回放终端输出；ACP 聊天记录已落盘，重启后可查看并续跑。WS 不自动重连。
+
 ## 测试
 
 ```bash
@@ -1011,13 +981,11 @@ npm run build                                    # 构建全部 workspace（含 
 
 测试脚本按 glob 收集 `src/*.test.ts`（core / runtimes / server），新增测试文件不需要改配置。
 
-core 测试覆盖 store / secret / mock run / cost / event bus / policy / git workspace，容器生命周期策略与 keep-alive 租约，同 Harness Native Resume 与跨 Harness Handoff，Handoff 上下文选择、预算账目与渲染语义，能力声明与随执行后端收窄。
-
-core 测试覆盖 store / secret / mock run / cost / event bus / policy / git workspace，容器生命周期策略与 keep-alive 租约，同 Harness Native Resume 与跨 Harness Handoff，Handoff 上下文选择、预算账目与渲染语义，能力声明与随执行后端收窄，以及看板领域（工作区 / 卡片 / 会话投影到 Task + Run）。
+core 测试覆盖 store / secret / mock run / cost / event bus / policy，容器生命周期策略与 keep-alive 租约，同 Harness Native Resume 与跨 Harness Handoff，Handoff 上下文选择、预算账目与渲染语义，能力声明与随执行后端收窄，以及看板重启恢复（`kanbanRecovery.test.ts`）。
 
 `packages/server/src/auth.test.ts` 覆盖本地 API 认证（Bearer / Cookie / 拒 query string / loopback CORS）、大小写变体的 API 路径同样要求认证、api-key reveal 确认、config 往返（脱敏 URL 与 header 掩码不被写回覆盖；掩码但无存储值 → 400 `config-invalid`；畸形 JSON → 400 `invalid-request`）与优雅停机。
 
-v13 看板测试：`src/v13.kanban.test.ts` 覆盖 folder-first 目录、workspace 类型识别（none / git / multi-git / google-repo）、worktree 仅限 Git 项目根、多 direct 会话、卡片移动白名单、session → 列迁移、重启标记 interrupted 与删除级联、卡片标题派生、同目录去重、worktree base ref 存取，以及**看板统一**的关键断言：卡片首次启动产出 Task + Run（Run id 即会话句柄 id）、重跑同一卡片只新增 Run 而不新增 Task、续聊复用原 Run、三种终态的 `Task.execution` 投影、删除卡片是软删除、`board` 设置部分合并；`packages/server/src/kanban.terminal.test.ts` 用**真实 PTY** 验证 spawn / 输出 / 退出码 / resize / 进程组 stop / scrollback 上限；`packages/server/src/kanban.acp.test.ts` 用 fake ACP peer（stdio JSON-RPC，与 `dsh --profile acp` 同形）验证 initialize / session/new / 流式 update / 权限请求往返 / cancel / close / 进程退出（含真实 DSH 会在 stdout 打的非 JSON 噪声行）与 `session/resume` 能力广告 / 未广告时拒绝，并单独测 `AcpChatProjector` 按 `messageId` 聚合 chunk、按 `toolCallId` 合并 `tool_call_update`、从保存的转录恢复且不重用 id；`packages/server/src/kanban.transcript.test.ts` 覆盖转录原子读写、shutdown 同步写、损坏 / 旧版本文档按「没有历史」处理与按 session 删除；`packages/server/src/kanban.acp.runtime.test.ts` 把 fake `dsh` 放进 PATH，端到端跑真实 KanbanSessionRuntime：握手期 attach 与提前 prompt 被拒（`kanban-agent-starting`）、权限卡片问答、turn → Review、进程保持、同会话追问、stop 后 replay 已保存转录（`live:false` / `canResume:true`）、服务端重启后记录 `interrupted` 且转录仍可查看、`resume` 帧重新 spawn 并走 `session/resume` 续跑、二次重启仍能看到全部对话；`packages/server/src/kanban.agents.test.ts` 钉住 DSH 的 `--profile acp`、`transport: "acp"`、三种权限预设经 `DSH_PERMISSION_MODE` 环境变量传入（默认 workspace-write）与「prompt 不进 argv」；`packages/server/src/kanban.modelCatalog.test.ts` 覆盖 ACP / Pi / OpenCode / Claude 的模型列表解析与 Claude 别名回退；`packages/server/src/kanban.routes.test.ts` 用 fake CLI 端到端验证 REST + WebSocket（未认证升级被拒、restore 快照、输入、resize、stop）、真实 `git worktree` 隔离与 base ref 检出、目录浏览接口、非 Git 目录的询问/确认/去重，以及 Claude Stop hook → 自动 Review、输入 → 回 In Progress、hook token 拒绝；`packages/server/src/kanban.hooks.test.ts` 覆盖 Claude settings / OpenCode plugin 的生成与 ESM 语法。
+看板测试覆盖 folder-first 目录、workspace 类型识别（none / git / multi-git / google-repo）、worktree 仅限 Git 项目根、多 direct 会话、卡片移动白名单、session → 列迁移、重启标记 interrupted 与删除级联、卡片标题派生、同目录去重、worktree base ref 存取，以及**看板统一**的关键断言：卡片首次启动产出 Task + Run（Run id 即会话句柄 id）、重跑同一卡片只新增 Run 而不新增 Task、续聊复用原 Run、三种终态的 `Task.execution` 投影、删除卡片是软删除、`board` 设置部分合并；`packages/server/src/kanban.terminal.test.ts` 用**真实 PTY** 验证 spawn / 输出 / 退出码 / resize / 进程组 stop / scrollback 上限；`packages/server/src/kanban.acp.test.ts` 用 fake ACP peer（stdio JSON-RPC，与 `dsh --profile acp` 同形）验证 initialize / session/new / 流式 update / 权限请求往返 / cancel / close / 进程退出（含真实 DSH 会在 stdout 打的非 JSON 噪声行）与 `session/resume` 能力广告 / 未广告时拒绝，并单独测 `AcpChatProjector` 按 `messageId` 聚合 chunk、按 `toolCallId` 合并 `tool_call_update`、从保存的转录恢复且不重用 id；`packages/server/src/kanban.transcript.test.ts` 覆盖转录原子读写、shutdown 同步写、损坏 / 旧版本文档按「没有历史」处理与按 session 删除；`packages/server/src/kanban.acp.runtime.test.ts` 把 fake `dsh` 放进 PATH，端到端跑真实 KanbanSessionRuntime：握手期 attach 与提前 prompt 被拒（`kanban-agent-starting`）、权限卡片问答、turn → Review、进程保持、同会话追问、stop 后 replay 已保存转录（`live:false` / `canResume:true`）、服务端重启后记录 `interrupted` 且转录仍可查看、`resume` 帧重新 spawn 并走 `session/resume` 续跑、二次重启仍能看到全部对话；`packages/server/src/kanban.agents.test.ts` 钉住 DSH 的 `--profile acp`、`transport: "acp"`、三种权限预设经 `DSH_PERMISSION_MODE` 环境变量传入（默认 workspace-write）与「prompt 不进 argv」；`packages/server/src/kanban.modelCatalog.test.ts` 覆盖 ACP / Pi / OpenCode / Claude 的模型列表解析与 Claude 别名回退；`packages/server/src/kanban.routes.test.ts` 用 fake CLI 端到端验证 REST + WebSocket（未认证升级被拒、restore 快照、输入、resize、stop）、真实 `git worktree` 隔离与 base ref 检出、目录浏览接口、非 Git 目录的询问/确认/去重，以及 Claude Stop hook → 自动 Review、输入 → 回 In Progress、hook token 拒绝；`packages/server/src/kanban.hooks.test.ts` 覆盖 Claude settings / OpenCode plugin 的生成与 ESM 语法。
 
 端到端验证（真实 server + 真实 harness CLI）：
 

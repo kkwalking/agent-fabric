@@ -34,7 +34,6 @@ const zh = {
   "settings.nav.notifications": "通知",
   "settings.nav.harness": "Local Harness",
   "settings.nav.docker": "Docker",
-  "settings.nav.retry": "自动重试",
   "settings.nav.trash": "回收站",
   "settings.nav.about": "关于",
   "settings.save": "保存",
@@ -48,7 +47,6 @@ const zh = {
   "settings.discard": "放弃改动",
   "settings.restartHint": "这些设置从下一个任务开始生效。",
   "settings.saveFailed": "没有保存成功，页面上的值没有写入配置：",
-  "settings.retryLive": "自动重试的取值在下次重试判定时生效，不需要重启。",
 
   /* ---- file card ---- */
   "settings.file.title": "配置文件",
@@ -133,25 +131,14 @@ const zh = {
   "harness.source.login-shell": "登录 shell 的 PATH",
 
   /* ---- docker ---- */
-  "docker.socket": "Docker socket 路径（留空使用默认）",
   "docker.checking": "正在检测 Docker…",
   "docker.ready": "Docker 可用（服务端 {version}）— 容器化隔离 Runtime 可以启动。",
   "docker.missing": "未安装 Docker — 需要隔离运行时（容器）的任务无法启动，请先安装 Docker Desktop 或 OrbStack。",
   "docker.stopped": "Docker 已安装但守护进程没有运行 — 请先启动 Docker Desktop / OrbStack，再点下面的「重新检测」。",
   "docker.failed": "无法确认 Docker 状态 — 详情见下方输出。",
   "docker.recheck": "重新检测",
-  "docker.image": "默认容器镜像",
   "docker.description":
-    "容器化运行时使用本机的 Docker。运行时自身没有指定镜像时，才使用这里的默认镜像；单个运行的镜像在运行时设置里配置。",
-
-  /* ---- retry ---- */
-  "retry.description":
-    "只自动重试环境原因导致的失败（网络抖动、验证沙箱没起来、推送前远端状态已变）。代理自己判定失败、超时或测试不通过的任务不会自动重试。",
-  "retry.enabled": "启用自动重试（默认开启）",
-  "retry.maxAttempts": "一次失败过程内的总尝试次数（含第一次）",
-  "retry.baseDelay": "退避基数（毫秒）",
-  "retry.maxDelay": "退避上限（毫秒）",
-  "retry.formula": "第 N 次重试前等待 基数 × 2^(N-1)，不超过上限。",
+    "检查本机 Docker 是否可用于容器化运行时。每个运行时需要显式指定自己的镜像。",
 
   /* ---- sidebar ---- */
   "nav.tasks": "任务",
@@ -1185,7 +1172,6 @@ const zh = {
   "lifecycle.sub": "任务生命周期：{phase}",
   "lifecycle.runningSuffix": " · 运行中",
   "lifecycle.failStage": "在 {stage} 阶段失败",
-  "lifecycle.autoRetry": "自动重试第 {n} 次（[{code}]）将在约 {seconds} 秒后开始；下面的手动操作仍然可用。",
   "lifecycle.retryAgent": "重试 agent 运行",
   "lifecycle.retryHintAgent": "重试会在同一工作区开始一次新的运行",
   "lifecycle.field.workspace": "工作区",
@@ -1253,7 +1239,6 @@ const en: Record<MessageKey, string> = {
   "settings.nav.notifications": "Notifications",
   "settings.nav.harness": "Local Harness",
   "settings.nav.docker": "Docker",
-  "settings.nav.retry": "Automatic retry",
   "settings.nav.trash": "Trash",
   "settings.nav.about": "About",
   "settings.save": "Save",
@@ -1267,7 +1252,6 @@ const en: Record<MessageKey, string> = {
   "settings.discard": "Discard changes",
   "settings.restartHint": "These settings apply from the next task.",
   "settings.saveFailed": "Not saved — the value on this page was not written to the config file:",
-  "settings.retryLive": "Automatic retry values apply to the next retry decision — no restart needed.",
 
   "settings.file.title": "Configuration file",
   "settings.file.path": "Path",
@@ -1345,24 +1329,14 @@ const en: Record<MessageKey, string> = {
   "harness.source.user-dirs": "a package manager's install folder",
   "harness.source.login-shell": "the login shell's PATH",
 
-  "docker.socket": "Docker socket path (empty for the default)",
   "docker.checking": "Checking Docker…",
   "docker.ready": "Docker is available (server {version}) — containerized runtimes can start.",
   "docker.missing": "Docker is not installed — tasks that need an isolated (containerized) runtime cannot start. Install Docker Desktop or OrbStack first.",
   "docker.stopped": "Docker is installed but its daemon is not running — start Docker Desktop / OrbStack, then press Re-check.",
   "docker.failed": "Docker status could not be determined — see the output below.",
   "docker.recheck": "Re-check",
-  "docker.image": "Default container image",
   "docker.description":
-    "Containerized runtimes use the machine's own Docker. This default image is used only when a runtime has none of its own; a single run's image is set on the runtime.",
-
-  "retry.description":
-    "Only failures caused by the environment are retried automatically (a network blip, a validation sandbox that did not start, a remote that changed before a push). A task the agent failed, that timed out, or whose tests failed is never retried automatically.",
-  "retry.enabled": "Enable automatic retry (on by default)",
-  "retry.maxAttempts": "Total attempts in one failure episode, including the first",
-  "retry.baseDelay": "Backoff base (ms)",
-  "retry.maxDelay": "Backoff cap (ms)",
-  "retry.formula": "The wait before retry N is base × 2^(N-1), capped at the maximum.",
+    "Check whether local Docker is available for containerized runtimes. Each runtime must specify its own image.",
 
   "nav.tasks": "Tasks",
   "nav.kanban": "Kanban",
@@ -2393,7 +2367,6 @@ const en: Record<MessageKey, string> = {
   "lifecycle.sub": "Task lifecycle: {phase}",
   "lifecycle.runningSuffix": " · running",
   "lifecycle.failStage": "Failed during {stage}",
-  "lifecycle.autoRetry": "Automatic retry {n} of [{code}] starts in about {seconds}s. Manual actions below stay available.",
   "lifecycle.retryAgent": "Retry agent run",
   "lifecycle.retryHintAgent": "retry starts a new run on the same workspace",
   "lifecycle.field.workspace": "Workspace",

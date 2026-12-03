@@ -374,9 +374,10 @@ export interface Workspace {
 }
 
 /**
- * A single writer lease over a Workspace (v11 §36). One managed workspace
- * has at most one active writer at a time; a second writer is refused with
- * `workspace-locked` instead of corrupting the working tree.
+ * A single writer lease over a Workspace (v11 §36), kept for the read-only
+ * `GET /api/workspace-locks` compatibility endpoint. This build no longer
+ * acquires or releases locks; records written by an older build are returned
+ * as they were stored.
  */
 export interface WorkspaceLock {
   id: ID;
@@ -464,25 +465,7 @@ export interface TaskExecution {
    * stays completed, whatever a later step does.
    */
   stages?: TaskStageStates;
-  /**
-   * Auto-retry bookkeeping for the current failure episode: how many automatic
-   * retries the policy has already spent, and — while one is scheduled — when
-   * it will start.
-   */
-  autoRetry?: TaskAutoRetryState;
   updatedAt: string;
-}
-
-/** See `TaskExecution.autoRetry`. */
-export interface TaskAutoRetryState {
-  /** Automatic retries already spent in this failure episode. */
-  attempts: number;
-  /** The transient code that triggered the latest retry. */
-  code: string;
-  /** Set while a retry is scheduled (waiting out the backoff). */
-  nextAt?: string;
-  /** Set when the latest automatic retry actually started. */
-  at?: string;
 }
 
 /** Monotonic per-stage outcomes of one Task. */
@@ -1031,9 +1014,6 @@ export type EventType =
   | "provisioning.prepared"
   | "provisioning.cleaned"
   | "task.recovered"
-  | "task.retry.scheduled"
-  | "task.retry.started"
-  | "task.retry.skipped"
   | "container.reused"
   | "container.retained"
   | "container.destroyed"
@@ -1217,10 +1197,6 @@ export interface AppConfig {
     host?: string;
     port?: number;
   };
-  docker?: {
-    socket?: string;
-    defaultImage?: string;
-  };
   opencode?: {
     bin?: string;
   };
@@ -1250,34 +1226,12 @@ export interface AppConfig {
     modelId?: string;
   };
   notifications?: NotificationConfig;
-  autoRetry?: AutoRetryConfig;
   /**
    * Providers and their models. The file is the source: saving the LLM page
    * rewrites this section, and editing it by hand and applying it replaces the
    * whole set (a provider left out of the file is removed).
    */
   providers?: ConfigProvider[];
-}
-
-/**
- * Automatic retry of transient (environment / infrastructure) failures.
- *
- * Only failures the environment caused are retried automatically — a network
- * blip, a validation sandbox that could not start, a push that failed after
- * its remote-state re-check. An agent that failed its task, timed out, or a
- * test that failed stays a human decision (v11 §31). The automatic path calls
- * exactly the same Retry Agent / Retry Validation / Retry Publish operations
- * the UI and API expose; it never invents a generic "retry task".
- */
-export interface AutoRetryConfig {
-  /** Default true; set false to disable automatic retries entirely. */
-  enabled?: boolean;
-  /** Total attempts in one failure episode, including the first. Default 2. */
-  maxAttempts?: number;
-  /** Backoff base; the wait before the Nth retry is `base * 2^(N-1)`. */
-  baseDelayMs?: number;
-  /** Backoff cap. */
-  maxDelayMs?: number;
 }
 
 /**

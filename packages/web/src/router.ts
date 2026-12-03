@@ -55,7 +55,6 @@ export type SettingsSection =
   | "notifications"
   | "harness"
   | "docker"
-  | "retry"
   | "trash"
   | "about";
 
@@ -66,7 +65,6 @@ const SETTINGS_SECTIONS: ReadonlyArray<SettingsSection> = [
   "notifications",
   "harness",
   "docker",
-  "retry",
   "trash",
   "about",
 ];

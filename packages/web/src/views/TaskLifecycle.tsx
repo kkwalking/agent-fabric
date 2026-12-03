@@ -36,13 +36,9 @@ export function TaskLifecycleView({ taskId }: { taskId: string }) {
   );
 
   const inFlight = detail.data && ["preparing", "running"].includes(detail.data.status);
-  // A failed task with a retry scheduled is still moving: poll it too, so the
-  // retry starting (and the phase advancing past "failed") shows up.
-  const retryPending = Boolean(detail.data?.task?.execution?.autoRetry?.nextAt);
-
   // Poll while the lifecycle is in flight so the phase advances visibly — and
   // only while the window is visible (see `usePolling`).
-  usePolling(detail.reload, 2000, Boolean(inFlight || retryPending));
+  usePolling(detail.reload, 2000, Boolean(inFlight));
 
   if (detail.error) return <ErrorBox message={detail.error} />;
   if (!detail.data) return <div className="muted">{t("common.loading")}</div>;
@@ -85,15 +81,6 @@ export function TaskLifecycleView({ taskId }: { taskId: string }) {
         <div className="card fail-box">
           <div className="fail-title">{t("lifecycle.failStage", { stage: failure.stage })}</div>
           <div className="fail-reason">[{failure.code}] {failure.message}</div>
-          {execution.autoRetry?.nextAt && (
-            <div className="fail-reason muted">
-              {t("lifecycle.autoRetry", {
-                n: execution.autoRetry.attempts,
-                code: execution.autoRetry.code,
-                seconds: Math.max(0, Math.round((Date.parse(execution.autoRetry.nextAt) - Date.now()) / 1000)),
-              })}
-            </div>
-          )}
           <div className="fail-actions">
             {d.retry.agent && (
               <button className="small primary" disabled={busy !== null} onClick={() => act("retry-run", "agent")}>

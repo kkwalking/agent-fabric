@@ -1099,14 +1099,13 @@ test("a malformed session id in a socket upgrade is rejected without taking the 
 });
 
 /**
- * A started card is a real Task of a real Project (spec
- * `kanban-task-unification` §六 2–5):
+ * Starting a card creates a Task in the card's board workspace. This test
+ * checks that
  *
- * - 2: adding a folder creates an ordinary `Project` with a `directory` source;
- * - 3: `start` produces one Task on the card's Project, in the Project's
- *   external Workspace whose path is the folder, plus one Run;
- * - 4: rerunning the card adds a Run, never a second Task;
- * - 5: a failed session leaves the Run and `Task.execution` saying so, and the
+ * - adding a folder creates a board workspace whose `path` is that folder;
+ * - `start` produces one Task in the folder's external Workspace, plus one Run;
+ * - rerunning the card adds a Run under the same Task;
+ * - a failed session leaves the Run and `Task.execution` saying so, and the
  *   read path returns exactly what was written.
  */
 test("a started card is a Task of its Workspace, with one Run per start", async () => {
@@ -1117,7 +1116,7 @@ test("a started card is a Task of its Workspace, with one Run per start", async 
       rootPath: projectDir,
     });
 
-    // 2. The board project is a Project with a directory source.
+    // 2. The board project is a Workspace backed by the folder.
     assert.ok(project.board);
     assert.equal(project.path, projectDir);
     const { card } = await api<{ card: { id: string; workspaceId?: string } }>(
@@ -1146,7 +1145,7 @@ test("a started card is a Task of its Workspace, with one Run per start", async 
     assert.deepEqual(allTasks.map((task) => task.id), [taskId]);
     const task = await api<Task>(h, "GET", `/api/tasks/${taskId}`);
     assert.equal(task.title, "do the thing");
-    // The folder is the Project's external Workspace, and it is the folder.
+    // The folder is the card's external Workspace, and it is the folder.
     const workspaces = await api<Workspace[]>(h, "GET", "/api/workspaces");
     const workspace = workspaces.find((entry) => entry.id === task.workspaceId);
     assert.ok(workspace);

@@ -1,6 +1,6 @@
 # Kanban 卡片驱动 DSH：ACP 实现原理
 
-本文讲**一张 Kanban 卡片通过 ACP（Agent Client Protocol）驱动 DSH 时，AgentFabric 里发生了什么**：进程怎么起、协议怎么谈、界面数据从哪来、重启后凭什么还能接着聊。规格层面的约定见 `specs/v13.md`，本文讲实现。
+本文讲**一张 Kanban 卡片通过 ACP（Agent Client Protocol）驱动 DSH 时，AgentFabric 里发生了什么**：进程怎么起、协议怎么谈、界面数据从哪来、重启后凭什么还能接着聊。服务端实现见 [Kanban 源码](../packages/server/src/kanban/)。
 
 可视化版（一页图纸，适合快速建立整体印象）：`docs/kanban-dsh-acp.html`，浏览器直接打开即可。
 

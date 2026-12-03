@@ -39,7 +39,6 @@ const SECTIONS: SectionDef[] = [
   { id: "notifications", label: "settings.nav.notifications", icon: "bell" },
   { id: "harness", label: "settings.nav.harness", icon: "terminal" },
   { id: "docker", label: "settings.nav.docker", icon: "box" },
-  { id: "retry", label: "settings.nav.retry", icon: "refresh" },
   { id: "trash", label: "settings.nav.trash", icon: "archive" },
   { id: "about", label: "settings.nav.about", icon: "cpu" },
 ];
@@ -304,8 +303,7 @@ export function SettingsView({ section, onSection, onClose }: SettingsProps) {
               <NotificationsSection config={config} save={saveSection} />
             )}
             {config && current.id === "harness" && <HarnessSection config={config} save={saveSection} />}
-            {config && current.id === "docker" && <DockerSection config={config} save={saveSection} />}
-            {config && current.id === "retry" && <RetrySection config={config} save={saveSection} />}
+            {config && current.id === "docker" && <DockerSection />}
             {config && current.id === "trash" && (
               <div className="settings-page settings-page-wide">
                 <h2 className="settings-page-title">{t("settings.nav.trash")}</h2>
@@ -926,45 +924,11 @@ function HarnessCliState(props: { row?: HarnessCliRow; detecting: boolean }) {
   );
 }
 
-function DockerSection(props: { config: Record<string, unknown>; save: SaveSection }) {
+function DockerSection() {
   const { t } = useI18n();
-  const stored = (props.config.docker ?? {}) as { socket?: string; defaultImage?: string };
-  const initial = { socket: stored.socket ?? "", image: stored.defaultImage ?? "" };
-  const [form, setForm] = useState(initial);
-  const [busy, setBusy] = useState(false);
-  const [formError, setFormError] = useState<string | null>(null);
-  const dirty = JSON.stringify(form) !== JSON.stringify(initial);
-  const save = async () => {
-    setBusy(true);
-    setFormError(null);
-    try {
-      await props.save({ docker: { socket: form.socket.trim(), defaultImage: form.image.trim() } });
-    } catch (e) {
-      setFormError(e instanceof Error ? e.message : String(e));
-    } finally {
-      setBusy(false);
-    }
-  };
   return (
     <Page title="settings.nav.docker" description={t("docker.description")}>
-      <Field label={t("docker.socket")}>
-        <input
-          className="mono"
-          value={form.socket}
-          placeholder="/var/run/docker.sock"
-          onChange={(e) => setForm({ ...form, socket: e.target.value })}
-        />
-      </Field>
-      <Field label={t("docker.image")}>
-        <input
-          className="mono"
-          value={form.image}
-          placeholder="agentfabric-opencode:latest"
-          onChange={(e) => setForm({ ...form, image: e.target.value })}
-        />
-      </Field>
       <DockerStatus />
-      <SaveRow dirty={dirty} saving={busy} onSave={() => void save()} onDiscard={() => setForm(initial)} hint="settings.restartHint" error={formError} />
     </Page>
   );
 }
@@ -1013,84 +977,6 @@ function DockerStatus() {
         {busy ? t("docker.checking") : t("docker.recheck")}
       </button>
     </div>
-  );
-}
-
-function RetrySection(props: { config: Record<string, unknown>; save: SaveSection }) {
-  const { t } = useI18n();
-  const stored = (props.config.autoRetry ?? {}) as {
-    enabled?: boolean;
-    maxAttempts?: number;
-    baseDelayMs?: number;
-    maxDelayMs?: number;
-  };
-  const initial = {
-    enabled: stored.enabled !== false,
-    maxAttempts: stored.maxAttempts != null ? String(stored.maxAttempts) : "",
-    baseDelay: stored.baseDelayMs != null ? String(stored.baseDelayMs) : "",
-    maxDelay: stored.maxDelayMs != null ? String(stored.maxDelayMs) : "",
-  };
-  const [form, setForm] = useState(initial);
-  const [busy, setBusy] = useState(false);
-  const [formError, setFormError] = useState<string | null>(null);
-  const dirty = JSON.stringify(form) !== JSON.stringify(initial);
-  const numberOrUndefined = (text: string) => (text.trim() === "" ? undefined : Number(text));
-  const save = async () => {
-    setBusy(true);
-    setFormError(null);
-    try {
-      await props.save({
-        autoRetry: {
-          enabled: form.enabled,
-          ...(numberOrUndefined(form.maxAttempts) !== undefined ? { maxAttempts: Number(form.maxAttempts) } : {}),
-          ...(numberOrUndefined(form.baseDelay) !== undefined ? { baseDelayMs: Number(form.baseDelay) } : {}),
-          ...(numberOrUndefined(form.maxDelay) !== undefined ? { maxDelayMs: Number(form.maxDelay) } : {}),
-        },
-      });
-    } catch (e) {
-      setFormError(e instanceof Error ? e.message : String(e));
-    } finally {
-      setBusy(false);
-    }
-  };
-  return (
-    <Page title="settings.nav.retry" description={t("retry.description")}>
-      <label className="settings-switch">
-        <input type="checkbox" checked={form.enabled} onChange={(e) => setForm({ ...form, enabled: e.target.checked })} />
-        <span>{t("retry.enabled")}</span>
-      </label>
-      <div className="form-grid-2">
-        <Field label={t("retry.maxAttempts")}>
-          <input
-            className="mono"
-            value={form.maxAttempts}
-            placeholder="2"
-            inputMode="numeric"
-            onChange={(e) => setForm({ ...form, maxAttempts: e.target.value })}
-          />
-        </Field>
-        <Field label={t("retry.baseDelay")}>
-          <input
-            className="mono"
-            value={form.baseDelay}
-            placeholder="2000"
-            inputMode="numeric"
-            onChange={(e) => setForm({ ...form, baseDelay: e.target.value })}
-          />
-        </Field>
-      </div>
-      <Field label={t("retry.maxDelay")}>
-        <input
-          className="mono"
-          value={form.maxDelay}
-          placeholder="60000"
-          inputMode="numeric"
-          onChange={(e) => setForm({ ...form, maxDelay: e.target.value })}
-        />
-      </Field>
-      <div className="settings-hint">{t("retry.formula")}</div>
-      <SaveRow dirty={dirty} saving={busy} onSave={() => void save()} onDiscard={() => setForm(initial)} hint="settings.retryLive" error={formError} />
-    </Page>
   );
 }
 

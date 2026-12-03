@@ -3,9 +3,9 @@
  * written, read and validated.
  *
  * It lives at `<dataDir>/config.json` (default `~/.fabric/config.json`, mode
- * 0600) and holds every `AppConfig` field: proxies, harness CLI paths, docker
- * overrides, handoff model, notifications, automatic retry. When the file does
- * not exist it is created from the effective config, with `$schema` pointing at
+ * 0600) and holds every `AppConfig` field, including proxies, harness CLI paths,
+ * the handoff model, and notifications. When the file does not exist it is
+ * created from the effective config, with `$schema` pointing at
  * the JSON Schema the server serves, so the file opens in an editor that offers
  * completion and inline documentation of each key.
  *
@@ -43,16 +43,14 @@ export function configFilePath(dataDir: string): string {
  *
  * `additionalProperties: false` is the useful user-facing part: a misspelled
  * key (`prox.enabled`) is reported by the editor instead of being ignored.
- * Durations and retry numbers carry a description saying which takes effect
- * when — the file is edited by hand, so "what happens if I leave it out" has to
- * be answerable from the file itself.
+ * Field descriptions document defaults and when changes take effect.
  */
 export const CONFIG_SCHEMA = {
   $schema: "https://json-schema.org/draft/2020-12/schema",
   $id: SCHEMA_ID,
   title: "AgentFabric configuration",
   description:
-    "AgentFabric settings. Saved by the Settings page, or edited by hand and applied with Restart; automatic retry values also apply to the next failure without a restart.",
+    "AgentFabric settings. Saved by the Settings page, or edited by hand and applied with Restart.",
   type: "object",
   additionalProperties: false,
   properties: {
@@ -77,15 +75,6 @@ export const CONFIG_SCHEMA = {
       properties: {
         host: { type: "string" },
         port: { type: "integer", minimum: 1, maximum: 65535 },
-      },
-    },
-    docker: {
-      type: "object",
-      title: "Docker",
-      additionalProperties: false,
-      properties: {
-        socket: { type: "string", description: "Docker socket path override." },
-        defaultImage: { type: "string", description: "Image used when a containerized runtime has none of its own." },
       },
     },
     opencode: { type: "object", additionalProperties: false, properties: { bin: { type: "string", description: "opencode CLI path. Empty: detected on this machine (PATH, the folders user tools are installed in, the login shell's PATH)." } } },
@@ -171,19 +160,6 @@ export const CONFIG_SCHEMA = {
             },
           },
         },
-      },
-    },
-    autoRetry: {
-      type: "object",
-      title: "Automatic retry",
-      description:
-        "Automatic retry of failures caused by the environment (network blip, sandbox that could not start). Takes effect on the next retry decision — no restart needed.",
-      additionalProperties: false,
-      properties: {
-        enabled: { type: "boolean", default: true, description: "Default true." },
-        maxAttempts: { type: "integer", minimum: 1, maximum: 10, description: "Attempts in one failure episode, including the first. Default 2." },
-        baseDelayMs: { type: "integer", minimum: 100, description: "Backoff base: the wait before retry N is base × 2^(N-1)." },
-        maxDelayMs: { type: "integer", minimum: 100, description: "Backoff cap." },
       },
     },
   },
