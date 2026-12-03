@@ -1,34 +1,17 @@
-/**
- * Tests for the v3 spec (v3.md): real Pi / OpenCode protocol adaptation
- * and containerized native-resume correctness.
- *
- * - §1/§2: pi fresh runs persist native sessions (never --no-session).
- * - §3: the fake harnesses only resume sessions that really exist in
- *   the mounted native state — resume cannot be faked into success.
- * - §4–§6: event mapping follows the real wire protocols (pi
- *   snake_case agent/turn/message/tool_execution events; opencode
- *   run --format json step_start/text/tool_use/step_finish/error).
- * - §7: local and docker share one parser (same event sets).
- * - §8/§9: real harness usage feeds Run Usage (tokens + cost).
- * - §10/§11: container image policy (pi refuses without an image;
- *   opencode defaults to the maintained official image).
- * - §13–§15: native resume requires same harness + same workspace +
- *   valid ref + existing native state + capability.
- */
+/** Tests for harness event mapping, usage, and host native-resume correctness (v3). */
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { existsSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { dockerCalls, freshHarness, makeFixtures, useBins, waitForRun, type Harness } from "./testkit.js";
+import { freshHarness, makeFixtures, useBins, waitForRun, type Harness } from "./testkit.js";
 import { mapOpenCodeEvent, extractOpenCodeSessionRef, parseOpenCodeUsage } from "../../runtimes/src/opencode.js";
 import {
   mapPiEvent,
   extractPiSessionRef,
   parsePiUsage,
-  PI_IMAGE_CONTRACT_HINT,
 } from "../../runtimes/src/pi.js";
-import type { Run, RunEvent } from "./types.js";
+import type { RunEvent } from "./types.js";
 
 /* ------------------------------------------------------------------ */
 /* §4/§5: pi event mapping follows the real wire protocol              */
@@ -275,7 +258,9 @@ test("pi local run persists a native session, resumes it, and records real usage
     assert.equal(cont.continuity, "resume");
     const second = await waitForRun(h.runService, cont.run.id);
     assert.equal(second.status, "completed");
-    const messages = (await h.runService.events(cont.run.id))
+    const resumedEvents = await h.runService.events(cont.run.id);
+    assert.ok(resumedEvents.some((event) => event.type === "runtime.session.resumed"));
+    const messages = resumedEvents
       .filter((e) => e.type === "agent.message")
       .map((e) => String(e.data?.content ?? ""));
     assert.ok(messages.some((c) => c.includes("pi resumed session " + ref.nativeSessionRef)));
@@ -327,7 +312,9 @@ test("opencode local run persists a native session, resumes it, and records real
     assert.equal(cont.continuity, "resume");
     const second = await waitForRun(h.runService, cont.run.id);
     assert.equal(second.status, "completed");
-    const messages = (await h.runService.events(cont.run.id))
+    const resumedEvents = await h.runService.events(cont.run.id);
+    assert.ok(resumedEvents.some((event) => event.type === "runtime.session.resumed"));
+    const messages = resumedEvents
       .filter((e) => e.type === "agent.message")
       .map((e) => String(e.data?.content ?? ""));
     assert.ok(messages.some((c) => c.includes(`opencode resumed session ${ref.nativeSessionRef}`)));
@@ -341,24 +328,23 @@ test("opencode local run persists a native session, resumes it, and records real
 /* §3: resume correctness follows real harness state                   */
 /* ------------------------------------------------------------------ */
 
-async function piDockerHarness(fx: ReturnType<typeof makeFixtures>): Promise<{ h: Harness; runtimeId: string; wsId: string }> {
+async function piHostHarness(fx: ReturnType<typeof makeFixtures>): Promise<{ h: Harness; runtimeId: string; wsId: string; agentDir: string }> {
   const h = await freshHarness();
   const ws = await h.workspaces.create({ name: "pi-ws", type: "local", path: mkdtempSync(join(tmpdir(), "af-ws-")) });
+  const agentDir = join(fx.dir, "pi-agent");
   const runtime = await h.runtimes.create({
-    name: "pi-docker",
+    name: "pi-host",
     kind: "pi",
-    containerized: true,
-    image: "fake/pi:1",
-    config: { containerCommand: ["node", fx.fakePi] },
+    env: { PI_CODING_AGENT_DIR: agentDir, FAKE_HARNESS_DUMP: join(fx.dir, "pi.jsonl") },
   });
-  return { h, runtimeId: runtime.id, wsId: ws.id };
+  return { h, runtimeId: runtime.id, wsId: ws.id, agentDir };
 }
 
-test("pi resume fails when the native state lost the session — success cannot be faked (v3 §3)", async () => {
+test("pi resume fails when the host session file is missing — success cannot be faked (v3 §3)", async () => {
   const fx = makeFixtures();
   const restore = useBins(fx);
   try {
-    const { h, runtimeId, wsId } = await piDockerHarness(fx);
+    const { h, runtimeId, wsId, agentDir } = await piHostHarness(fx);
     const { task, run } = await h.runService.submit({
       prompt: "start the work",
       runtimeId,
@@ -366,14 +352,9 @@ test("pi resume fails when the native state lost the session — success cannot 
     });
     const first = await waitForRun(h.runService, run.id);
     assert.equal(first.status, "completed");
-    const ref = h.runtimeSessions.list({ taskId: task.id })[0];
-    const state = h.nativeStates.get(ref.nativeStateId!)!;
-
-    // Wipe the session files but keep the state directory itself, so the
-    // resume gate still allows the attempt — the harness must then fail
-    // for real because its store no longer has the session.
-    rmSync(join(state.path, "agent"), { recursive: true, force: true });
-    assert.ok(existsSync(state.path));
+    // Pi owns the host session store. Removing its session files makes
+    // the CLI reject the persisted reference when AgentFabric resumes it.
+    rmSync(join(agentDir, "sessions"), { recursive: true });
 
     const cont = await h.runService.continueTask(task.id, { prompt: "continue the work" });
     assert.equal(cont.continuity, "resume");
@@ -389,25 +370,6 @@ test("pi resume fails when the native state lost the session — success cannot 
   }
 });
 
-test("native resume is unavailable when the native state directory vanished (v3 §13)", async () => {
-  const fx = makeFixtures();
-  const restore = useBins(fx);
-  try {
-    const { h, runtimeId, wsId } = await piDockerHarness(fx);
-    const { task, run } = await h.runService.submit({ prompt: "p1", runtimeId, workspaceId: wsId });
-    await waitForRun(h.runService, run.id);
-    const ref = h.runtimeSessions.list({ taskId: task.id })[0];
-    rmSync(h.nativeStates.get(ref.nativeStateId!)!.path, { recursive: true, force: true });
-
-    const options = h.runService.continueOptions(task.id);
-    assert.equal(options.resumeAvailable, false, "missing native state blocks resume");
-    assert.equal(options.suggestedMode, "handoff");
-    assert.match(options.explanation, /no runtime native state/);
-  } finally {
-    restore();
-  }
-});
-
 /* ------------------------------------------------------------------ */
 /* §13/§14/§23: workspace participates in resume compatibility         */
 /* ------------------------------------------------------------------ */
@@ -416,9 +378,10 @@ test("a different workspace never auto-resumes the old native session (v3 §14/�
   const fx = makeFixtures();
   const restore = useBins(fx);
   try {
-    const { h, runtimeId, wsId } = await piDockerHarness(fx);
+    const { h, runtimeId, wsId } = await piHostHarness(fx);
     const { task, run } = await h.runService.submit({ prompt: "work in workspace A", runtimeId, workspaceId: wsId });
-    await waitForRun(h.runService, run.id);
+    const first = await waitForRun(h.runService, run.id);
+    assert.equal(first.status, "completed", first.error);
 
     // Same harness, DIFFERENT workspace → must not resume session X.
     const wsB = await h.workspaces.create({ name: "ws-b", type: "local", path: mkdtempSync(join(tmpdir(), "af-ws-")) });
@@ -436,388 +399,59 @@ test("a different workspace never auto-resumes the old native session (v3 §14/�
     assert.match(switched.explanation, /workspace changed/);
 
     // The old session ref never reached the new run's harness command.
-    const calls = dockerCalls(fx).filter((c) => c.includes("fake/pi:1"));
-    const lastCall = calls[calls.length - 1];
-    assert.ok(!lastCall.includes("--session"), "workspace B run starts a fresh native session");
+    const second = await waitForRun(h.runService, switched.run.id);
+    assert.equal(second.status, "completed", second.error);
+    const launches = readFileSync(join(fx.dir, "pi.jsonl"), "utf8").trim().split("\n");
+    const { argv, cwd } = JSON.parse(launches.at(-1)!);
+    assert.equal(cwd, realpathSync(wsB.path!));
+    assert.ok(!argv.includes("--session"), "workspace B run starts a fresh native session");
 
-    // Same workspace again → resume is chosen.
-    const again = await h.runService.continueTask(task.id, { prompt: "continue in workspace A" });
+    // Staying in B resumes the fresh session started there.
+    const again = await h.runService.continueTask(task.id, { prompt: "continue in workspace B", workspaceId: wsB.id });
     assert.equal(again.continuity, "resume");
+    assert.equal(again.runtimeSessionRef?.id, second.runtimeSessionRefId);
     const finished = await waitForRun(h.runService, again.run.id);
-    assert.equal(finished.status, "completed");
-  } finally {
-    restore();
-  }
-});
-
-test("a local session cannot be resumed behind docker and vice versa (v3 §13)", async () => {
-  const fx = makeFixtures();
-  const restore = useBins(fx);
-  try {
-    const h = await freshHarness();
-    const ws = await h.workspaces.create({ name: "ws", type: "local", path: mkdtempSync(join(tmpdir(), "af-ws-")) });
-    const local = await h.runtimes.create({
-      name: "pi-local",
-      kind: "pi",
-      env: { PI_CODING_AGENT_DIR: join(fx.dir, "agent-local") },
-    });
-    const containerized = await h.runtimes.create({
-      name: "pi-docker",
-      kind: "pi",
-      containerized: true,
-      image: "fake/pi:1",
-      config: { containerCommand: ["node", fx.fakePi] },
-    });
-
-    // Run #1 locally → session in the local harness home.
-    const { task, run } = await h.runService.submit({ prompt: "local start", runtimeId: local.id, workspaceId: ws.id });
-    await waitForRun(h.runService, run.id);
-    const ref = h.runtimeSessions.list({ taskId: task.id })[0];
-    assert.equal(ref.executionBackend, "local");
-
-    // Continuing on the containerized runtime cannot attach that session —
-    // the client generates the handoff explicitly for that target.
-    await h.runService.generateHandoff(task.id, containerized.id);
-    const toDocker = await h.runService.continueTask(task.id, { prompt: "now in docker", runtimeId: containerized.id });
-    assert.equal(toDocker.continuity, "handoff");
-    assert.match(toDocker.explanation, /no runtime native state/);
-
-    // Run on docker → session in mounted native state.
-    const dockerRun = await waitForRun(h.runService, toDocker.run.id);
-    assert.equal(dockerRun.status, "completed");
-    const dockerRef = h.runtimeSessions.list({ taskId: task.id }).find((r) => r.executionBackend === "docker")!;
-
-    // Continuing back on the local runtime cannot attach it either.
-    await h.runService.generateHandoff(task.id, local.id);
-    const toLocal = await h.runService.continueTask(task.id, { prompt: "back to local", runtimeId: local.id });
-    assert.equal(toLocal.continuity, "handoff");
-    assert.match(toLocal.explanation, /containerized native state/);
-  } finally {
-    restore();
-  }
-});
-
-/* ------------------------------------------------------------------ */
-/* §10/§11: container image policy                                     */
-/* ------------------------------------------------------------------ */
-
-test("containerized pi without an image refuses to run (v3 §10 plan A)", async () => {
-  const fx = makeFixtures();
-  // Unset image overrides so the no-image policy is actually exercised
-  // even when the outer environment provides a default pi image.
-  const restore = useBins(fx, {}, ["AGENTFABRIC_PI_IMAGE", "AGENTFABRIC_OPENCODE_IMAGE"]);
-  try {
-    const h = await freshHarness();
-    const ws = await h.workspaces.create({ name: "ws", type: "local", path: mkdtempSync(join(tmpdir(), "af-ws-")) });
-    const runtime = await h.runtimes.create({
-      name: "pi-no-image",
-      kind: "pi",
-      containerized: true,
-      config: { containerCommand: ["node", fx.fakePi] },
-    });
-
-    const { task, run } = await h.runService.submit({ prompt: "should refuse", runtimeId: runtime.id, workspaceId: ws.id });
-    const finished = await waitForRun(h.runService, run.id);
-    assert.equal(finished.status, "failed");
-    assert.match(finished.error ?? "", /Pi Runtime Image/);
-    assert.ok((await h.runService.events(run.id)).some((e) => e.type === "runtime.error" && String(e.data?.error ?? "").includes("Pi Runtime Image")));
-
-    // v3 §16/§17: without a usable image the runtime must not claim
-    // native-resume capability.
-    const options = h.runService.continueOptions(task.id);
-    assert.equal(options.resumeAvailable, false);
-    assert.ok(dockerCalls(fx).every((c) => !c.includes("run")), "no container was started");
-  } finally {
-    restore();
-  }
-});
-
-test("AGENTFABRIC_PI_IMAGE provides the containerized pi image (v3 §10)", async () => {
-  const fx = makeFixtures();
-  const restore = useBins(fx, { AGENTFABRIC_PI_IMAGE: "env/pi:9" });
-  try {
-    const h = await freshHarness();
-    const ws = await h.workspaces.create({ name: "ws", type: "local", path: mkdtempSync(join(tmpdir(), "af-ws-")) });
-    const runtime = await h.runtimes.create({
-      name: "pi-env-image",
-      kind: "pi",
-      containerized: true,
-      config: { containerCommand: ["node", fx.fakePi] },
-    });
-    const { run } = await h.runService.submit({ prompt: "p", runtimeId: runtime.id, workspaceId: ws.id });
-    const finished = await waitForRun(h.runService, run.id);
-    assert.equal(finished.status, "completed");
-    assert.ok(dockerCalls(fx).some((c) => c.includes("env/pi:9")));
-  } finally {
-    restore();
-  }
-});
-
-test("containerized opencode without an image refuses to run and names the contract (v3 §10/§11)", async () => {
-  const fx = makeFixtures();
-  // Unset image overrides so the no-image policy is actually exercised
-  // even when the outer environment provides a default opencode image.
-  const restore = useBins(fx, {}, ["AGENTFABRIC_OPENCODE_IMAGE"]);
-  try {
-    const h = await freshHarness();
-    const ws = await h.workspaces.create({ name: "ws", type: "local", path: mkdtempSync(join(tmpdir(), "af-ws-")) });
-    const runtime = await h.runtimes.create({
-      name: "oc-no-image",
-      kind: "opencode",
-      containerized: true,
-      config: { containerCommand: ["node", fx.fakeOpenCode] },
-    });
-
-    const { task, run } = await h.runService.submit({ prompt: "should refuse", runtimeId: runtime.id, workspaceId: ws.id });
-    const finished = await waitForRun(h.runService, run.id);
-    assert.equal(finished.status, "failed");
-    assert.match(finished.error ?? "", /OpenCode Runtime Image/);
-    assert.match(finished.error ?? "", /docker\/opencode\.Dockerfile/);
-    assert.ok(
-      (await h.runService.events(run.id)).some(
-        (e) => e.type === "runtime.error" && String(e.data?.error ?? "").includes("OpenCode Runtime Image")
-      )
-    );
-
-    // Without a usable image the runtime must not claim native resume.
-    const options = h.runService.continueOptions(task.id);
-    assert.equal(options.resumeAvailable, false);
-    assert.ok(dockerCalls(fx).every((c) => !c.includes("run")), "no container was started");
-  } finally {
-    restore();
-  }
-});
-
-test("AGENTFABRIC_OPENCODE_IMAGE provides the containerized opencode image (v3 §11)", async () => {
-  const fx = makeFixtures();
-  const restore = useBins(fx, { AGENTFABRIC_OPENCODE_IMAGE: "env/opencode:9" });
-  try {
-    const h = await freshHarness();
-    const ws = await h.workspaces.create({ name: "ws", type: "local", path: mkdtempSync(join(tmpdir(), "af-ws-")) });
-    const runtime = await h.runtimes.create({
-      name: "oc-env-image",
-      kind: "opencode",
-      containerized: true,
-      config: { containerCommand: ["node", fx.fakeOpenCode] },
-    });
-    const { run } = await h.runService.submit({ prompt: "p", runtimeId: runtime.id, workspaceId: ws.id });
-    const finished = await waitForRun(h.runService, run.id);
     assert.equal(finished.status, "completed", finished.error);
-    assert.ok(dockerCalls(fx).some((c) => c.includes("env/opencode:9")));
-    // The stale official image name must not be used anywhere.
-    assert.ok(dockerCalls(fx).every((c) => !c.some((a) => String(a).includes("ghcr.io/sst/opencode"))));
   } finally {
     restore();
   }
 });
 
-test("containerized dsh without an image refuses to run and names the contract (v3 §10)", async () => {
-  const fx = makeFixtures();
-  // Unset image overrides so the no-image policy is actually exercised
-  // even when the outer environment provides a default DSH image.
-  const restore = useBins(fx, {}, ["AGENTFABRIC_DSH_IMAGE"]);
-  try {
-    const h = await freshHarness();
-    const ws = await h.workspaces.create({ name: "ws", type: "local", path: mkdtempSync(join(tmpdir(), "af-ws-")) });
-    const runtime = await h.runtimes.create({
-      name: "dsh-no-image",
-      kind: "dsh",
-      containerized: true,
-      config: { containerCommand: ["node", fx.fakeDsh] },
-    });
-
-    const { task, run } = await h.runService.submit({ prompt: "should refuse", runtimeId: runtime.id, workspaceId: ws.id });
-    const finished = await waitForRun(h.runService, run.id);
-    assert.equal(finished.status, "failed");
-    assert.match(finished.error ?? "", /DSH Runtime Image/);
-    assert.match(finished.error ?? "", /docker\/dsh\.Dockerfile/);
-    assert.ok(
-      (await h.runService.events(run.id)).some(
-        (e) => e.type === "runtime.error" && String(e.data?.error ?? "").includes("DSH Runtime Image")
-      )
-    );
-
-    // Without a usable image the runtime must not claim native resume.
-    const options = h.runService.continueOptions(task.id);
-    assert.equal(options.resumeAvailable, false);
-    assert.ok(dockerCalls(fx).every((c) => !c.includes("run")), "no container was started");
-  } finally {
-    restore();
-  }
-});
-
-test("AGENTFABRIC_DSH_IMAGE provides the containerized dsh image (v3 §10)", async () => {
-  const fx = makeFixtures();
-  const restore = useBins(fx, { AGENTFABRIC_DSH_IMAGE: "env/dsh:9" });
-  try {
-    const h = await freshHarness();
-    const ws = await h.workspaces.create({ name: "ws", type: "local", path: mkdtempSync(join(tmpdir(), "af-ws-")) });
-    const runtime = await h.runtimes.create({
-      name: "dsh-env-image",
-      kind: "dsh",
-      containerized: true,
-      // The key travels as runtime env, which the container receives.
-      env: { DEEPSEEK_API_KEY: "test-key" },
-      config: { containerCommand: ["node", fx.fakeDsh] },
-    });
-    const { run } = await h.runService.submit({ prompt: "p", runtimeId: runtime.id, workspaceId: ws.id });
-    const finished = await waitForRun(h.runService, run.id);
-    assert.equal(finished.status, "completed", finished.error);
-    assert.ok(dockerCalls(fx).some((c) => c.includes("env/dsh:9")));
-  } finally {
-    restore();
-  }
-});
-
-/**
- * The host-side auth precheck (`dsh --version` + profile + credentials on
- * the AgentFabric host) says nothing about what a runtime image contains,
- * so a containerized run must not be gated on it: the container reports
- * its own missing credential. The fake dsh here has no credentials file
- * and no key, so the run fails for the container's reason — not because
- * the host lacks a DSH login.
- */
-test("containerized dsh is not gated on the host's own dsh login (v3 §10)", async () => {
-  const fx = makeFixtures();
-  const restore = useBins(fx, {}, ["AGENTFABRIC_DSH_IMAGE", "DEEPSEEK_API_KEY"]);
-  try {
-    const h = await freshHarness();
-    const ws = await h.workspaces.create({ name: "ws", type: "local", path: mkdtempSync(join(tmpdir(), "af-ws-")) });
-    const runtime = await h.runtimes.create({
-      name: "dsh-containerized",
-      kind: "dsh",
-      containerized: true,
-      image: "fake/dsh:1",
-      config: { containerCommand: ["node", fx.fakeDsh] },
-    });
-
-    const { run } = await h.runService.submit({ prompt: "p", runtimeId: runtime.id, workspaceId: ws.id });
-    const finished = await waitForRun(h.runService, run.id);
-    // The container really started (the host gate did not short-circuit),
-    // and the failure is DSH's own in-turn credential error from inside
-    // it — surfaced from turn_end, not a bare exit code.
-    assert.ok(dockerCalls(fx).some((c) => c.includes("fake/dsh:1")), "the container ran");
-    assert.equal(finished.status, "failed");
-    assert.match(finished.error ?? "", /no API key for provider route/, `container's own failure, got: ${finished.error}`);
-    assert.doesNotMatch(finished.error ?? "", /DSH CLI is not available/, "the host precheck did not gate the run");
-    assert.ok(
-      (await h.runService.events(run.id)).some(
-        (e) => e.type === "runtime.error" && e.data?.code === "MISSING_CREDENTIAL"
-      ),
-      "DSH's own error code is preserved on the event"
-    );
-  } finally {
-    restore();
-  }
-});
-
-test("containerized dsh native-resumes across destroyed containers (v3 §10/§19)", async () => {
+test("dsh resumes its host session with prior context (v3 §19)", async () => {
   const fx = makeFixtures();
   const restore = useBins(fx);
   try {
     const h = await freshHarness();
     const ws = await h.workspaces.create({ name: "ws", type: "local", path: mkdtempSync(join(tmpdir(), "af-ws-")) });
     const runtime = await h.runtimes.create({
-      name: "dsh-containerized",
+      name: "dsh-host",
       kind: "dsh",
-      containerized: true,
-      image: "fake/dsh:1",
-      config: { containerCommand: ["node", fx.fakeDsh] },
     });
 
-    // Pre-provision DSH's own credential store inside the opaque native
-    // state the container mounts at $DSH_HOME — the same shape the real
-    // harness reads (existence is the only signal AgentFabric inspects).
-    const seeded = await h.nativeStates.ensureForRuntime((await h.runtimes.get(runtime.id))!, "/root/.dsh");
-    writeFileSync(join(seeded.path, ".credentials.yaml"), "version: 1\nrefs: {}\nrecords: {}\n");
+    mkdirSync(join(fx.dshHome, "profiles", "headless"), { recursive: true });
+    writeFileSync(join(fx.dshHome, ".credentials.yaml"), "version: 1\nrefs: {}\nrecords: {}\n");
 
     const { task, run } = await h.runService.submit({ prompt: "Remember NEBULA-5", runtimeId: runtime.id, workspaceId: ws.id });
     const first = await waitForRun(h.runService, run.id);
     assert.equal(first.status, "completed", first.error);
-    assert.ok(first.containerId, "ran inside a container");
-
-    // The native session reference is captured from the container stream
-    // and the opaque native state really holds the session log.
     const ref = h.runtimeSessions.list({ taskId: task.id })[0];
-    assert.ok(ref, "native session reference captured from the container stream");
-    assert.ok(ref.nativeSessionRef?.startsWith("session-"), `dsh session ids are session--prefixed, got ${ref.nativeSessionRef}`);
-    assert.equal(ref.executionBackend, "docker");
-    const state = h.nativeStates.get(ref.nativeStateId!)!;
-    assert.equal(state.mountPath, "/root/.dsh");
-    assert.ok(existsSync(join(state.path, "sessions")), "session persisted in the opaque native state");
-    assert.ok((first.usage?.inputTokens ?? 0) > 0, "usage survived the container boundary");
+    assert.ok(ref);
+    assert.match(ref.nativeSessionRef, /^session-/);
+    assert.equal(ref.executionBackend, "local");
+    assert.ok(existsSync(join(fx.dshHome, "sessions")), "DSH persisted its session on the host");
+    assert.ok((first.usage?.inputTokens ?? 0) > 0, "DSH usage was recorded");
 
-    // Run #2: a NEW container reattaches workspace + state and resumes.
     const cont = await h.runService.continueTask(task.id, { prompt: "What was the secret word?" });
     assert.equal(cont.continuity, "resume");
     const second = await waitForRun(h.runService, cont.run.id);
     assert.equal(second.status, "completed", second.error);
-    assert.notEqual(second.containerId, first.containerId, "containers are disposable — a new one ran Run #2");
-    assert.equal(second.nativeStateId, state.id, "Run #2 reattached the exact native state");
-
+    assert.equal(cont.runtimeSessionRef?.id, ref.id);
     const messages = (await h.runService.events(cont.run.id))
       .filter((e) => e.type === "agent.message")
       .map((e) => String(e.data?.content ?? ""))
       .join("\n");
-    assert.match(messages, /NEBULA-5/, "containerized dsh resume continues Run #1's context");
-
-    // The image the runtime named is what ran, with the native state and
-    // workspace mounted at the contract paths.
-    const run2 = dockerCalls(fx).filter((c) => c.includes("fake/dsh:1")).pop()!;
-    assert.ok(run2.includes(`${state.path}:/root/.dsh:rw`), "native state reattached at the DSH home path");
-    assert.ok(run2.some((a, i) => a === "-v" && String(run2[i + 1]).endsWith(":/workspace:rw")), "workspace mounted");
+    assert.match(messages, /NEBULA-5/, "DSH resume continues Run #1’s context");
   } finally {
     restore();
   }
-});
-
-/* ------------------------------------------------------------------ */
-/* §7: local and docker share the same harness parser                  */
-/* ------------------------------------------------------------------ */
-
-test("pi produces the same structured events on local and docker execution (v3 §7)", async () => {
-  const fx = makeFixtures();
-  const restore = useBins(fx);
-  try {
-    const h = await freshHarness();
-    const ws = await h.workspaces.create({ name: "ws", type: "local", path: mkdtempSync(join(tmpdir(), "af-ws-")) });
-    const local = await h.runtimes.create({
-      name: "pi-l",
-      kind: "pi",
-      env: { PI_CODING_AGENT_DIR: join(fx.dir, "agent-l") },
-    });
-    const containerized = await h.runtimes.create({
-      name: "pi-d",
-      kind: "pi",
-      containerized: true,
-      image: "fake/pi:1",
-      config: { containerCommand: ["node", fx.fakePi] },
-    });
-
-    const eventsOf = async (run: Run): Promise<Set<string>> =>
-      new Set((await h.runService.events(run.id)).filter((e) => e.source === "pi").map((e) => e.type));
-
-    const a = await h.runService.submit({ prompt: "local", runtimeId: local.id, workspaceId: ws.id });
-    await waitForRun(h.runService, a.run.id);
-    const b = await h.runService.submit({ prompt: "docker", runtimeId: containerized.id, workspaceId: ws.id });
-    await waitForRun(h.runService, b.run.id);
-
-    const localEvents = await eventsOf(a.run);
-    const dockerEvents = await eventsOf(b.run);
-    assert.deepEqual(
-      [...localEvents].sort(),
-      [...dockerEvents].sort(),
-      "both backends stream through one parser — identical event sets"
-    );
-    for (const expected of ["agent.message", "tool.started", "tool.progress", "tool.completed", "run.progress", "usage.updated"]) {
-      assert.ok(localEvents.has(expected), `missing ${expected}`);
-    }
-  } finally {
-    restore();
-  }
-});
-
-test("pi image contract hint documents the harness execution contract (v3 §10/§12)", () => {
-  assert.ok(PI_IMAGE_CONTRACT_HINT.includes("Pi Runtime Image"));
-  assert.ok(PI_IMAGE_CONTRACT_HINT.includes("docker/pi.Dockerfile"));
 });

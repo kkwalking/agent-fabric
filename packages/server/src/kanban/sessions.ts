@@ -224,6 +224,11 @@ export class KanbanSessionRuntime {
     if (previous && this.isLive(previous.id)) {
       throw new DomainError("kanban-session-not-startable", "This card already has a running session");
     }
+    // A card with a native session keeps that conversation on a restart. Check
+    // execution eligibility before inspecting any saved working directory.
+    const resumable = previous?.agentId === card.agentId && previous.nativeSessionId ? previous : undefined;
+    if (resumable) this.kanban.assertSessionExecutionAvailable(resumable);
+    const resumeId = resumable?.nativeSessionId;
 
     // The board root has to exist before anything is spawned. A folder the user
     // moved or deleted would otherwise surface as `spawn <binary> ENOENT` or
@@ -239,12 +244,6 @@ export class KanbanSessionRuntime {
     }
 
     const approved = await assertKanbanAgentAvailable(card);
-
-    // A card whose last session recorded a harness session id (and whose
-    // process is gone) continues that conversation instead of starting over:
-    // an archived card comes back with its context, not with a blank agent.
-    const resumeId =
-      previous && previous.agentId === card.agentId && previous.nativeSessionId ? previous.nativeSessionId : undefined;
 
     const launch = buildKanbanLaunch(card, workspace, {
       ...(resumeId ? { resumeSessionId: resumeId } : {}),
@@ -671,9 +670,26 @@ export class KanbanSessionRuntime {
       acp.permissions.clear();
     }
     const terminal = this.terminals.get(sessionId);
+    // Wait for the PTY to actually die, not just for the signal to be sent: a
+    // restart immediately after Stop must not find the old process still live
+    // and refuse to start (`isLive` would still be true), and a client that
+    // reattaches must not observe a half-dead session. ACP already waits for
+    // its child's exit below; this is the same contract for a terminal.
     if (terminal?.running) {
       this.stopping.add(sessionId);
+      const exited = new Promise<void>((resolve) => {
+        if (!terminal.running) {
+          resolve();
+          return;
+        }
+        const timer = setTimeout(resolve, STOP_EXIT_TIMEOUT_MS);
+        terminal.once("exit", () => {
+          clearTimeout(timer);
+          resolve();
+        });
+      });
       terminal.stop("SIGTERM");
+      await exited;
     }
     if (this.kanban.getSession(sessionId).status === "stopped") {
       const current = this.kanban.getSession(sessionId);
@@ -1101,6 +1117,13 @@ export class KanbanSessionRuntime {
     const pending = this.agentAttaches.get(state.session.id);
     if (pending) return pending;
     const attaching = (async () => {
+      try {
+        this.kanban.assertSessionExecutionAvailable(state.session);
+      } catch (error) {
+        if (!(error instanceof DomainError)) throw error;
+        this.sendAll(state, { type: "agent_error", code: error.code, message: error.message });
+        return false;
+      }
       if (state.session.nativeSessionId) {
         // A saved DSH session wins: same conversation, same model context.
         if (await this.resumeAcpSession(state)) return true;

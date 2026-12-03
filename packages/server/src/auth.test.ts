@@ -8,7 +8,9 @@
 import { test, describe, before, after } from "node:test";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { chmodSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import fs, { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import fsp from "node:fs/promises";
+import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { AddressInfo } from "node:net";
@@ -17,9 +19,6 @@ import { createApp, createServer } from "./app.js";
 import { loadOrCreateToken, tokenPath } from "./auth.js";
 import { descendantPids, killDescendants } from "./shutdown.js";
 
-/** The fake docker binary: a path that cannot exist, so no probe hangs. */
-const NO_DOCKER = join(tmpdir(), "af-test-no-such-docker-binary");
-
 interface Running {
   base: string;
   token: string;
@@ -27,9 +26,8 @@ interface Running {
   close(): Promise<void>;
 }
 
-async function startApp(): Promise<Running> {
-  const dataDir = mkdtempSync(join(tmpdir(), "af-auth-"));
-  const app = await createApp({ dataDir });
+async function startApp(dataDir = mkdtempSync(join(tmpdir(), "af-auth-")), staticDir?: string): Promise<Running> {
+  const { app, shutdown } = await createServer({ dataDir, staticDir });
   const server = await new Promise<Server>((resolve) => {
     const s = app.listen(0, "127.0.0.1", () => resolve(s));
   });
@@ -40,6 +38,7 @@ async function startApp(): Promise<Running> {
     token,
     dataDir,
     close: async () => {
+      shutdown();
       await new Promise<void>((resolve) => server.close(() => resolve()));
       rmSync(dataDir, { recursive: true, force: true });
     },
@@ -50,17 +49,12 @@ const bearer = (token: string) => ({ Authorization: `Bearer ${token}` });
 
 describe("API authentication", () => {
   let running: Running;
-  let savedDockerBin: string | undefined;
 
   before(async () => {
-    savedDockerBin = process.env.AGENTFABRIC_DOCKER_BIN;
-    process.env.AGENTFABRIC_DOCKER_BIN = NO_DOCKER;
     running = await startApp();
   });
   after(async () => {
     await running.close();
-    if (savedDockerBin === undefined) delete process.env.AGENTFABRIC_DOCKER_BIN;
-    else process.env.AGENTFABRIC_DOCKER_BIN = savedDockerBin;
   });
 
   test("rejects an unauthenticated API request with 401 and code unauthorized", async () => {
@@ -146,17 +140,12 @@ describe("API authentication", () => {
 
 describe("api-key reveal confirmation", () => {
   let running: Running;
-  let savedDockerBin: string | undefined;
 
   before(async () => {
-    savedDockerBin = process.env.AGENTFABRIC_DOCKER_BIN;
-    process.env.AGENTFABRIC_DOCKER_BIN = NO_DOCKER;
     running = await startApp();
   });
   after(async () => {
     await running.close();
-    if (savedDockerBin === undefined) delete process.env.AGENTFABRIC_DOCKER_BIN;
-    else process.env.AGENTFABRIC_DOCKER_BIN = savedDockerBin;
   });
 
   test("requires the X-AgentFabric-Reveal header even with a valid token", async () => {
@@ -178,17 +167,12 @@ describe("api-key reveal confirmation", () => {
 
 describe("config round-trip", () => {
   let running: Running;
-  let savedDockerBin: string | undefined;
 
   before(async () => {
-    savedDockerBin = process.env.AGENTFABRIC_DOCKER_BIN;
-    process.env.AGENTFABRIC_DOCKER_BIN = NO_DOCKER;
     running = await startApp();
   });
   after(async () => {
     await running.close();
-    if (savedDockerBin === undefined) delete process.env.AGENTFABRIC_DOCKER_BIN;
-    else process.env.AGENTFABRIC_DOCKER_BIN = savedDockerBin;
   });
 
   const WEBHOOK = "https://webhook.invalid/hooks/team-channel/supersecret";
@@ -285,13 +269,12 @@ describe("config round-trip", () => {
     assert.equal(after.notifications.urlSet, true);
   });
 
-  test("removed docker/autoRetry keys do not block applying the rest of an old file", async () => {
+  test("removed autoRetry key does not block applying the rest of an old file", async () => {
     writeFileSync(
       join(running.dataDir, "config.json"),
       `${JSON.stringify(
         {
           $schema: "/api/settings/schema",
-          docker: { socket: "/var/run/docker.sock", defaultImage: "old:latest" },
           autoRetry: { enabled: true, maxAttempts: 2 },
           notifications: { enabled: true, url: "https://example.test/legacy-hook", timeoutMs: 2500 },
         },
@@ -320,11 +303,39 @@ describe("config round-trip", () => {
     const db = JSON.parse(readFileSync(join(running.dataDir, "db.json"), "utf8")) as {
       config?: Record<string, unknown>;
     };
-    assert.equal("docker" in (db.config ?? {}), false);
     assert.equal("autoRetry" in (db.config ?? {}), false);
     const onDisk = JSON.parse(readFileSync(join(running.dataDir, "config.json"), "utf8")) as Record<string, unknown>;
-    assert.ok("docker" in onDisk, "the user's file is not migrated or rewritten");
     assert.ok("autoRetry" in onDisk);
+  });
+
+  test("Docker settings fail with a code instead of silently applying the other fields", async () => {
+    const path = join(running.dataDir, "config.json");
+    const original = readFileSync(path, "utf8");
+    const current = await get();
+    const legacy = { docker: { defaultImage: "old:latest" }, notifications: { timeoutMs: 37 } };
+    for (const body of [legacy, { docker: null }]) {
+      const res = await put(body);
+      assert.equal(res.status, 400);
+      assert.equal((await res.json()).code, "config-invalid");
+    }
+    assert.equal(readFileSync(path, "utf8"), original);
+
+    const edited = JSON.stringify(legacy);
+    writeFileSync(path, edited);
+    try {
+      const headers = bearer(running.token);
+      const validate = await fetch(`${running.base}/api/settings/validate`, { headers });
+      const result = await validate.json();
+      assert.equal(result.ok, false);
+      assert.deepEqual(result.unknownKeys, ["docker"]);
+      const apply = await fetch(`${running.base}/api/settings/apply`, { method: "POST", headers });
+      assert.equal(apply.status, 400);
+      assert.equal((await apply.json()).code, "config-invalid");
+      assert.equal(readFileSync(path, "utf8"), edited, "do not rewrite the user's file");
+      assert.deepEqual(await get(), current, "do not apply the remaining settings");
+    } finally {
+      writeFileSync(path, original);
+    }
   });
 
   test("any other unknown config key is still refused by apply and validate", async () => {
@@ -385,6 +396,160 @@ describe("workspace lock compatibility", () => {
       rmSync(dataDir, { recursive: true, force: true });
     }
   });
+});
+
+test("historical Docker metadata is readable but never executable or opened as a workspace", async (t) => {
+  const dataDir = mkdtempSync(join(tmpdir(), "af-retired-docker-"));
+  const volumePath = join(dataDir, "old-volume");
+  const nativePath = join(dataDir, "old-state");
+  const staticDir = join(dataDir, "web");
+  for (const dir of [volumePath, nativePath, staticDir]) mkdirSync(dir);
+  writeFileSync(join(staticDir, "index.html"), "<title>App shell</title>");
+  const at = "2026-01-01T00:00:00.000Z";
+  const docker = {
+    id: "rt_old_docker", kind: "docker", name: "Old Docker", image: "old:latest",
+    enabled: true, usableInTask: true, containerized: true, createdAt: at, updatedAt: at,
+  };
+  const pi = { ...docker, id: "rt_old_pi", name: "Container Pi", kind: "pi" };
+  const host = { id: "rt_host", kind: "pi", name: "Host Pi", enabled: true, usableInTask: true, createdAt: at, updatedAt: at };
+  const volume = {
+    id: "ws_old", name: "Old volume", type: "volume", path: volumePath, mountPath: "/workspace",
+    persistent: true, status: "ready", createdAt: at,
+  };
+  const task = { id: "task_old", title: "Old task", prompt: "Old prompt", runtimeId: docker.id, workspaceId: volume.id, createdAt: at };
+  const state = { id: "ns_old", runtimeId: docker.id, runtimeKind: "docker", path: nativePath, mountPath: "/state", createdAt: at, updatedAt: at };
+  const run = {
+    id: "run_old", taskId: task.id, taskTitle: task.title, status: "completed", runtimeId: docker.id, workspaceId: volume.id,
+    containerId: "old-container", nativeStateId: state.id, artifactIds: [], eventCount: 0, createdAt: at, updatedAt: at,
+  };
+  const board = {
+    id: "ws_board", name: "Local board", type: "local", path: dataDir,
+    board: { workspaceType: "git" }, createdAt: at,
+  };
+  const card = {
+    id: "card_old", workspaceId: board.id, taskId: task.id, runId: run.id,
+    title: task.title, prompt: task.prompt, column: "review", agentId: "pi", executionMode: "worktree",
+    createdAt: at, updatedAt: at,
+  };
+  const session = {
+    id: run.id, runId: run.id, cardId: card.id, agentId: "pi", cwd: volumePath,
+    status: "stopped", executionMode: "worktree", nativeSessionId: "old-session",
+    interactiveTui: true, transport: "pty", startedAt: at,
+  };
+  writeFileSync(join(dataDir, "db.json"), JSON.stringify({
+    runtimes: [docker, pi, host], workspaces: [volume, board], tasks: [task], runs: [run], nativeStates: [state],
+    kanbanCards: [card], kanbanSessions: [session],
+  }));
+  const legacyConfig = JSON.stringify({ docker: { defaultImage: "old:latest" }, providers: [] });
+  writeFileSync(join(dataDir, "config.json"), legacyConfig);
+
+  const accesses: string[] = [];
+  function track(operation: string, path: unknown): void {
+    if (typeof path === "string" && [volumePath, nativePath].some((dir) => path === dir || path.startsWith(`${dir}/`))) {
+      accesses.push(`${operation}: ${path}`);
+    }
+  }
+  const realpath = fs.realpathSync;
+  t.mock.method(fs, "realpathSync", Object.assign((...args: Parameters<typeof realpath>) => {
+    track("realpathSync", args[0]);
+    return realpath(...args);
+  }, { native: realpath.native }));
+  const exists = fs.existsSync;
+  t.mock.method(fs, "existsSync", (path: Parameters<typeof exists>[0]) => {
+    track("existsSync", path);
+    return exists(path);
+  });
+  for (const operation of ["stat", "mkdir", "readFile", "rm"] as const) {
+    const original = fsp[operation] as (...args: any[]) => unknown;
+    t.mock.method(fsp, operation, (...args: any[]) => {
+      track(operation, args[0]);
+      return original(...args);
+    });
+  }
+  syncBuiltinESMExports();
+
+  let running: Running | undefined;
+  try {
+    const started = running = await startApp(dataDir, staticDir);
+    const request = (method: string, path: string, body?: unknown) => fetch(`${started.base}${path}`, {
+      method, headers: { ...bearer(started.token), "Content-Type": "application/json" },
+      body: body === undefined ? undefined : JSON.stringify(body),
+    });
+    const get = async (path: string) => {
+      const res = await request("GET", path);
+      assert.equal(res.status, 200, path);
+      return res.json();
+    };
+    const rejects = async (method: string, path: string, code: string, body?: unknown) => {
+      const res = await request(method, path, body);
+      assert.equal(res.status, 400, `${method} ${path}`);
+      assert.equal((await res.json()).code, code, `${method} ${path}`);
+    };
+
+    assert.equal(readFileSync(join(dataDir, "config.json"), "utf8"), legacyConfig, "boot leaves old config on disk");
+    assert.deepEqual(await get(`/api/runtimes/${docker.id}`), docker);
+    assert.deepEqual(await get(`/api/runtimes/${pi.id}`), pi);
+    assert.deepEqual(await get(`/api/workspaces/${volume.id}`), volume);
+    assert.deepEqual(await get(`/api/runs/${run.id}`), run);
+    assert.deepEqual(await get(`/api/native-states/${state.id}`), state);
+    assert.deepEqual(await get(`/api/native-states?runtimeId=${docker.id}`), [state]);
+    assert.deepEqual(await get(`/api/native-states?runtimeId=${host.id}`), []);
+    const selectable = await get("/api/runtimes?usableInTask=true") as Array<{ id: string }>;
+    assert.ok(selectable.some(({ id }) => id === host.id));
+    for (const runtime of [docker, pi]) {
+      assert.ok(selectable.every(({ id }) => id !== runtime.id));
+      const result = await get(`/api/runtimes/${runtime.id}/isolation`);
+      assert.equal(result.status, "unavailable");
+      assert.equal(result.executionBackend, "isolated");
+      assert.equal("containerized" in result, false);
+      await rejects("POST", "/api/runs", "runtime-unavailable", { runtimeId: runtime.id, prompt: "Do not execute" });
+      await rejects("PUT", `/api/runtimes/${runtime.id}`, "runtime-unavailable", { name: "Do not rewrite" });
+    }
+    assert.equal((await get(`/api/runtimes/${host.id}/isolation`)).status, "host");
+    for (const [method, path] of [
+      ["GET", "/api/docker/status"], ["GET", "/API/docker/status"],
+      ["GET", "/api/containers/kept"], ["DELETE", `/api/native-states/${state.id}`],
+    ]) {
+      assert.equal((await request(method, path)).status, 404, `${method} ${path}`);
+    }
+
+    for (const [input, code] of [
+      [{ kind: "docker" }, "runtime-unavailable"],
+      [{ kind: "pi", containerized: true }, "runtime-unavailable"],
+      [{ kind: "pi", executionBackend: "isolated" }, "runtime-unavailable"],
+      [{ kind: "pi", containerized: false }, "config-invalid"],
+      [{ kind: "pi", image: "old:latest" }, "config-invalid"],
+      [{ kind: "pi", config: { containerCommand: ["pi"] } }, "config-invalid"],
+    ] as const) {
+      await rejects("POST", "/api/runtimes", code, { name: "Not supported", ...input });
+    }
+    await rejects("PUT", `/api/runtimes/${host.id}`, "config-invalid", { image: "old:latest" });
+    const create = { name: "New volume", type: "volume", path: volumePath };
+    await rejects("POST", "/api/workspaces", "workspace-unavailable", create);
+    await rejects("POST", "/api/workspaces/import", "workspace-unavailable", create);
+    await rejects("POST", "/api/workspaces", "config-invalid", { ...create, type: "local", mountPath: "/work" });
+    await rejects("PUT", `/api/workspaces/${volume.id}`, "workspace-unavailable", { path: volumePath });
+    await rejects("DELETE", `/api/workspaces/${volume.id}`, "workspace-unavailable");
+    await rejects("POST", `/api/workspaces/${volume.id}/save`, "workspace-unavailable");
+    await rejects("GET", `/api/harness/pi/threads?workspaceId=${volume.id}`, "workspace-unavailable");
+    await rejects("POST", "/api/harness/pi/threads/import", "workspace-unavailable", { workspaceId: volume.id, threadId: "old" });
+    await rejects("POST", "/api/runs", "workspace-unavailable", { runtimeId: host.id, workspaceId: volume.id, prompt: "Do not execute" });
+    const oldOptions = { runtimeId: host.id, prompt: "Do not execute", lifecycle: { mode: "keep-alive" } };
+    await rejects("POST", "/api/runs", "config-invalid", oldOptions);
+    await rejects("POST", `/api/tasks/${task.id}/continue`, "config-invalid", oldOptions);
+    await rejects("POST", `/api/tasks/${task.id}/retry-run`, "config-invalid", oldOptions);
+    await rejects("POST", `/api/kanban/cards/${card.id}/start`, "runtime-unavailable");
+    const local = await request("POST", "/api/workspaces", { name: "New local directory", type: "local", path: join(dataDir, "new-local") });
+    assert.equal(local.status, 201, "creating a local directory still works without probing legacy paths");
+    assert.deepEqual(await get(`/api/workspaces/${volume.id}`), volume, "no workspace updates landed");
+    assert.deepEqual(await get(`/api/native-states/${state.id}`), state, "no state updates landed");
+    assert.deepEqual(accesses, [], "history endpoints and refused operations must not touch volume or native-state paths");
+  } finally {
+    t.mock.restoreAll();
+    syncBuiltinESMExports();
+    if (running) await running.close();
+    else rmSync(dataDir, { recursive: true, force: true });
+  }
 });
 
 describe("token storage", () => {
@@ -474,25 +639,18 @@ describe("shutdown teardown", () => {
   });
 
   test("is a no-op when nothing is running, and idempotent", async () => {
-    const savedDockerBin = process.env.AGENTFABRIC_DOCKER_BIN;
-    process.env.AGENTFABRIC_DOCKER_BIN = NO_DOCKER;
     const dataDir = mkdtempSync(join(tmpdir(), "af-shutdown-"));
     try {
       const { shutdown } = await createServer({ dataDir });
-      // Nothing is running: the teardown must not throw, and must not probe
-      // docker for containers it has no reason to touch.
+      // Nothing is running: repeated teardown must not throw.
       shutdown();
       shutdown();
     } finally {
       rmSync(dataDir, { recursive: true, force: true });
-      if (savedDockerBin === undefined) delete process.env.AGENTFABRIC_DOCKER_BIN;
-      else process.env.AGENTFABRIC_DOCKER_BIN = savedDockerBin;
     }
   });
 
   test("stops an in-flight run without recording it as a user cancellation", async () => {
-    const savedDockerBin = process.env.AGENTFABRIC_DOCKER_BIN;
-    process.env.AGENTFABRIC_DOCKER_BIN = NO_DOCKER;
     const dataDir = mkdtempSync(join(tmpdir(), "af-shutdown-run-"));
     let server: Server | undefined;
     try {
@@ -542,8 +700,6 @@ describe("shutdown teardown", () => {
     } finally {
       await new Promise<void>((resolve) => (server ? server.close(() => resolve()) : resolve()));
       rmSync(dataDir, { recursive: true, force: true });
-      if (savedDockerBin === undefined) delete process.env.AGENTFABRIC_DOCKER_BIN;
-      else process.env.AGENTFABRIC_DOCKER_BIN = savedDockerBin;
     }
   });
 });

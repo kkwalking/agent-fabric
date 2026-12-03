@@ -67,6 +67,7 @@ interface WorkspaceRow {
   id: string;
   name: string;
   path?: string;
+  type?: string;
 }
 
 interface Group {
@@ -412,7 +413,8 @@ export function WorkspaceTaskList({
         const groupMenuOpen = groupMenuKey === group.key;
         // Only a real workspace can be renamed or deleted: the catch-all bucket
         // is a view over unassigned tasks.
-        const editable = group.key !== "";
+        // A retired volume is read-only history: it can be expanded, never mutated.
+        const editable = group.key !== "" && workspacesById.get(group.key)?.type !== "volume";
         return (
           <section className="ws-group" key={group.key || "(none)"}>
             <div

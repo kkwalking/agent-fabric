@@ -1,17 +1,18 @@
 import { realpathSync } from "node:fs";
 import { mkdir, rm, stat } from "node:fs/promises";
-import { join, resolve } from "node:path";
+import { resolve } from "node:path";
 import { Store, newId } from "./store.js";
 import { emptyUsage, addUsage } from "./cost.js";
 import { DomainError, isDomainError } from "./errors.js";
 import { decryptSecretValue, encryptSecretValue, isEncryptedSecretValue } from "./secretCrypto.js";
 import { resolveSecretsForPurpose, type SecretPurpose } from "./secrets.js";
-import { taskLifecycle } from "./lifecycle.js";
+import { isRetiredRuntime, runtimeIsolation } from "./types.js";
 import type {
   ID,
   Provider,
   Model,
   Runtime,
+  RuntimeKind,
   Workspace,
   Task,
   Run,
@@ -24,7 +25,6 @@ import type {
   ExecutionPolicy,
   ResourceLimits,
   RuntimeSessionRef,
-  RuntimeNativeState,
   Handoff,
   TaskExecution,
 } from "./types.js";
@@ -221,12 +221,9 @@ export class ModelService {
 
 export interface NewRuntimeInput {
   name: string;
-  kind: Runtime["kind"];
+  kind: RuntimeKind;
   description?: string;
-  image?: string;
-  command?: string[];
   cwd?: string;
-  containerized?: boolean;
   credentialSource?: Runtime["credentialSource"];
   defaultModelId?: ID;
   enabled?: boolean;
@@ -241,11 +238,6 @@ export interface NewRuntimeInput {
   networkPolicy?: Runtime["networkPolicy"];
   filesystemPolicy?: Runtime["filesystemPolicy"];
   config?: Record<string, unknown>;
-  /**
-   * Declared execution backend (v11 hardening §4): `isolated` runs inside a
-   * container/VM boundary, `host` runs as a local process. Absent derives
-   * from `containerized`.
-   */
   executionBackend?: Runtime["executionBackend"];
 }
 
@@ -258,19 +250,44 @@ export interface NewRuntimeInput {
  * record — a switch that could only ever break things, since turning it off
  * removed the runtime from every composer.
  */
-const USABLE_IN_TASK_BY_KIND: Record<Runtime["kind"], boolean> = {
+const USABLE_IN_TASK_BY_KIND: Record<RuntimeKind, boolean> = {
   opencode: true,
   pi: true,
   codex: true,
   "claude-code": true,
   dsh: true,
-  docker: true,
   mock: false,
   custom: true,
 };
 
 export function defaultUsableInTask(kind: Runtime["kind"]): boolean {
-  return USABLE_IN_TASK_BY_KIND[kind] ?? false;
+  return kind === "docker" ? false : USABLE_IN_TASK_BY_KIND[kind] ?? false;
+}
+
+/** Refuse unavailable execution before an adapter can touch host state. */
+export function assertRuntimeExecutionAvailable(runtime: Runtime): void {
+  const isolation = runtimeIsolation(runtime);
+  if (isolation.status === "unavailable") throw new DomainError("runtime-unavailable", isolation.reason);
+}
+
+function assertRuntimeInput(input: Partial<NewRuntimeInput>): void {
+  const fields = input as Record<string, unknown>;
+  if (fields.kind === "docker" || fields.containerized === true) {
+    throw new DomainError("runtime-unavailable", "Docker runtime execution has been retired. Choose a supported runtime.");
+  }
+  if (["containerized", "image", "command"].some((key) => Object.hasOwn(fields, key)) ||
+      ["mountPath", "nativeStateMountPath", "containerCommand"].some((key) => input.config && Object.hasOwn(input.config, key))) {
+    throw new DomainError("config-invalid", "Container runtime configuration is no longer supported.");
+  }
+  if (input.executionBackend === "isolated") {
+    throw new DomainError("runtime-unavailable", "No supported runtime adapter provides isolated execution. Choose a supported runtime.");
+  }
+  if (Object.hasOwn(fields, "executionBackend") && input.executionBackend !== undefined && input.executionBackend !== "host") {
+    throw new DomainError("config-invalid", "Unsupported runtime execution backend.");
+  }
+  if (Object.hasOwn(fields, "kind") && !Object.hasOwn(USABLE_IN_TASK_BY_KIND, input.kind ?? "")) {
+    throw new DomainError("config-invalid", "Unsupported runtime kind.");
+  }
 }
 
 export class RuntimeService {
@@ -281,7 +298,7 @@ export class RuntimeService {
   }
 
   enabled(): Runtime[] {
-    return this.list().filter((r) => r.enabled);
+    return this.list().filter((r) => r.enabled && runtimeIsolation(r).status !== "unavailable");
   }
 
   get(id: ID): Runtime | undefined {
@@ -289,15 +306,14 @@ export class RuntimeService {
   }
 
   async create(input: NewRuntimeInput): Promise<Runtime> {
+    assertRuntimeInput(input);
+    if (!input.kind) throw new DomainError("config-invalid", "A runtime needs a supported kind.");
     const runtime: Runtime = {
       id: newId("rt"),
       name: input.name,
       kind: input.kind,
       description: input.description,
-      image: input.image,
-      command: input.command,
       cwd: input.cwd,
-      containerized: input.containerized ?? false,
       executionBackend: input.executionBackend,
       credentialSource: input.credentialSource,
       defaultModelId: input.defaultModelId,
@@ -318,15 +334,27 @@ export class RuntimeService {
   }
 
   async update(id: ID, patch: Partial<NewRuntimeInput>): Promise<Runtime | undefined> {
+    this.assertNotRetired(id);
+    assertRuntimeInput(patch);
+    // Do not turn an existing isolation requirement into host execution by editing the record.
+    const current = this.get(id);
+    if (current?.executionBackend === "isolated") assertRuntimeExecutionAvailable(current);
     return this.store.update<Runtime>("runtimes", id, { ...patch, updatedAt: now() });
   }
 
   async remove(id: ID): Promise<boolean> {
+    this.assertNotRetired(id);
     return this.store.remove("runtimes", id);
   }
 
   async setEnabled(id: ID, enabled: boolean): Promise<Runtime | undefined> {
+    this.assertNotRetired(id);
     return this.store.update<Runtime>("runtimes", id, { enabled, updatedAt: now() });
+  }
+
+  private assertNotRetired(id: ID): void {
+    const runtime = this.get(id);
+    if (runtime && isRetiredRuntime(runtime)) assertRuntimeExecutionAvailable(runtime);
   }
 }
 
@@ -340,22 +368,35 @@ export class RuntimeService {
  */
 export interface NewWorkspaceInput {
   name: string;
-  type: Workspace["type"];
+  type: "local";
   path?: string;
-  mountPath?: string;
   persistent?: boolean;
   /** Default runtime/model for tasks started here (see `Workspace`). */
   runtimeId?: ID;
   modelId?: ID;
 }
 
-/**
- * Workspaces are durable, runtime-neutral working environments
- * (spec v1 §10–§14). They outlive Tasks, Runs and Runtime Containers:
- * containers attach to a workspace for the duration of a run and can be
- * destroyed freely, while the workspace directory — the work itself —
- * persists on the host.
- */
+function assertNotVolume(type: unknown): void {
+  if (type === "volume") {
+    throw new DomainError("workspace-unavailable", "Container volume workspaces are read-only history. Choose a local directory.");
+  }
+}
+
+function assertLocalWorkspaceConfig(input: { type?: unknown }): void {
+  assertNotVolume(input.type);
+  if (Object.hasOwn(input, "mountPath")) {
+    throw new DomainError("config-invalid", "Container mount paths are no longer supported.");
+  }
+}
+
+function assertWorkspaceInput(input: NewWorkspaceInput): void {
+  assertLocalWorkspaceConfig(input);
+  if (input.type !== "local") {
+    throw new DomainError("config-invalid", "A workspace must use a local directory.");
+  }
+}
+
+/** Durable, runtime-neutral working directories. */
 export class WorkspaceService {
   constructor(private store: Store) {}
 
@@ -365,6 +406,13 @@ export class WorkspaceService {
 
   get(id: ID): Workspace | undefined {
     return this.store.get<Workspace>("workspaces", id);
+  }
+
+  requireUsable(id: ID): Workspace {
+    const workspace = this.get(id);
+    if (!workspace) throw new DomainError("workspace-not-found", `Workspace not found: ${id}`);
+    assertNotVolume(workspace.type);
+    return workspace;
   }
 
   /**
@@ -400,7 +448,7 @@ export class WorkspaceService {
     const wanted = WorkspaceService.identity(path);
     return this.store
       .list<Workspace>("workspaces")
-      .find((w) => w.id !== exceptId && w.path !== undefined && WorkspaceService.identity(w.path) === wanted);
+      .find((w) => w.type === "local" && w.id !== exceptId && w.path !== undefined && WorkspaceService.identity(w.path) === wanted);
   }
 
   /** Refuses a second record for a directory that already has one. */
@@ -418,14 +466,7 @@ export class WorkspaceService {
    * Creates an external (user-owned) working directory.
    */
   async create(input: NewWorkspaceInput): Promise<Workspace> {
-    // A wire request has no type: a client built against the old shape can
-    // still send `type: "git"`. A workspace is a directory, never a type.
-    if ((input as { type: string }).type === "git") {
-      throw new DomainError(
-        "config-invalid",
-        "A git repository is just a directory on this machine — add it as a workspace instead"
-      );
-    }
+    assertWorkspaceInput(input);
     // A name is a fact of the record, not decoration: it is what the sidebar and
     // the board sort and label by. A record without one used to be storable, and
     // then `GET /api/kanban/workspaces` threw on `a.name.localeCompare(...)` —
@@ -436,7 +477,7 @@ export class WorkspaceService {
     const id = newId("ws");
     let path = input.path;
     if (path) this.assertDirectoryFree(resolve(path));
-    if (input.type === "local" && path) {
+    if (path) {
       const abs = resolve(path);
       await mkdir(abs, { recursive: true });
       path = abs;
@@ -446,7 +487,6 @@ export class WorkspaceService {
       name: input.name.trim(),
       type: input.type,
       path,
-      mountPath: input.mountPath ?? "/workspace",
       persistent: input.persistent ?? true,
       runtimeId: input.runtimeId,
       modelId: input.modelId,
@@ -464,6 +504,7 @@ export class WorkspaceService {
    * used in place — AgentFabric does not copy or take ownership of it.
    */
   async import(input: NewWorkspaceInput): Promise<Workspace> {
+    assertWorkspaceInput(input);
     const rawPath = input.path;
     // Coded failures: the HTTP layer turns a plain `Error` into a bare 400 with
     // no `code`, so a client could not tell "the path vanished" from "it is a
@@ -487,7 +528,6 @@ export class WorkspaceService {
       name: input.name,
       type: "local",
       path: abs,
-      mountPath: input.mountPath ?? "/workspace",
       persistent: input.persistent ?? true,
       runtimeId: input.runtimeId,
       modelId: input.modelId,
@@ -501,14 +541,12 @@ export class WorkspaceService {
 
   /**
    * Ensure the workspace's contents are persisted after a Run
-   * (spec v1 §11 Save). Local/git workspaces are host directories that
-   * containers mount read-write, so modifications are already durable —
+   * (spec v1 §11 Save). Changes in a local directory are already durable;
    * `save` verifies the directory still exists and records the save so
    * users (and handoffs) can trust the workspace state.
    */
   async save(id: ID, runId?: ID): Promise<Workspace> {
-    const ws = this.get(id);
-    if (!ws) throw new DomainError("workspace-not-found", `Workspace not found: ${id}`);
+    const ws = this.requireUsable(id);
     if (ws.path) {
       const st = await stat(ws.path).catch(() => undefined);
       if (!st) {
@@ -547,11 +585,13 @@ export class WorkspaceService {
    * A record's identity — which directory it is, who owns it, which task it was
    * made for — is fixed when it is created.
    */
-  private static readonly UPDATABLE = ["name", "path", "mountPath", "persistent", "runtimeId", "modelId", "board"] as const;
+  private static readonly UPDATABLE = ["name", "path", "persistent", "runtimeId", "modelId", "board"] as const;
 
   async update(id: ID, patch: Partial<NewWorkspaceInput & Pick<Workspace, "board">>): Promise<Workspace | undefined> {
     const current = this.get(id);
     if (!current) return undefined;
+    assertNotVolume(current.type);
+    assertNotVolume(patch.type);
     const next: Partial<Workspace> = {};
     for (const key of WorkspaceService.UPDATABLE) {
       const value = (patch as Record<string, unknown>)[key];
@@ -591,6 +631,7 @@ export class WorkspaceService {
    * delete someone's files.
    */
   async remove(id: ID): Promise<boolean> {
+    assertNotVolume(this.get(id)?.type);
     for (const task of this.store.list<Task>("tasks").filter((t) => t.workspaceId === id)) {
       await this.store.update<Task>("tasks", task.id, { workspaceId: undefined });
     }
@@ -618,6 +659,7 @@ export class WorkspaceService {
    * one directory.
    */
   async ensureExists(input: NewWorkspaceInput): Promise<Workspace> {
+    assertWorkspaceInput(input);
     if (!input.path) return this.create(input);
     const existing = this.workspaceAt(input.path);
     if (existing) return existing;
@@ -802,6 +844,7 @@ export class ProfileService {
   }
 
   async create(input: NewProfileInput): Promise<AgentProfile> {
+    if (input.workspaceConfig) assertLocalWorkspaceConfig(input.workspaceConfig);
     const profile: AgentProfile = {
       id: newId("prof"),
       name: input.name,
@@ -822,6 +865,7 @@ export class ProfileService {
   }
 
   async update(id: ID, patch: Partial<NewProfileInput>): Promise<AgentProfile | undefined> {
+    if (patch.workspaceConfig) assertLocalWorkspaceConfig(patch.workspaceConfig);
     return this.store.update<AgentProfile>("profiles", id, { ...patch, updatedAt: now() });
   }
 
@@ -849,13 +893,6 @@ export interface NewTaskInput {
   resourceLimits?: ResourceLimits;
   timeoutMs?: number;
   policy?: ExecutionPolicy;
-  /**
-   * Container lifecycle declared for the Task (spec v1 §1). Optional at the
-   * call site; `create` materializes it once (default `ephemeral`) and the
-   * stored Task always carries the result. Immutable afterwards: every Run
-   * of this Task copies it verbatim.
-   */
-  lifecycle?: Task["lifecycle"];
   metadata?: Record<string, unknown>;
   execution?: TaskExecution;
 }
@@ -887,6 +924,9 @@ export class TaskService {
   }
 
   async create(input: NewTaskInput): Promise<Task> {
+    if (Object.hasOwn(input, "lifecycle")) {
+      throw new DomainError("config-invalid", "Container task lifecycle configuration is no longer supported.");
+    }
     const task: Task = {
       id: input.id ?? newId("task"),
       title: input.title ?? input.prompt.slice(0, 80),
@@ -902,7 +942,6 @@ export class TaskService {
       timeoutMs: input.timeoutMs,
       policy: input.policy,
       // Materialized once, here: the stored Task always carries the decision.
-      lifecycle: taskLifecycle(input.lifecycle),
       metadata: input.metadata,
       execution: input.execution,
       createdAt: now(),
@@ -910,13 +949,10 @@ export class TaskService {
     return this.store.insert("tasks", task);
   }
 
-  /**
-   * Mutable Task fields. `lifecycle` is deliberately excluded: the container
-   * policy is decided once at creation and immutable for the Task's whole
-   * life, so no update path can change what a later turn runs under. The
-   * exclusion is enforced by the type, not by convention.
-   */
-  async update(id: ID, patch: Partial<Omit<NewTaskInput, "id" | "lifecycle">>): Promise<Task | undefined> {
+  async update(id: ID, patch: Partial<Omit<NewTaskInput, "id">>): Promise<Task | undefined> {
+    if (Object.hasOwn(patch, "lifecycle")) {
+      throw new DomainError("config-invalid", "Container task lifecycle configuration is no longer supported.");
+    }
     return this.store.update<Task>("tasks", id, patch);
   }
 
@@ -961,7 +997,7 @@ export class TaskService {
         await this.store.remove("runtimeSessions", s.id);
       }
       // Managed workspaces exist only to serve their task: they go with it.
-      for (const ws of this.store.list<Workspace>("workspaces").filter((w) => w.taskId === task.id && w.ownership === "managed")) {
+      for (const ws of this.store.list<Workspace>("workspaces").filter((w) => w.type === "local" && w.taskId === task.id && w.ownership === "managed")) {
         if (ws.path) await rm(ws.path, { recursive: true, force: true });
         await this.store.remove("workspaces", ws.id);
       }
@@ -969,82 +1005,6 @@ export class TaskService {
       purged.push(task.id);
     }
     return purged;
-  }
-}
-
-/* ------------------------------------------------------------------ */
-/* Runtime Native State (v2 §13–§15)                                   */
-/* ------------------------------------------------------------------ */
-
-/**
- * Manages the opaque, per-runtime state directories harnesses need for
- * native resume. AgentFabric creates, mounts, preserves, reattaches and
- * deletes these directories — it never inspects their contents
- * (v2: "Runtime native state is opaque").
- *
- * The state is distinct from a Workspace: it holds harness plumbing
- * (native session stores, internal databases), not user work.
- */
-export class NativeStateService {
-  constructor(private store: Store) {}
-
-  list(filter?: { runtimeId?: ID }): RuntimeNativeState[] {
-    return this.store
-      .list<RuntimeNativeState>("nativeStates")
-      .filter((s) => !filter?.runtimeId || s.runtimeId === filter.runtimeId);
-  }
-
-  get(id: ID): RuntimeNativeState | undefined {
-    return this.store.get<RuntimeNativeState>("nativeStates", id);
-  }
-
-  /**
-   * Create (or reattach) the native state directory for a runtime. The
-   * same runtime always maps to the same directory, so an ephemeral
-   * container's harness state survives container destruction and the
-   * next run reattaches it (v2 §15).
-   */
-  async ensureForRuntime(runtime: Runtime, mountPath: string): Promise<RuntimeNativeState> {
-    const existing = this.list({ runtimeId: runtime.id })[0];
-    if (existing) {
-      await mkdir(existing.path, { recursive: true });
-      if (existing.mountPath !== mountPath) {
-        return (await this.store.update<RuntimeNativeState>("nativeStates", existing.id, {
-          mountPath,
-          updatedAt: now(),
-        }))!;
-      }
-      return existing;
-    }
-    const id = newId("nstate");
-    const path = join(this.store.dataDir, "native-state", runtime.id);
-    await mkdir(path, { recursive: true });
-    return this.store.insert<RuntimeNativeState>("nativeStates", {
-      id,
-      runtimeId: runtime.id,
-      runtimeKind: runtime.kind,
-      path,
-      mountPath,
-      createdAt: now(),
-      updatedAt: now(),
-    });
-  }
-
-  /** Record which run last attached this state (v2 §15 Preserve). */
-  async markUsed(id: ID, runId: ID): Promise<RuntimeNativeState | undefined> {
-    return this.store.update<RuntimeNativeState>("nativeStates", id, {
-      lastUsedRunId: runId,
-      lastUsedAt: now(),
-      updatedAt: now(),
-    });
-  }
-
-  /** Delete the record and its on-disk directory (v2 §14 Delete). */
-  async remove(id: ID): Promise<boolean> {
-    const state = this.get(id);
-    if (!state) return false;
-    await rm(state.path, { recursive: true, force: true });
-    return this.store.remove("nativeStates", id);
   }
 }
 
@@ -1062,10 +1022,8 @@ export interface NewRuntimeSessionInput {
   taskId?: ID;
   runId: ID;
   workspaceId?: ID;
-  /** Native state the session depends on (reattached on resume). */
-  nativeStateId?: ID;
   /** Execution backend the session was created under. */
-  executionBackend?: "local" | "docker";
+  executionBackend?: "local";
   metadata?: Record<string, unknown>;
 }
 
@@ -1119,7 +1077,6 @@ export class RuntimeSessionService {
       taskId: input.taskId,
       runId: input.runId,
       workspaceId: input.workspaceId,
-      nativeStateId: input.nativeStateId,
       executionBackend: input.executionBackend,
       status: "active",
       metadata: input.metadata,
@@ -1291,7 +1248,7 @@ export async function seedDefaults(store: Store): Promise<void> {
   const existing = store.list<Runtime>("runtimes");
   const runtimeService = new RuntimeService(store);
   if (existing.length > 0) {
-    if (!existing.some((r) => r.kind === "codex")) {
+    if (!existing.some((r) => runtimeIsolation(r).status === "host" && r.kind === "codex")) {
       await runtimeService.create({
         name: "Codex (ChatGPT)",
         kind: "codex",
@@ -1301,7 +1258,7 @@ export async function seedDefaults(store: Store): Promise<void> {
         env: {},
       });
     }
-    if (!existing.some((r) => r.kind === "claude-code")) {
+    if (!existing.some((r) => runtimeIsolation(r).status === "host" && r.kind === "claude-code")) {
       await runtimeService.create({
         name: "Claude Code (Claude.ai)",
         kind: "claude-code",
@@ -1311,7 +1268,7 @@ export async function seedDefaults(store: Store): Promise<void> {
         env: {},
       });
     }
-    if (!existing.some((r) => r.kind === "dsh")) {
+    if (!existing.some((r) => runtimeIsolation(r).status === "host" && r.kind === "dsh")) {
       await runtimeService.create({
         name: "DSH (DeepSeek)",
         kind: "dsh",
@@ -1329,6 +1286,7 @@ export async function seedDefaults(store: Store): Promise<void> {
     // under the old per-record toggle would keep answering "no" forever with
     // nothing in the UI left to change it.
     for (const r of existing) {
+      if (runtimeIsolation(r).status === "unavailable") continue;
       const usable = defaultUsableInTask(r.kind);
       if (r.usableInTask !== usable) {
         await runtimeService.update(r.id, { usableInTask: usable });
@@ -1396,20 +1354,6 @@ export async function seedDefaults(store: Store): Promise<void> {
     credentialSource: "harness-native",
     enabled: true,
     env: {},
-  });
-  // The generic Docker runtime is the seeded *isolated* runtime: it declares
-  // container-backed execution and names an image. `usableInTask` stays false
-  // until the operator opts in — the Runtimes page toggles it.
-  await runtimeService.create({
-    name: "Docker (generic)",
-    kind: "docker",
-    description: "Generic Docker container runtime — isolated execution in a container",
-    image: "node:22-alpine",
-    command: ["sh", "-c", "echo hello from agent-fabric container"],
-    containerized: true,
-    executionBackend: "isolated",
-    enabled: true,
-    networkPolicy: { enabled: true },
   });
 }
 

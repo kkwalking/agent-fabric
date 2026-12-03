@@ -25,7 +25,7 @@ import { runHarnessCommand } from "./harness.js";
  * - **No AgentFabric Provider/Model binding** (v7 §3): Claude Code uses
  *   its own account, subscription and model configuration.
  * - **Local execution only** (v7 §18): the whole point is reusing the
- *   logged-in CLI on this machine; containerized runs are refused.
+ *   logged-in CLI on this machine.
  *
  * Protocol verified against claude-cli 2.1.x (`claude -p <prompt>
  * --output-format stream-json --verbose`, one JSON object per stdout
@@ -67,10 +67,6 @@ export const claudeCodeCapabilities: Partial<RuntimeCapability> = {
   supportsWorkspace: true,
   supportsInteractiveExecution: false,
 };
-
-export const CLAUDE_CODE_LOCAL_ONLY_HINT =
-  "Claude Code Local runs on your machine on purpose — it reuses the Claude Code CLI's own Claude.ai login and subscription, " +
-  "which cannot be carried into a container. Containerized Claude Code is out of scope for this phase (v7 §18).";
 
 /* ------------------------------------------------------------------ */
 /* Event mapping (v7 §7)                                               */
@@ -530,10 +526,6 @@ export const claudeCodeAdapter: AgentRuntimeAdapter = {
   // warning while claiming structure it does not have.
 
   async run(ctx: RuntimeContext): Promise<RuntimeResult> {
-    if (ctx.runtime.containerized) {
-      await ctx.emit("runtime.error", { error: CLAUDE_CODE_LOCAL_ONLY_HINT, backend: "docker", source: "claude-code" }, { level: "error" });
-      return { error: `Containerized Claude Code refused to start: ${CLAUDE_CODE_LOCAL_ONLY_HINT}` };
-    }
     // Fail fast with an actionable message when the harness's own login is
     // missing (v7 §2) — better than a confusing harness-internal error.
     const auth = await claudeCodeAuthStatus();
@@ -582,7 +574,6 @@ export const claudeCodeAdapter: AgentRuntimeAdapter = {
 
   describe() {
     return {
-      needsDocker: false,
       needsModel: false,
       cli: claudeCodeBin(),
       credentialSource: "harness-native",

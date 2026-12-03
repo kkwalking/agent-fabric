@@ -27,27 +27,6 @@ const HARNESSES = [
   { kind: "dsh", label: "DSH (DeepSeek)" },
 ] as const;
 
-/**
- * Images the app already builds and ships for container runs. A runtime is
- * one of exactly two things — a local harness or a containerised one — and the
- * containerised form is only as real as the images that exist, so the list is
- * fixed here rather than a free-text field a user could fill with a typo.
- */
-const ISOLATED_IMAGES = [{ image: "node:22-alpine", label: "node:22-alpine" }] as const;
-
-/**
- * "Add runtime" dialog.
- *
- * Adding a runtime is a small, self-contained act — name it, pick how it runs,
- * done — so it is a dialog over the list, like every other create action in the
- * app. It used to be an inline card on the page that pushed the table down and
- * stayed open after a successful create.
- *
- * The form used to also ask for `usableInTask`, a container command and the
- * `executionBackend`/"containerized" pair. Those were three ways to express one
- * choice — local harness, or containerised harness — and a command line that
- * nobody should have to write to run an agent. The choice is now two cards.
- */
 export function AddRuntimeDialog({
   onClose,
   onAdded,
@@ -57,9 +36,7 @@ export function AddRuntimeDialog({
 }) {
   const t = useT();
   const [name, setName] = useState("");
-  const [mode, setMode] = useState<"local" | "isolated">("local");
   const [kind, setKind] = useState<string>(HARNESSES[0].kind);
-  const [image, setImage] = useState<string>(ISOLATED_IMAGES[0].image);
   const [description, setDescription] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -72,26 +49,12 @@ export function AddRuntimeDialog({
     setBusy(true);
     setError(null);
     try {
-      // `usableInTask` is not sent: a task-capable runtime is the only kind
-      // there is, and the server decides the default.
-      const body: Record<string, unknown> =
-        mode === "isolated"
-          ? {
-              name: name.trim(),
-              kind: "docker",
-              image,
-              containerized: true,
-              executionBackend: "isolated",
-              description: description.trim() || undefined,
-            }
-          : {
-              name: name.trim(),
-              kind,
-              containerized: false,
-              executionBackend: "local",
-              description: description.trim() || undefined,
-            };
-      await post("/api/runtimes", body);
+      await post("/api/runtimes", {
+        name: name.trim(),
+        kind,
+        executionBackend: "host",
+        description: description.trim() || undefined,
+      });
       onAdded();
     } catch (e) {
       setError(errorText(e));
@@ -140,76 +103,26 @@ export function AddRuntimeDialog({
                 value={name}
                 onChange={(event) => setName(event.target.value)}
                 disabled={busy}
-                placeholder={
-                  mode === "isolated"
-                    ? t("runtime.add.namePlaceholder.isolated")
-                    : t("runtime.add.namePlaceholder.local", { harness: harnessLabel })
-                }
+                placeholder={t("runtime.add.namePlaceholder", { harness: harnessLabel })}
                 autoFocus
               />
             </div>
 
-            <div className="board-dialog-field">
-              <span className="board-dialog-label">{t("runtime.add.how")}</span>
-              <div className="runtime-mode" role="radiogroup" aria-label={t("runtime.add.how")}>
-                {(
-                  [
-                    { value: "local", title: t("runtime.add.mode.local"), hint: t("runtime.add.mode.localHint") },
-                    { value: "isolated", title: t("runtime.add.mode.isolated"), hint: t("runtime.add.mode.isolatedHint") },
-                  ] as const
-                ).map((option) => (
-                  <button
-                    key={option.value}
-                    type="button"
-                    role="radio"
-                    aria-checked={mode === option.value}
-                    className={`runtime-mode-card${mode === option.value ? " active" : ""}`}
-                    disabled={busy}
-                    onClick={() => setMode(option.value)}
-                  >
-                    <span className="runtime-mode-title">
-                      <Icon name={option.value === "local" ? "cpu" : "box"} size={14} />
-                      {option.title}
-                    </span>
-                    <span className="runtime-mode-hint">{option.hint}</span>
-                  </button>
+            <label className="board-dialog-field">
+              <span className="board-dialog-label">{t("runtime.add.harness")}</span>
+              <select
+                value={kind}
+                onChange={(event) => setKind(event.target.value)}
+                disabled={busy}
+              >
+                {HARNESSES.map((h) => (
+                  <option key={h.kind} value={h.kind}>
+                    {h.label}
+                  </option>
                 ))}
-              </div>
-            </div>
-
-            {mode === "local" ? (
-              <div className="board-dialog-field">
-                <span className="board-dialog-label">{t("runtime.add.harness")}</span>
-                <select
-                  value={kind}
-                  onChange={(event) => setKind(event.target.value)}
-                  disabled={busy}
-                >
-                  {HARNESSES.map((h) => (
-                    <option key={h.kind} value={h.kind}>
-                      {h.label}
-                    </option>
-                  ))}
-                </select>
-                <p className="board-hint">{t("runtime.add.harnessHint")}</p>
-              </div>
-            ) : (
-              <div className="board-dialog-field">
-                <span className="board-dialog-label">{t("runtime.add.image")}</span>
-                <select
-                  value={image}
-                  onChange={(event) => setImage(event.target.value)}
-                  disabled={busy}
-                >
-                  {ISOLATED_IMAGES.map((i) => (
-                    <option key={i.image} value={i.image}>
-                      {i.label}
-                    </option>
-                  ))}
-                </select>
-                <p className="board-hint">{t("runtime.add.imageHint")}</p>
-              </div>
-            )}
+              </select>
+              <span className="board-hint">{t("runtime.add.harnessHint")}</span>
+            </label>
 
             <div className="board-dialog-field">
               <span className="board-dialog-label">{t("runtime.add.description")}</span>

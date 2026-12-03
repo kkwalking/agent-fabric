@@ -35,7 +35,7 @@ export const mockCapabilities: Partial<RuntimeCapability> = {
  *
  * It walks through a realistic agent lifecycle (model calls, tool calls,
  * shell commands, file changes, artifacts) without requiring any model
- * provider or container. Configure through runtime.config:
+ * provider. Configure through runtime.config:
  *
  *   { steps?: number; delayMs?: number; fail?: boolean; modelCalls?: number }
  */
@@ -169,6 +169,6 @@ export const mockAdapter: AgentRuntimeAdapter = {
   },
 
   describe() {
-    return { simulated: true, needsDocker: false, needsModel: false };
+    return { simulated: true, needsModel: false };
   },
 };

@@ -2,7 +2,8 @@ import { useEffect, useState } from "react";
 import { get, post } from "../api";
 import { ErrorBox, Icon, useAsync } from "../components";
 import { WORKSPACES_CHANGED_EVENT } from "../appEvents";
-import { HARNESS_NATIVE_KINDS } from "../harness";
+import type { Runtime } from "../../../core/src/types";
+import { HARNESS_NATIVE_KINDS, isSelectableRuntime } from "../harness";
 import { useT } from "../i18n-react";
 import { modelOptionLabel } from "../presentation";
 import { navigate } from "../router";
@@ -17,11 +18,7 @@ import { navigate } from "../router";
  * - **Workspace** — an absolute directory on this machine. The task runs
  *   *in place*: no clone, no branch, no push. Git writes (commit, push) are
  *   the harness's business, never the platform's.
- * - **Runtime** — any runtime usable in tasks, host or container: a local
- *   harness (OpenCode, Pi, Codex, Claude Code, DSH) or a Docker-isolated
- *   runtime. The list is deliberately **not** filtered by isolation — the
- *   workspace says what directory is mounted, the runtime says where the
- *   agent process runs, and both combinations are legitimate.
+ * - **Runtime** — an available harness enabled for tasks.
  * - **Model** — skipped for harness-native runtimes, which run on their own
  *   logged-in account and default model (v6 §3, v7 §3).
  *
@@ -38,7 +35,7 @@ import { navigate } from "../router";
 export function NewTaskView() {
   const t = useT();
   const workspaces = useAsync<any[]>((force) => get("/api/workspaces", undefined, force), []);
-  const runtimes = useAsync<any[]>((force) => get("/api/runtimes?usableInTask=true", undefined, force), []);
+  const runtimes = useAsync<Runtime[]>((force) => get("/api/runtimes?usableInTask=true", undefined, force), []);
   const providers = useAsync<any[]>((force) => get("/api/providers", undefined, force), []);
   const models = useAsync<any[]>((force) => get("/api/models", undefined, force), []);
 
@@ -49,9 +46,6 @@ export function NewTaskView() {
   const [runtimeTouched, setRuntimeTouched] = useState(false);
   const [modelChoice, setModelChoice] = useState("");
   const [modelTouched, setModelTouched] = useState(false);
-  // Container lifecycle for the task, decided at creation and immutable
-  // afterwards; `ephemeral` is what the server materializes when unset.
-  const [lifecycle, setLifecycle] = useState("ephemeral");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -63,10 +57,11 @@ export function NewTaskView() {
     return () => window.removeEventListener(WORKSPACES_CHANGED_EVENT, onWorkspacesChanged);
   }, []);
 
-  const workspaceList = workspaces.data ?? [];
+  // Retired volume records are history: selecting one would only produce a refusal.
+  const workspaceList = (workspaces.data ?? []).filter((w: { type?: string }) => w.type !== "volume");
   const providerList = providers.data ?? [];
   const modelList = models.data ?? [];
-  const selectableRuntimes = (runtimes.data ?? []).filter((r: any) => r.enabled && r.usableInTask);
+  const selectableRuntimes = (runtimes.data ?? []).filter(isSelectableRuntime);
   const inList = (list: any[], id?: string) => Boolean(id && list.some((x) => x.id === id));
 
   // Visible defaults — the submitted ids are always the concrete values on
@@ -77,13 +72,14 @@ export function NewTaskView() {
     : workspaceList[0]?.id ?? "";
   const workspace = workspaceList.find((w: any) => w.id === effectiveWorkspaceId);
 
-  const builtinPi = selectableRuntimes.find((r: any) => r.kind === "pi");
-  const effectiveRuntimeId = runtimeTouched
-    ? runtimeChoice
-    : inList(selectableRuntimes, workspace?.runtimeId)
-      ? workspace.runtimeId
-      : builtinPi?.id ?? selectableRuntimes[0]?.id ?? "";
-  const effectiveRuntime = selectableRuntimes.find((r: any) => r.id === effectiveRuntimeId);
+  const defaultRuntimeId = workspace?.runtimeId;
+  const preferredRuntimeId = runtimeTouched ? runtimeChoice : defaultRuntimeId;
+  // A workspace's unavailable runtime is not permission to run on a host.
+  const effectiveRuntime = preferredRuntimeId
+    ? selectableRuntimes.find((r) => r.id === preferredRuntimeId)
+    : selectableRuntimes.find((r) => r.kind === "pi") ?? selectableRuntimes[0];
+  const effectiveRuntimeId = effectiveRuntime?.id ?? "";
+  const runtimeSelectionRequired = Boolean(preferredRuntimeId && !effectiveRuntime && selectableRuntimes.length > 0);
   // Harness-native runtimes (v6 §2/§3, v7 §2/§3) run on their own account —
   // Codex's ChatGPT or Claude Code's Claude.ai login and default model. No
   // provider/model binding applies.
@@ -103,7 +99,7 @@ export function NewTaskView() {
     ? modelChoice
     : inList(modelList, workspace?.modelId)
       ? workspace.modelId
-      : inList(modelList, effectiveRuntime?.defaultModelId)
+      : effectiveRuntime && inList(modelList, effectiveRuntime.defaultModelId)
         ? effectiveRuntime.defaultModelId
         : providerDefaultModelId || (modelList[0]?.id ?? "");
 
@@ -116,7 +112,7 @@ export function NewTaskView() {
   const missingWorkspace = !workspaces.error && !workspaces.loading && workspaceList.length === 0;
   const missingRuntime = !runtimes.error && !runtimes.loading && selectableRuntimes.length === 0;
   const missingModel = !harnessNative && !models.error && !models.loading && modelList.length === 0;
-  const blocked = Boolean(loadError) || missingWorkspace || missingRuntime || missingModel;
+  const blocked = Boolean(loadError) || !effectiveWorkspaceId || !effectiveRuntime || missingModel;
 
   const submit = async () => {
     if (!prompt.trim() || busy || blocked) return;
@@ -126,10 +122,9 @@ export function NewTaskView() {
       const r = await post<any>("/api/runs", {
         prompt: prompt.trim(),
         title: title.trim() || undefined,
-        runtimeId: effectiveRuntimeId || undefined,
+        runtimeId: effectiveRuntimeId,
         modelId: harnessNative ? undefined : effectiveModelId || undefined,
         workspaceId: effectiveWorkspaceId || undefined,
-        lifecycle: { mode: lifecycle },
       });
       // Create Task → Create Run #1 → Task Thread (v5 §14).
       navigate(`/tasks/${r.task.id}`);
@@ -146,6 +141,7 @@ export function NewTaskView() {
       {loadError && <ErrorBox message={loadError} />}
       {missingWorkspace && <ErrorBox message={t("newtask.missingWorkspace")} />}
       {missingRuntime && <ErrorBox message={t("newtask.missingRuntime")} />}
+      {runtimeSelectionRequired && <ErrorBox message={t("newtask.chooseAnotherRuntime")} />}
       {missingModel && <ErrorBox message={t("newtask.missingModel")} />}
       <ErrorBox message={error} />
 
@@ -199,7 +195,8 @@ export function NewTaskView() {
               }}
               title={t("newtask.runtime.title")}
             >
-              {selectableRuntimes.map((r: any) => (
+              {!effectiveRuntimeId && <option value="" disabled>{t("resources.select")}</option>}
+              {selectableRuntimes.map((r) => (
                 <option key={r.id} value={r.id}>
                   {t("newtask.option.runtime", { name: r.name, kind: r.kind })}
                 </option>
@@ -227,18 +224,6 @@ export function NewTaskView() {
               ))}
             </select>
           )}
-          {/* The lifecycle belongs to the Task, not the runtime: chosen here,
-              once, and inherited by every later turn of this task. */}
-          <select
-            className="pill"
-            value={lifecycle}
-            onChange={(e) => setLifecycle(e.target.value)}
-            title={t("newtask.lifecycle.title")}
-          >
-            <option value="ephemeral">{t("newtask.option.lifecycle.ephemeral")}</option>
-            <option value="keep-alive">{t("newtask.option.lifecycle.keepAlive")}</option>
-            <option value="persistent">{t("newtask.option.lifecycle.persistent")}</option>
-          </select>
           <button
             className="send"
             title={t("newtask.submit.title")}

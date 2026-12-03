@@ -148,7 +148,10 @@ export function RunsView() {
             <tbody>
               {pageRows.map((r: any) => {
                 const sessionRef = r.runtimeSessionRefId ? sessionById.get(r.runtimeSessionRefId) : undefined;
-                const resumeCmd = sessionRef && NATIVE_RESUME_CMD[sessionRef.runtimeKind];
+                const resumeCmd =
+                  sessionRef && sessionRef.executionBackend !== "docker"
+                    ? NATIVE_RESUME_CMD[sessionRef.runtimeKind]
+                    : undefined;
                 return (
                 <tr key={r.id}>
                   <td className="mono"><AppLink href={`/runs/${r.id}`}>{shortId(r.id)}</AppLink></td>
@@ -215,18 +218,18 @@ export function RunsView() {
 }
 
 /** "new" / "resume" / "handoff" → its label; anything else is shown as-is. */
+/** Container lifecycle mode: known modes are translated, anything else as-is. */
+function lifecycleLabel(t: ReturnType<typeof useI18n>["t"], mode: string): string {
+  if (mode === "ephemeral") return t("runs.lifecycle.ephemeral");
+  if (mode === "persistent") return t("runs.lifecycle.persistent");
+  return mode;
+}
+
 function continuityLabel(t: ReturnType<typeof useI18n>["t"], continuity: string): string {
   if (continuity === "new") return t("runs.continuity.new");
   if (continuity === "resume") return t("runs.continuity.resume");
   if (continuity === "handoff") return t("runs.continuity.handoff");
   return continuity;
-}
-
-/** Container lifecycle mode: known modes are translated, anything else as-is. */
-function lifecycleLabel(t: ReturnType<typeof useI18n>["t"], mode?: string): string {
-  if (!mode || mode === "ephemeral") return t("runs.lifecycle.ephemeral");
-  if (mode === "persistent") return t("runs.lifecycle.persistent");
-  return mode;
 }
 
 /**
@@ -394,7 +397,9 @@ export function RunDetailView({ runId }: { runId: string }) {
         <div className="stat"><div className="num">{run.runtimeName ?? "-"}</div><div className="lbl">{t("runs.stat.runtime")}</div></div>
         <div className="stat"><div className="num">{run.modelName ?? "-"}</div><div className="lbl">{t("runs.stat.model")}</div></div>
         <div className="stat"><div className="num">{continuity}</div><div className="lbl">{t("runs.stat.continuity")}</div></div>
-        <div className="stat"><div className="num">{lifecycleLabel(t, run.lifecycle?.mode)}</div><div className="lbl">{t("runs.stat.lifecycle")}</div></div>
+        {run.lifecycle?.mode && (
+          <div className="stat"><div className="num">{lifecycleLabel(t, run.lifecycle.mode)}</div><div className="lbl">{t("runs.stat.lifecycle")}</div></div>
+        )}
         <div className="stat"><div className="num">{fmtCost(run.cost)}</div><div className="lbl">{t("runs.stat.cost")}</div></div>
         <div className="stat"><div className="num">{(run.usage?.modelRequests ?? 0)}</div><div className="lbl">{t("runs.stat.modelCalls")}</div></div>
         <div className="stat"><div className="num">{(run.usage?.inputTokens ?? 0) + (run.usage?.outputTokens ?? 0)}</div><div className="lbl">{t("runs.stat.tokens")}</div></div>
@@ -431,7 +436,7 @@ export function RunDetailView({ runId }: { runId: string }) {
                   label={t("common.copy")}
                   text={sessionRef.nativeSessionRef}
                   title={
-                    NATIVE_RESUME_CMD[sessionRef.runtimeKind]
+                    sessionRef.executionBackend !== "docker" && NATIVE_RESUME_CMD[sessionRef.runtimeKind]
                       ? t("runs.copyNativeSession.resume", { cmd: NATIVE_RESUME_CMD[sessionRef.runtimeKind] })
                       : t("runs.copyNativeSession")
                   }
@@ -440,7 +445,9 @@ export function RunDetailView({ runId }: { runId: string }) {
                   ({sessionRef.runtimeKind}
                   {sessionRef.runtimeVersion ? ` ${sessionRef.runtimeVersion}` : ""}
                   {sessionRef.executionBackend ? `, ${sessionRef.executionBackend}` : ""}
-                  {sessionRef.resumeSupported ? `, ${t("runs.refs.runtimeMeta.resumable")}` : ""})
+                  {sessionRef.executionBackend === "docker"
+                    ? `, ${t("resources.isolation.unavailable")}`
+                    : sessionRef.resumeSupported ? `, ${t("runs.refs.runtimeMeta.resumable")}` : ""})
                 </span>
               </span>
             )}

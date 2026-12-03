@@ -22,7 +22,6 @@ import {
   UsageService,
   HandoffService,
   RuntimeSessionService,
-  NativeStateService,
   seedDefaults,
   effectiveCapabilities,
   runtimeIsolation,
@@ -41,6 +40,7 @@ import {
   type Model,
   type NewTaskInput,
   type ContinueTaskInput,
+  type RuntimeNativeState,
   type Run,
   type Task,
   type WorkspaceLock,
@@ -54,7 +54,6 @@ import {
   SCHEMA_REF,
   changedConfigKeys,
   configFilePath,
-  parseConfigText,
   readConfigFile,
   revisionOf,
   writeConfigFile,
@@ -62,7 +61,7 @@ import {
   type SettingsFileInfo,
   type SettingsHistoryEntry,
 } from "./settings.js";
-import { teardownWork } from "./shutdown.js";
+import { killDescendants } from "./shutdown.js";
 import { KanbanSessionRuntime } from "./kanban/sessions.js";
 import { registerKanbanRoutes } from "./kanban/routes.js";
 import { createKanbanUpgradeHandler } from "./kanban/ws.js";
@@ -73,9 +72,6 @@ import {
   claudeCodeThreadSource,
   piThreadSource,
   dshThreadSource,
-  createDockerContainerOps,
-  dockerBin,
-  execDocker,
 } from "@agentfabric/runtimes";
 import {
   applyConfiguredHarnessBins,
@@ -125,7 +121,7 @@ export interface ServerHandle {
   app: Express;
   /**
    * Stops everything this server started: the background purge timer and the
-   * processes/containers of the work in flight. **Synchronous on purpose** —
+   * local processes of the work in flight. **Synchronous on purpose** —
    * see the shutdown section in `createServer` for why it must not yield to
    * the event loop.
    */
@@ -181,7 +177,23 @@ const LOOPBACK_ORIGIN = /^http:\/\/(?:localhost|127\.0\.0\.1)(?::\d+)?$/;
  * them is accepted so the rest of the document can be applied; they are
  * ignored and never written back. Any other unknown key is still refused.
  */
-const DEPRECATED_CONFIG_KEYS = new Set(["docker", "autoRetry"]);
+const DEPRECATED_CONFIG_KEYS = new Set(["autoRetry"]);
+
+function hasDockerConfig(config: AppConfig): boolean {
+  return Object.hasOwn(config, "docker");
+}
+
+function assertNoDockerConfig(config: AppConfig): void {
+  if (hasDockerConfig(config)) {
+    throw new DomainError("config-invalid", "Docker execution is no longer supported; remove the docker configuration section");
+  }
+}
+
+function assertNoContainerRunOptions(body: object | undefined): void {
+  if (body && ["lifecycle", "extraMounts", "writableMounts"].some((key) => Object.hasOwn(body, key))) {
+    throw new DomainError("config-invalid", "Container lifecycle and mount options are no longer supported");
+  }
+}
 
 /** Drops the removed keys so the rest of the document is what gets applied. */
 function withoutDeprecatedConfigKeys(config: AppConfig): AppConfig {
@@ -346,6 +358,7 @@ function sseHeaders(res: Response): void {
  * have something to call.
  */
 export async function createServer(options: ServerOptions): Promise<ServerHandle> {
+  const configFile = configFilePath(options.dataDir);
   const delegation = await loadDelegation(options.dataDir);
   // The scoped credential must not double as the REST administrator token.
   const token = await loadOrCreateToken(options.dataDir);
@@ -388,7 +401,7 @@ export async function createServer(options: ServerOptions): Promise<ServerHandle
   // both process-wide and both idempotent:
   //
   // - the folders user tools are installed in are appended to PATH, so the
-  //   board's PTY, a run's harness and the docker client all resolve the same
+  //   board's PTY, a run's harness and git all resolve the same
   //   binaries — a Dock-launched app has launchd's PATH and none of them;
   // - a configured `codex.bin` (and the other overrides) becomes the
   //   `AGENTFABRIC_*_BIN` variable the adapters already read, unless the
@@ -404,18 +417,23 @@ export async function createServer(options: ServerOptions): Promise<ServerHandle
   // changes, and every rewrite changes the byte image whose hash the Settings
   // page compares against the applied revision — two writers, one file, and
   // every read would report an unapplied edit that nobody made.
-  const configFile = configFilePath(store.dataDir);
   if (!existsSync(configFile)) {
+    // Do not copy a retired key from a historical store into a new file.
+    const { docker: _docker, ...config } = store.config() as AppConfig & { docker?: unknown };
     try {
-      await writeConfigFile(configFile, store.config(), SCHEMA_REF);
+      await writeConfigFile(configFile, config, SCHEMA_REF);
     } catch (err) {
       throw new Error(
         `Could not write the configuration file ${configFile}: ${err instanceof Error ? err.message : String(err)}`
       );
     }
   }
+  const initialFile = await readConfigFile(configFile);
+  if ((initialFile.parsed && hasDockerConfig(initialFile.parsed)) || hasDockerConfig(store.config())) {
+    console.warn("[agent-fabric] config-invalid: Docker execution is no longer supported; remove the docker configuration section");
+  }
   /** The file content the running config was last synchronised with. */
-  let appliedConfig = { revision: revisionOf((await readConfigFile(configFile)).text), at: new Date().toISOString() };
+  let appliedConfig = { revision: initialFile.revision, at: new Date().toISOString() };
   let settingsHistory: SettingsHistoryEntry[] =
     options.appliedFromRestart && options.appliedFromRestart.length > 0
       ? [{ at: appliedConfig.at, source: "file", keys: options.appliedFromRestart }]
@@ -497,8 +515,7 @@ export async function createServer(options: ServerOptions): Promise<ServerHandle
   const usage = new UsageService(store);
   const handoffs = new HandoffService(store);
   const runtimeSessions = new RuntimeSessionService(store);
-  const nativeStates = new NativeStateService(store);
-  const runs = new RunService(store, bus, registry, createDockerContainerOps(), undefined, {
+  const runs = new RunService(store, bus, registry, undefined, {
     codex: codexThreadSource,
     "claude-code": claudeCodeThreadSource,
     pi: piThreadSource,
@@ -522,8 +539,6 @@ export async function createServer(options: ServerOptions): Promise<ServerHandle
   });
   // The supervisor exposes the generic task lifecycle reads the server needs.
   const supervisor = new ExecutionSupervisor(store, bus, runs);
-  // Re-arm keep-alive idle timers from container labels after a restart.
-  await runs.recoverKeepAliveContainers();
   // A restart leaves no lifecycle running: reclaim stale records and report
   // which tasks were interrupted (workspace preserved).
   const recovered = await supervisor.recoverInterrupted();
@@ -619,43 +634,6 @@ export async function createServer(options: ServerOptions): Promise<ServerHandle
     })
   );
 
-  /**
-   * Can this machine run a containerized runtime?
-   *
-   * Whether Docker is missing, stopped or fine is two separate questions and
-   * gets two separate answers: is the CLI there at all, and does the daemon
-   * respond.
-   */
-  app.get("/api/docker/status", async (_req, res) => {
-    const bin = dockerBin();
-    try {
-      const version = await execDocker(["version", "--format", "{{.Server.Version}}"], 8_000);
-      const serverVersion = version.stdout.trim();
-      if (version.code !== 0 || !serverVersion) {
-        // The CLI answered but the daemon did not: "installed but not running"
-        // is a different fix from "not installed", so keep them apart.
-        return ok(res, {
-          available: false,
-          binary: bin,
-          reason: "daemon-unreachable",
-          detail: (version.stderr || version.stdout).trim().slice(0, 400) || null,
-        });
-      }
-      return ok(res, { available: true, binary: bin, version: serverVersion });
-    } catch (e) {
-      const message = e instanceof Error ? e.message : String(e);
-      // ENOENT means the binary is not on PATH — report it as such rather than
-      // as a generic failure the user cannot act on.
-      const notInstalled = /ENOENT|not found/i.test(message);
-      return ok(res, {
-        available: false,
-        binary: bin,
-        reason: notInstalled ? "not-installed" : "probe-failed",
-        detail: message.slice(0, 400),
-      });
-    }
-  });
-
   //
   // Counts, not lists: this is the start page, and with thousands of tasks and
   // runs the difference is between sending 13 rows of numbers and sending every
@@ -675,7 +653,7 @@ export async function createServer(options: ServerOptions): Promise<ServerHandle
         agents: profiles.list().length,
         handoffs: handoffs.list().length,
         runtimeSessions: runtimeSessions.list().length,
-        nativeStates: nativeStates.list().length,
+        nativeStates: store.list<RuntimeNativeState>("nativeStates").length,
       },
       usage: usage.summary(),
     });
@@ -807,7 +785,7 @@ export async function createServer(options: ServerOptions): Promise<ServerHandle
   // continue enforce the same rule server-side.
   app.get("/api/runtimes", (req, res) => {
     if (req.query.usableInTask === "true") {
-      return ok(res, runtimes.enabled().filter((r) => r.usableInTask));
+      return ok(res, runtimes.enabled().filter((r) => r.usableInTask && runtimeIsolation(r).status !== "unavailable"));
     }
     ok(res, runtimes.list());
   });
@@ -815,7 +793,7 @@ export async function createServer(options: ServerOptions): Promise<ServerHandle
     try {
       ok(res, await runtimes.create(req.body), 201);
     } catch (e) {
-      fail(res, e);
+      failDomain(res, e);
     }
   });
   app.get("/api/runtimes/:id", (req, res) => {
@@ -859,8 +837,7 @@ export async function createServer(options: ServerOptions): Promise<ServerHandle
     ok(res, effectiveCapabilities(registry.get(r.kind), r));
   });
 
-  // Isolation verdict (v11 hardening §4.2): read from capability metadata
-  // (`executionBackend` / `containerized` / `image`), never from the name.
+  // Report execution availability without probing the host or changing the record.
   app.get("/api/runtimes/:id/isolation", (req, res) => {
     const r = runtimes.get(req.params.id);
     if (!r) return fail(res, new Error("Runtime not found"), 404);
@@ -872,7 +849,7 @@ export async function createServer(options: ServerOptions): Promise<ServerHandle
   app.get("/api/runtimes/:id/provider-compatibility", (req, res) => {
     const r = runtimes.get(req.params.id);
     if (!r) return fail(res, new Error("Runtime not found"), 404);
-    const adapter = registry.get(r.kind);
+    const adapter = runtimeIsolation(r).status === "unavailable" ? undefined : registry.get(r.kind);
     ok(res, adapter?.providerCompatibility ?? null);
   });
 
@@ -895,13 +872,13 @@ export async function createServer(options: ServerOptions): Promise<ServerHandle
     try {
       const limitRaw = Number(req.query.limit);
       let cwd: string | undefined = typeof req.query.cwd === "string" && req.query.cwd ? req.query.cwd : undefined;
-      if (!cwd && typeof req.query.workspaceId === "string" && req.query.workspaceId) {
-        const ws = workspaces.get(req.query.workspaceId);
-        if (!ws) return fail(res, new Error("Workspace not found"), 404);
-        cwd = ws.path;
+      if (typeof req.query.workspaceId === "string" && req.query.workspaceId) {
+        const ws = workspaces.requireUsable(req.query.workspaceId);
+        cwd ??= ws.path;
       }
       ok(res, await runs.listHarnessThreads(req.params.kind, { cwd, limit: Number.isFinite(limitRaw) && limitRaw > 0 ? limitRaw : undefined }));
     } catch (e) {
+      if (isDomainError(e)) return failDomain(res, e);
       fail(res, e, 500);
     }
   });
@@ -934,7 +911,7 @@ export async function createServer(options: ServerOptions): Promise<ServerHandle
       });
       ok(res, result, 201);
     } catch (e) {
-      fail(res, e);
+      failDomain(res, e);
     }
   });
 
@@ -973,6 +950,7 @@ export async function createServer(options: ServerOptions): Promise<ServerHandle
       const runId = typeof req.body?.runId === "string" ? req.body.runId : undefined;
       ok(res, await workspaces.save(req.params.id, runId));
     } catch (e) {
+      if (isDomainError(e)) return failDomain(res, e);
       fail(res, e, 404);
     }
   });
@@ -1114,9 +1092,7 @@ export async function createServer(options: ServerOptions): Promise<ServerHandle
           return fail(res, new DomainError("config-invalid", "workspaceId must be a string"), 400);
         }
         const workspaceId = body.workspaceId.trim();
-        if (workspaceId && !workspaces.get(workspaceId)) {
-          return fail(res, new DomainError("workspace-invalid", `Workspace not found: ${workspaceId}`), 404);
-        }
+        if (workspaceId) workspaces.requireUsable(workspaceId);
         patch.workspaceId = workspaceId;
       }
       if (Object.keys(patch).length === 0) {
@@ -1160,6 +1136,7 @@ export async function createServer(options: ServerOptions): Promise<ServerHandle
     if (!tasks.getLive(req.params.id)) return fail(res, new Error("Task not found"), 404);
     try {
       const body = (req.body ?? {}) as { instruction?: string; runtimeId?: string; modelId?: string };
+      assertNoContainerRunOptions(body);
       ok(res, await supervisor.retryRun(req.params.id, body), 201);
     } catch (e) {
       failDomain(res, e);
@@ -1217,6 +1194,7 @@ export async function createServer(options: ServerOptions): Promise<ServerHandle
       const runtimeId = typeof req.query.runtimeId === "string" ? req.query.runtimeId : undefined;
       ok(res, runs.continueOptions(req.params.id, runtimeId));
     } catch (e) {
+      if (isDomainError(e)) return failDomain(res, e);
       fail(res, e, 404);
     }
   });
@@ -1227,6 +1205,7 @@ export async function createServer(options: ServerOptions): Promise<ServerHandle
     if (!tasks.getLive(req.params.id)) return fail(res, new Error("Task not found"), 404);
     try {
       const body = req.body as ContinueTaskInput;
+      assertNoContainerRunOptions(body);
       if (!body?.prompt) throw new Error("prompt is required");
       ok(res, await runs.continueTask(req.params.id, body, { signal: requestAbort(res) }), 201);
     } catch (e) {
@@ -1266,10 +1245,11 @@ export async function createServer(options: ServerOptions): Promise<ServerHandle
   app.get("/api/runs", (_req, res) => ok(res, runs.list()));
   app.post("/api/runs", async (req, res) => {
     try {
-      const result = await runs.submit(req.body as NewTaskInput);
-      ok(res, result, 201);
+      const body = req.body as NewTaskInput;
+      assertNoContainerRunOptions(body);
+      ok(res, await runs.submit(body), 201);
     } catch (e) {
-      fail(res, e);
+      failDomain(res, e);
     }
   });
   app.get("/api/runs/:id", (req, res) => {
@@ -1438,31 +1418,18 @@ export async function createServer(options: ServerOptions): Promise<ServerHandle
     })
   );
 
-  /* ---------------- runtime native states (v2 §13–§15) ---------------- */
-  // Opaque per-runtime state directories harnesses need for native
-  // resume. Not a first-class user resource: surfaced for inspection
-  // and lifecycle management only (create/mount/preserve happen inside
-  // the orchestrator; delete is explicit).
+  /* ---------------- historical runtime native state records ---------------- */
 
+  // Inspection only. Return stored metadata, never open or remove its path.
   app.get("/api/native-states", (req, res) => {
     const runtimeId = typeof req.query.runtimeId === "string" ? req.query.runtimeId : undefined;
-    ok(res, nativeStates.list({ runtimeId }));
+    const states = store.list<RuntimeNativeState>("nativeStates");
+    ok(res, runtimeId ? states.filter((state) => state.runtimeId === runtimeId) : states);
   });
   app.get("/api/native-states/:id", (req, res) => {
-    const s = nativeStates.get(req.params.id);
-    s ? ok(res, s) : fail(res, new Error("Native state not found"), 404);
+    const state = store.get<RuntimeNativeState>("nativeStates", req.params.id);
+    state ? ok(res, state) : fail(res, new Error("Native state not found"), 404);
   });
-  app.delete(
-    "/api/native-states/:id",
-    ah(async (req, res) => {
-      const removed = await nativeStates.remove(req.params.id);
-      removed ? ok(res, { ok: true }) : fail(res, new Error("Native state not found"), 404);
-    })
-  );
-
-  /* ---------------- containers (keep-alive inspection) ---------------- */
-
-  app.get("/api/containers/kept", (_req, res) => ok(res, runs.keptContainers()));
 
   /* ---------------- artifacts ---------------- */
 
@@ -1555,6 +1522,7 @@ export async function createServer(options: ServerOptions): Promise<ServerHandle
    */
   const configFromClient = (body: unknown): AppConfig => {
     const incoming = (body ?? {}) as Record<string, unknown>;
+    assertNoDockerConfig(incoming);
     const next = incoming.notifications;
     if (next === undefined || next === null) return incoming as AppConfig;
     if (typeof next !== "object" || Array.isArray(next)) {
@@ -1635,9 +1603,7 @@ export async function createServer(options: ServerOptions): Promise<ServerHandle
         // Two rules, both learned the hard way:
         // - **The file's key set wins.** Sections the file on disk no longer
         //   has are dropped even if the running config still carries them, so
-        //   deleting a key by hand and pressing apply removes it. (Merging over
-        //   the in-memory config instead made a deleted `docker` block come
-        //   back on the next save from the UI.)
+        //   deleting a key by hand and pressing apply removes it.
         // - **Nothing read-side is written back.** `urlSet`, the redacted
         //   webhook form and `$schema` describe the document; storing them as
         //   settings would put a placeholder over a real webhook URL. `server`
@@ -1654,6 +1620,7 @@ export async function createServer(options: ServerOptions): Promise<ServerHandle
             stored[key] = value;
           }
         }
+        assertNoDockerConfig(stored);
         // The file is written first: a save the server accepted must be the
         // same document a later restart reads.
         await writeConfigFile(configFile, stored as AppConfig, SCHEMA_REF);
@@ -1751,6 +1718,7 @@ export async function createServer(options: ServerOptions): Promise<ServerHandle
     ah(async (_req, res) => {
       const file = await readConfigFile(configFile);
       if (!file.parsed) return fail(res, new Error(`The configuration file could not be parsed: ${file.error}`), 400);
+      assertNoDockerConfig(file.parsed);
       const unknown = unknownConfigKeys(file.parsed);
       if (unknown.length > 0) {
         return fail(res, new Error(`Unknown configuration key(s): ${unknown.join(", ")}`), 400);
@@ -1904,7 +1872,7 @@ export async function createServer(options: ServerOptions): Promise<ServerHandle
       }
       express.static(dir, staticOptions)(req, res, next);
     });
-    app.get(/^\/(?!api\/).*/, (_req, res) => {
+    app.get(/^\/(?!api(?:\/|$)).*/i, (_req, res) => {
       const dir = staticDirCandidate(configuredStaticDir);
       if (!dir) {
         res
@@ -1941,7 +1909,10 @@ export async function createServer(options: ServerOptions): Promise<ServerHandle
     const runIds = inFlightRunIds();
     if (taskIds.length === 0 && runIds.length === 0) return;
     console.log(`[agent-fabric] stopping in-flight work: ${taskIds.length} task(s), ${runIds.length} run(s)`);
-    teardownWork({ taskIds, runIds, log: (message) => console.log(`[agent-fabric] ${message}`) });
+    const killedPids = killDescendants(process.pid);
+    if (killedPids.length > 0) {
+      console.log(`[agent-fabric] stopped ${killedPids.length} child process(es) of the running work`);
+    }
   };
 
   const upgrade = createKanbanUpgradeHandler({ token, runtime: kanbanRuntime });

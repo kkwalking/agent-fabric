@@ -1,6 +1,5 @@
 /**
- * Tests for the v1 spec (v1.md): runtime container lifecycle,
- * workspaces, harness-native session resume, and handoffs.
+ * Tests for the v1 spec (v1.md): workspaces, harness-native session resume, and handoffs.
  */
 import { test } from "node:test";
 import assert from "node:assert/strict";
@@ -14,19 +13,17 @@ import { RunService } from "./orchestrator.js";
 import {
   RuntimeService,
   SecretService,
-  TaskService,
   WorkspaceService,
   RuntimeSessionService,
   seedDefaults,
 } from "./services.js";
 import { HandoffService } from "./handoff.js";
-import { ContainerLeaseManager, DEFAULT_KEEP_ALIVE_IDLE_MS, taskLifecycle, type ContainerOps } from "./lifecycle.js";
 import { buildAssistedHandoffContent, renderHandoffPrompt } from "./handoff.js";
 import { testCompletionFactory } from "./testkit.js";
 import { httpStatusForCode, stageForCode } from "./errors.js";
 import { mockAdapter } from "../../runtimes/src/mock.js";
 import type { AgentRuntimeAdapter, RuntimeContext, RuntimeResult } from "./runtime.js";
-import type { Handoff, Run, Task } from "./types.js";
+import type { Artifact, Handoff, Run, Task } from "./types.js";
 
 async function freshStore(): Promise<Store> {
   const dir = mkdtempSync(join(tmpdir(), "af-v1-"));
@@ -85,7 +82,7 @@ async function freshHarness(): Promise<Harness> {
   for (const r of runtimes.list()) {
     if (!r.usableInTask) await runtimes.update(r.id, { usableInTask: true });
   }
-  const runService = new RunService(store, bus, registry, undefined, testCompletionFactory);
+  const runService = new RunService(store, bus, registry, testCompletionFactory);
   return {
     store,
     runService,
@@ -107,93 +104,10 @@ async function waitForRun(runService: RunService, runId: string): Promise<Run> {
 }
 
 /* ------------------------------------------------------------------ */
-/* Lifecycle policy resolution (spec v1 §1)                            */
-/* ------------------------------------------------------------------ */
-
-test("taskLifecycle: materializes the policy once, ephemeral by default", () => {
-  // A Task that declares nothing gets ephemeral, materialized at creation.
-  assert.equal(taskLifecycle().mode, "ephemeral");
-  assert.equal(taskLifecycle(undefined).mode, "ephemeral");
-  assert.equal(taskLifecycle().idleTimeoutMs, DEFAULT_KEEP_ALIVE_IDLE_MS);
-
-  const keepAlive = taskLifecycle({ mode: "keep-alive", idleTimeoutMs: 1234 });
-  assert.equal(keepAlive.mode, "keep-alive");
-  assert.equal(keepAlive.idleTimeoutMs, 1234);
-
-  const persistent = taskLifecycle({ mode: "persistent" });
-  assert.equal(persistent.mode, "persistent");
-  // An explicit mode without an idle window still carries the default.
-  assert.equal(persistent.idleTimeoutMs, DEFAULT_KEEP_ALIVE_IDLE_MS);
-});
-
-test("keep-alive lease is destroyed after idle timeout and reusable before", async () => {
-  const destroyed: string[] = [];
-  const ops: ContainerOps = {
-    destroy: async (id) => destroyed.push(id),
-  };
-  const manager = new ContainerLeaseManager(ops);
-
-  await manager.retain({
-    containerId: "ctr_1",
-    runtimeId: "rt_1",
-    workspaceId: "ws_1",
-    runId: "run_1",
-    idleTimeoutMs: 80,
-  });
-  assert.equal(manager.list().length, 1);
-
-  // Acquire before timeout: lease consumed, container reused, no destroy.
-  const lease = manager.acquire("rt_1", "ws_1");
-  assert.equal(lease?.containerId, "ctr_1");
-  await new Promise((r) => setTimeout(r, 150));
-  assert.deepEqual(destroyed, []);
-
-  // Retain again but let it expire this time.
-  await manager.retain({
-    containerId: "ctr_2",
-    runtimeId: "rt_1",
-    workspaceId: "ws_1",
-    runId: "run_2",
-    idleTimeoutMs: 80,
-  });
-  assert.equal(manager.list().length, 1);
-  await new Promise((r) => setTimeout(r, 200));
-  assert.deepEqual(destroyed, ["ctr_2"]);
-  assert.equal(manager.list().length, 0);
-});
-
-test("lease recovery after restart destroys expired and re-arms live containers", async () => {
-  const destroyed: string[] = [];
-  const ops: ContainerOps = { destroy: async (id) => destroyed.push(id) };
-  const manager = new ContainerLeaseManager(ops);
-
-  await manager.recover([
-    {
-      containerId: "ctr_expired",
-      runtimeId: "rt_1",
-      runId: "run_1",
-      idleTimeoutMs: 0,
-      retainedAt: new Date(Date.now() - 60_000).toISOString(),
-      expiresAt: new Date(Date.now() - 30_000).toISOString(),
-    },
-    {
-      containerId: "ctr_live",
-      runtimeId: "rt_2",
-      runId: "run_2",
-      idleTimeoutMs: 60_000,
-      retainedAt: new Date().toISOString(),
-      expiresAt: new Date(Date.now() + 60_000).toISOString(),
-    },
-  ]);
-  assert.deepEqual(destroyed, ["ctr_expired"]);
-  assert.equal(manager.peek("rt_2")?.containerId, "ctr_live");
-});
-
-/* ------------------------------------------------------------------ */
 /* Workspace durability (spec v1 §10–§14)                              */
 /* ------------------------------------------------------------------ */
 
-test("workspace save records durability and outlives task and containers", async () => {
+test("workspace save records durability and outlives its task", async () => {
   const h = await freshHarness();
   const wsDir = mkdtempSync(join(tmpdir(), "af-ws-"));
   writeFileSync(join(wsDir, "file.txt"), "work content");
@@ -205,7 +119,7 @@ test("workspace save records durability and outlives task and containers", async
   assert.ok(existsSync(ws.path!));
 
   // Task references (not owns) the workspace.
-  const mockRuntime = h.store.list("runtimes").find((r: any) => r.kind === "mock")!;
+  const mockRuntime = h.runtimes.list().find((r) => r.kind === "mock")!;
   const { task, run } = await h.runService.submit({
     prompt: "workspace durability test",
     runtimeId: mockRuntime.id,
@@ -220,7 +134,7 @@ test("workspace save records durability and outlives task and containers", async
   assert.equal(saved.lastSavedRunId, run.id);
 
   // Workspace + artifacts + logs survive; deleting the task does not
-  // touch the workspace (independent lifecycle, spec v1 §13).
+  // touch the workspace (spec v1 §13).
   await h.store.remove("tasks", task.id);
   assert.ok(h.workspaces.get(ws.id));
   assert.ok(h.runService.get(run.id));
@@ -297,9 +211,138 @@ async function startTaskOn(h: Harness, runtimeId: string, workspaceId?: string):
   return { taskId: task.id, firstRun: h.runService.get(run.id)! };
 }
 
+test("retired runtime records remain readable and cannot execute", async () => {
+  const h = await freshHarness();
+  const host = h.runtimes.list().find((runtime) => runtime.kind === "mock")!;
+  const ws = await h.workspaces.create({ name: "Host work", type: "local", path: mkdtempSync(join(tmpdir(), "af-archive-")) });
+  const { taskId, firstRun } = await startTaskOn(h, host.id, ws.id);
+
+  for (const [id, fields] of [
+    ["rt_docker", { kind: "docker" }],
+    ["rt_containerized", { kind: "mock", containerized: true }],
+  ] as const) {
+    const input = { name: id, ...fields };
+    await assert.rejects(
+      () => h.runtimes.create(input as Parameters<RuntimeService["create"]>[0]),
+      { code: "runtime-unavailable" }
+    );
+    const archived = await h.store.insert("runtimes", { ...host, ...input, id });
+    assert.deepEqual(h.runtimes.get(id), archived);
+    assert.ok(!h.runtimes.enabled().some((runtime) => runtime.id === id));
+    await assert.rejects(() => h.runService.submit({ prompt: "new work", runtimeId: id }), { code: "runtime-unavailable" });
+    await h.workspaces.update(ws.id, { runtimeId: id });
+    await assert.rejects(() => h.runService.submit({ prompt: "workspace default", workspaceId: ws.id }), { code: "runtime-unavailable" });
+
+    await h.store.update<Run>("runs", firstRun.id, { runtimeId: id });
+    await assert.rejects(() => h.runService.continueTask(taskId, { prompt: "continue" }), { code: "runtime-unavailable" });
+  }
+
+  const handoff = await h.runService.continueTask(taskId, { prompt: "continue on the host", runtimeId: host.id, mode: "handoff" });
+  assert.equal(handoff.continuity, "handoff");
+  assert.equal(handoff.handoff?.fromRunId, firstRun.id);
+  assert.equal(handoff.run.workspaceId, ws.id);
+  const finished = await waitForRun(h.runService, handoff.run.id);
+  assert.equal(finished.status, "completed", finished.error);
+});
+
+test("a retired volume workspace remains readable and cannot execute", async () => {
+  const h = await freshHarness();
+  const host = h.runtimes.list().find((runtime) => runtime.kind === "mock")!;
+  const local = await h.workspaces.create({ name: "Local work", type: "local", path: mkdtempSync(join(tmpdir(), "af-archive-")) });
+  // Give the volume a usable path to ensure the guard checks its retired type.
+  const volume = await h.store.insert("workspaces", { ...local, id: "ws_volume", type: "volume" });
+  assert.deepEqual(h.workspaces.get(volume.id), volume);
+  await assert.rejects(
+    () => h.runService.submit({ prompt: "new work", runtimeId: host.id, workspaceId: volume.id }),
+    { code: "workspace-unavailable" }
+  );
+
+  const { taskId } = await startTaskOn(h, host.id, local.id);
+  await h.store.update<Task>("tasks", taskId, { workspaceId: volume.id });
+  await assert.rejects(
+    () => h.runService.continueTask(taskId, { prompt: "continue", mode: "handoff" }),
+    { code: "workspace-unavailable" }
+  );
+  const handoff = await h.runService.continueTask(taskId, { prompt: "continue locally", workspaceId: local.id, mode: "handoff" });
+  assert.equal(handoff.continuity, "handoff");
+  assert.equal(handoff.run.workspaceId, local.id);
+  const finished = await waitForRun(h.runService, handoff.run.id);
+  assert.equal(finished.status, "completed", finished.error);
+});
+
+for (const [marker, fields] of [
+  ["Docker backend", { executionBackend: "docker" }],
+  ["legacy native state", { nativeStateId: "ns_legacy" }],
+] as const) {
+  test(`a session with a ${marker} cannot resume on the host`, async () => {
+    const h = await freshHarness();
+    const host = await h.runtimes.create({ name: "Host harness", kind: "custom" });
+    const { taskId } = await startTaskOn(h, host.id);
+    assert.equal(h.runService.continueOptions(taskId, host.id).resumeAvailable, true);
+    const [hostRef] = h.runtimeSessions.list({ taskId });
+    await h.store.remove("runtimeSessions", hostRef.id);
+    const archived = await h.store.insert("runtimeSessions", { ...hostRef, nativeSessionRef: "legacy-session", ...fields });
+    assert.deepEqual(h.runtimeSessions.get(archived.id), archived);
+    assert.equal(h.runService.continueOptions(taskId, host.id).resumeAvailable, false);
+    await assert.rejects(
+      () => h.runService.continueTask(taskId, { prompt: "resume", runtimeId: host.id, mode: "resume" }),
+      { code: "runtime-unavailable" }
+    );
+
+    const handoff = await h.runService.continueTask(taskId, { prompt: "start fresh", runtimeId: host.id, mode: "handoff" });
+    assert.equal(handoff.continuity, "handoff");
+    assert.equal(handoff.run.runtimeSessionRefId, undefined);
+    const finished = await waitForRun(h.runService, handoff.run.id);
+    assert.equal(finished.status, "completed", finished.error);
+    assert.ok(finished.runtimeSessionRefId);
+    assert.notEqual(finished.runtimeSessionRefId, archived.id);
+  });
+}
+
+test("importing a harness thread refuses a retired target runtime before reading it", async () => {
+  const h = await freshHarness();
+  const ws = await h.workspaces.create({ name: "Host work", type: "local", path: mkdtempSync(join(tmpdir(), "af-import-")) });
+  const archived = await h.store.insert("runtimes", {
+    ...h.runtimes.list().find((runtime) => runtime.kind === "pi")!,
+    id: "rt_retired_target",
+    kind: "docker",
+  });
+  const tasks = h.store.list("tasks").length;
+  const runs = h.store.list("runs").length;
+  const workspaces = h.workspaces.list().length;
+  await assert.rejects(
+    () => h.runService.importHarnessThread({ runtimeKind: "pi", threadId: "never-read", workspaceId: ws.id, targetRuntimeId: archived.id }),
+    { code: "runtime-unavailable" }
+  );
+  assert.equal(h.store.list("tasks").length, tasks, "no task was created");
+  assert.equal(h.store.list("runs").length, runs, "no run was created");
+  assert.equal(h.workspaces.list().length, workspaces, "no workspace was created");
+});
+
+test("syncing an imported thread refuses a retired session before reading the thread", async () => {
+  const h = await freshHarness();
+  const { taskId } = await startTaskOn(h, h.runtimes.list().find((runtime) => runtime.kind === "mock")!.id);
+  const [hostRef] = h.runtimeSessions.list({ taskId });
+  await h.store.remove("runtimeSessions", hostRef.id);
+  await h.store.insert("runtimeSessions", { ...hostRef, nativeSessionRef: "legacy-thread", executionBackend: "docker" });
+  await h.store.update<Task>("tasks", taskId, {
+    metadata: { imported: true, importedFromHarness: "codex", importedThreadId: "legacy-thread" },
+  });
+  let reads = 0;
+  const runService = new RunService(
+    h.store,
+    new EventBus(),
+    new RuntimeRegistry(),
+    testCompletionFactory,
+    { codex: { kind: "codex", listThreads: async () => [], readThread: async () => { reads++; throw new Error("must not read"); } } }
+  );
+  await assert.rejects(() => runService.syncImportedThread(taskId), { code: "runtime-unavailable" });
+  assert.equal(reads, 0, "the thread was not read");
+});
+
 test("continue on the same harness resumes the native session", async () => {
   const h = await freshHarness();
-  const mockRuntime = h.store.list("runtimes").find((r: any) => r.kind === "mock")!;
+  const mockRuntime = h.runtimes.list().find((r) => r.kind === "mock")!;
   const { taskId } = await startTaskOn(h, mockRuntime.id);
 
   // A native session reference was persisted after run #1.
@@ -330,7 +373,7 @@ test("continue on the same harness resumes the native session", async () => {
 
 test("continue on the same harness without a resumable session falls back to handoff", async () => {
   const h = await freshHarness();
-  const mockRuntime = h.store.list("runtimes").find((r: any) => r.kind === "mock")!;
+  const mockRuntime = h.runtimes.list().find((r) => r.kind === "mock")!;
   const { taskId } = await startTaskOn(h, mockRuntime.id);
   // Simulate session loss: expire the reference.
   const refs = h.runtimeSessions.list({ taskId });
@@ -344,8 +387,8 @@ test("continue on the same harness without a resumable session falls back to han
 
 test("an untouched continue targets the latest run's runtime, not the task's original one", async () => {
   const h = await freshHarness();
-  const mockRuntime = h.store.list("runtimes").find((r: any) => r.kind === "mock")!;
-  const second = await h.runtimes.create({ name: "Mock B", kind: "mock", enabled: true, ephemeral: true, usableInTask: true });
+  const mockRuntime = h.runtimes.list().find((r) => r.kind === "mock")!;
+  const second = await h.runtimes.create({ name: "Mock B", kind: "mock", enabled: true, usableInTask: true });
   // The task starts on the mock runtime (its default), then one turn runs on
   // a different runtime via an explicit composer-style switch.
   const { taskId } = await startTaskOn(h, mockRuntime.id);
@@ -365,7 +408,7 @@ test("an untouched continue targets the latest run's runtime, not the task's ori
 
 test("an explicitly requested handoff is harness-agnostic and arms the next turn", async () => {
   const h = await freshHarness();
-  const mockRuntime = h.store.list("runtimes").find((r: any) => r.kind === "mock")!;
+  const mockRuntime = h.runtimes.list().find((r) => r.kind === "mock")!;
   const { taskId } = await startTaskOn(h, mockRuntime.id);
 
   // The standalone Handoff action binds no harness.
@@ -399,7 +442,7 @@ test("an explicitly requested handoff is harness-agnostic and arms the next turn
 
 test("a discarded handoff does not orphan the handoff generated after it", async () => {
   const h = await freshHarness();
-  const mockRuntime = h.store.list("runtimes").find((r: any) => r.kind === "mock")!;
+  const mockRuntime = h.runtimes.list().find((r) => r.kind === "mock")!;
   const { taskId } = await startTaskOn(h, mockRuntime.id);
 
   // Generate one, then discard it (dirty context, stale summary — a
@@ -429,7 +472,7 @@ test("a discarded handoff does not orphan the handoff generated after it", async
 
 test("arming a handoff replaces the one armed before it", async () => {
   const h = await freshHarness();
-  const mockRuntime = h.store.list("runtimes").find((r: any) => r.kind === "mock")!;
+  const mockRuntime = h.runtimes.list().find((r) => r.kind === "mock")!;
   const { taskId } = await startTaskOn(h, mockRuntime.id);
 
   const first = await h.runService.generateHandoff(taskId);
@@ -460,7 +503,7 @@ test("arming a handoff replaces the one armed before it", async () => {
 
 test("a handoff left armed by another client cannot hijack a later turn", async () => {
   const h = await freshHarness();
-  const mockRuntime = h.store.list("runtimes").find((r: any) => r.kind === "mock")!;
+  const mockRuntime = h.runtimes.list().find((r) => r.kind === "mock")!;
   const { taskId } = await startTaskOn(h, mockRuntime.id);
 
   const armed = await h.runService.generateHandoff(taskId);
@@ -493,7 +536,7 @@ test("a handoff left armed by another client cannot hijack a later turn", async 
 
 test("switching harness performs a handoff, not a session migration", async () => {
   const h = await freshHarness();
-  const mockRuntime = h.store.list("runtimes").find((r: any) => r.kind === "mock")!;
+  const mockRuntime = h.runtimes.list().find((r) => r.kind === "mock")!;
   const customRuntime = await h.runtimes.create({ name: "Custom B", kind: "custom", usableInTask: true });
   const wsDir = mkdtempSync(join(tmpdir(), "af-hoff-"));
   const ws = await h.workspaces.import({ name: "payment-service", type: "local", path: wsDir });
@@ -573,14 +616,14 @@ test("switching harness performs a handoff, not a session migration", async () =
 
 test("assisted handoff generator extracts files, tests and run result", async () => {
   const h = await freshHarness();
-  const mockRuntime = h.store.list("runtimes").find((r: any) => r.kind === "mock")!;
+  const mockRuntime = h.runtimes.list().find((r) => r.kind === "mock")!;
   const { taskId } = await startTaskOn(h, mockRuntime.id);
   const run = h.runService.forTask(taskId)[0];
   const content = buildAssistedHandoffContent({
-    task: h.store.get("tasks", taskId) as any,
+    task: h.store.get<Task>("tasks", taskId)!,
     run,
     events: await h.runService.events(run.id),
-    artifacts: h.store.list("artifacts").filter((a: any) => a.runId === run.id),
+    artifacts: h.store.list<Artifact>("artifacts").filter((a) => a.runId === run.id),
   });
   assert.match(content.originalTask!, /Payment Refund|implement the payment refund feature/);
   assert.match(content.previousRunResult!, /completed/);
@@ -589,7 +632,7 @@ test("assisted handoff generator extracts files, tests and run result", async ()
 
 test("rendered handoff prompt instructs a new session explicitly", async () => {
   const h = await freshHarness();
-  const mockRuntime = h.store.list("runtimes").find((r: any) => r.kind === "mock")!;
+  const mockRuntime = h.runtimes.list().find((r) => r.kind === "mock")!;
   const customRuntime = await h.runtimes.create({ name: "Custom B", kind: "custom", usableInTask: true });
   const { taskId } = await startTaskOn(h, mockRuntime.id);
   const result = await h.runService.continueTask(taskId, { prompt: "go", runtimeId: customRuntime.id });
@@ -599,17 +642,16 @@ test("rendered handoff prompt instructs a new session explicitly", async () => {
 });
 
 /* ------------------------------------------------------------------ */
-/* Containers are disposable; state is not (spec v1 §2)                */
+/* Host run history (spec v1 §2)                                       */
 /* ------------------------------------------------------------------ */
 
-test("task, run history, artifacts, logs, handoff and session refs outlive container records", async () => {
+test("a host run records task history, artifacts, logs, handoff and session refs", async () => {
   const h = await freshHarness();
-  const mockRuntime = h.store.list("runtimes").find((r: any) => r.kind === "mock")!;
+  const mockRuntime = h.runtimes.list().find((r) => r.kind === "mock")!;
   const { taskId } = await startTaskOn(h, mockRuntime.id);
   const run = h.runService.forTask(taskId)[0];
 
-  // Simulate the container record disappearing entirely.
-  await h.store.update<Run>("runs", run.id, { containerId: undefined });
+  assert.ok(h.store.list<Artifact>("artifacts").some((artifact) => artifact.runId === run.id));
   assert.ok(h.store.get("tasks", taskId));
   assert.equal(h.runService.forTask(taskId).length, 1);
   assert.ok((await h.runService.events(run.id)).length > 5);
@@ -635,45 +677,6 @@ test("effective capabilities merge adapter declaration with runtime overrides", 
   assert.equal(overridden.supportsStreamingEvents, true, "non-overridden fields fall back to the adapter");
 });
 
-/* ------------------------------------------------------------------ */
-/* Per-run lifecycle overrides & keep-alive recovery wiring            */
-/* ------------------------------------------------------------------ */
-
-test("a task's lifecycle is fixed at creation and inherited by every run", async () => {
-  const h = await freshHarness();
-  const mockRuntime = h.store.list("runtimes").find((r: any) => r.kind === "mock")!;
-  const { task, run } = await h.runService.submit({
-    prompt: "lifecycle at creation",
-    runtimeId: mockRuntime.id,
-    lifecycle: { mode: "keep-alive", idleTimeoutMs: 4321 },
-  });
-  await waitForRun(h.runService, run.id);
-
-  // The Task owns the policy...
-  const storedTask = h.store.get<Task>("tasks", task.id)!;
-  assert.equal(storedTask.lifecycle?.mode, "keep-alive");
-  assert.equal(storedTask.lifecycle?.idleTimeoutMs, 4321);
-
-  // ...and the Run snapshots it.
-  const stored = h.runService.get(run.id)!;
-  assert.equal(stored.lifecycle?.mode, "keep-alive");
-  assert.equal(stored.lifecycle?.idleTimeoutMs, 4321);
-
-  // A later turn inherits the same policy — it cannot drift back to the
-  // runtime default, which is exactly the behaviour this model removes.
-  const next = await h.runService.continueTask(task.id, { prompt: "second turn" });
-  await waitForRun(h.runService, next.run.id);
-  assert.equal(h.runService.get(next.run.id)!.lifecycle?.mode, "keep-alive");
-});
-
-test("a task with no lifecycle declared runs ephemeral", async () => {
-  const h = await freshHarness();
-  const mockRuntime = h.store.list("runtimes").find((r: any) => r.kind === "mock")!;
-  const { run } = await h.runService.submit({ prompt: "default lifecycle", runtimeId: mockRuntime.id });
-  await waitForRun(h.runService, run.id);
-  assert.equal(h.runService.get(run.id)!.lifecycle?.mode, "ephemeral");
-});
-
 test("a preamble refusal settles the run as failed instead of crashing the process", async () => {
   // A classic run whose secret resolution is refused (a git-scoped secret
   // in the agent environment) throws before runOne's own safety net. The
@@ -684,7 +687,7 @@ test("a preamble refusal settles the run as failed instead of crashing the proce
   const h = await freshHarness();
   const secrets = new SecretService(h.store);
   const gitScoped = await secrets.create({ name: "GIT_ONLY_TOKEN", value: "ghp_never_to_agent", scope: "git" });
-  const mockRuntime = h.store.list("runtimes").find((r: any) => r.kind === "mock")!;
+  const mockRuntime = h.runtimes.list().find((r) => r.kind === "mock")!;
 
   const rejections: unknown[] = [];
   const onRejection = (err: unknown) => rejections.push(err);
@@ -706,114 +709,9 @@ test("a preamble refusal settles the run as failed instead of crashing the proce
   }
 });
 
-test("keep-alive containers are re-armed from the durable Run record after a restart", async () => {
-  const destroyed: string[] = [];
-  const h = await freshHarness();
-  const keepLabels = (taskId: string, runtimeId: string, workspaceId: string): Record<string, string> => ({
-    "agentfabric.keepalive": "true",
-    "agentfabric.runtime": runtimeId,
-    "agentfabric.workspace": workspaceId,
-    "agentfabric.task": taskId,
-  });
-  // Containers are matched to runs through a real Task (recovery only
-  // touches containers whose task this store knows), so each fixture
-  // container gets its own task.
-  const tasks = new TaskService(h.store);
-  const insertCase = async (name: string, containerId: string, endTime: string | undefined, status?: Run["status"]) => {
-    const task = await tasks.create({ prompt: `keep-alive fixture ${name}` });
-    await h.store.insert("runs", {
-      id: `run_${name}`,
-      taskId: task.id,
-      taskTitle: task.title,
-      status: status ?? (endTime ? "completed" : "running"),
-      containerId,
-      lifecycle: { mode: "keep-alive", idleTimeoutMs: 60_000 },
-      artifactIds: [],
-      eventCount: 0,
-      ...(endTime ? { endTime } : {}),
-      createdAt: new Date(Date.now() - 120_000).toISOString(),
-      updatedAt: endTime ?? new Date().toISOString(),
-    } as any);
-    return task.id;
-  };
-
-  // Recently retained: its window is still open.
-  const liveTask = await insertCase("live", "ctr_live", new Date(Date.now() - 30_000).toISOString());
-  // Window elapsed: must be destroyed on sight, not granted a fresh one.
-  const staleTask = await insertCase("stale", "ctr_stale", new Date(Date.now() - 90_000).toISOString());
-  // The newest run that used the reused container decides its window: the
-  // creating run ended long ago, but the reuse 20s ago re-armed it.
-  const reusedTask = await insertCase("first", "ctr_reused", new Date(Date.now() - 600_000).toISOString());
-  await h.store.insert("runs", {
-    id: "run_reuse",
-    taskId: reusedTask,
-    taskTitle: "keep-alive fixture reuse",
-    status: "completed",
-    containerId: "ctr_reused",
-    lifecycle: { mode: "keep-alive", idleTimeoutMs: 60_000 },
-    artifactIds: [],
-    eventCount: 0,
-    endTime: new Date(Date.now() - 20_000).toISOString(),
-    createdAt: new Date(Date.now() - 60_000).toISOString(),
-    updatedAt: new Date(Date.now() - 20_000).toISOString(),
-  } as any);
-  // No finished run backs this: the process died mid-run, so the harness
-  // state is mid-flight and never reusable (v4 §24).
-  const inflightTask = await insertCase("inflight", "ctr_inflight", undefined);
-  // An aborted run destroys its container (v4 §23/§24); one still listed
-  // means that destroy did not land — never adopt it, however recent.
-  const cancelledTask = await insertCase("cancelled", "ctr_cancelled", new Date(Date.now() - 10_000).toISOString(), "cancelled");
-  // A container of this deployment (its task exists) with no run record at
-  // all: the process died between creating it and recording it.
-  const orphanTask = await tasks.create({ prompt: "keep-alive fixture orphan" });
-
-  const ops: ContainerOps = {
-    destroy: async (id) => destroyed.push(id),
-    listKeepAlive: async () => [
-      { containerId: "ctr_live", name: "af-keep-live", labels: keepLabels(liveTask, "rt_0", "ws_0") },
-      { containerId: "ctr_stale", name: "af-keep-stale", labels: keepLabels(staleTask, "rt_1", "ws_1") },
-      {
-        containerId: "ctr_reused",
-        name: "af-keep-reused",
-        labels: {
-          ...keepLabels(reusedTask, "rt_2", "ws_2"),
-          // The label names the *creating* run and is immutable — recovery
-          // must not trust it (the container was reused afterwards).
-          "agentfabric.run": "run_first",
-        },
-      },
-      { containerId: "ctr_inflight", name: "af-keep-inflight", labels: keepLabels(inflightTask, "rt_3", "ws_3") },
-      { containerId: "ctr_cancelled", name: "af-keep-cancelled", labels: keepLabels(cancelledTask, "rt_4", "ws_4") },
-      { containerId: "ctr_orphan", name: "af-keep-orphan", labels: keepLabels(orphanTask.id, "rt_5", "ws_5") },
-      // Another deployment's container on the same daemon: not ours to
-      // adopt, and not ours to destroy.
-      { containerId: "ctr_foreign", name: "af-keep-foreign", labels: keepLabels("task_elsewhere", "rt_9", "ws_9") },
-    ],
-  };
-  const runService = new RunService(h.store, new EventBus(), new RuntimeRegistry(), ops);
-  await runService.recoverKeepAliveContainers();
-
-  // Expired, mid-flight, aborted and record-less containers are destroyed;
-  // the live ones are re-armed, the reused one with its *reuse* window,
-  // and the foreign container is left strictly alone.
-  assert.deepEqual(destroyed.sort(), ["ctr_cancelled", "ctr_inflight", "ctr_orphan", "ctr_stale"]);
-  const kept = runService.keptContainers().sort((a, b) => a.containerId.localeCompare(b.containerId));
-  assert.deepEqual(
-    kept.map((l) => l.containerId),
-    ["ctr_live", "ctr_reused"]
-  );
-  const reused = kept.find((l) => l.containerId === "ctr_reused")!;
-  assert.equal(reused.runId, "run_reuse", "the newest using run owns the lease");
-  const remaining = Date.parse(reused.expiresAt) - Date.now();
-  assert.ok(remaining > 30_000 && remaining <= 40_000, `reuse window honored, got ${remaining}ms`);
-  const live = kept.find((l) => l.containerId === "ctr_live")!;
-  assert.equal(live.runtimeId, "rt_0");
-  assert.equal(live.workspaceId, "ws_0");
-});
-
 test("continuation without any previous run still records an originating handoff", async () => {
   const h = await freshHarness();
-  const mockRuntime = h.store.list("runtimes").find((r: any) => r.kind === "mock")!;
+  const mockRuntime = h.runtimes.list().find((r) => r.kind === "mock")!;
   const customRuntime = await h.runtimes.create({ name: "Custom B", kind: "custom", usableInTask: true });
   // Create the task via the public API, wait for its run to settle, then
   // remove the runs to simulate a task that has no execution history.

@@ -44,14 +44,12 @@ import type { Run, Task } from "./types.js";
 const WEBHOOK_URL = "https://webhook.invalid/hooks/team-channel/supersecretpath";
 const WEBHOOK_PATH_TOKEN = "supersecretpath";
 
-const LIFECYCLE = { mode: "ephemeral" } as const;
 
 function makeTask(patch: Partial<Task> = {}): Task {
   return {
     id: "task-1",
     title: "Add retry to the publish step",
     prompt: "Make the publish step retry transient git push failures.",
-    lifecycle: LIFECYCLE,
     createdAt: "2026-10-08T10:00:00.000Z",
     execution: {
       phase: "completed",
@@ -78,7 +76,6 @@ function makeRun(patch: Partial<Run> = {}): Run {
     taskId: "task-1",
     taskTitle: "Add retry to the publish step",
     status: "completed",
-    lifecycle: LIFECYCLE,
     artifactIds: [],
     eventCount: 0,
     startTime: "2026-10-08T10:00:30.000Z",

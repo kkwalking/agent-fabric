@@ -39,11 +39,13 @@ import type {
   TaskStageStates,
   Workspace,
 } from "./types.js";
-import type {
-  RuntimeService,
-  RuntimeSessionService,
-  TaskService,
-  WorkspaceService,
+import { runtimeIsolation } from "./types.js";
+import {
+  assertRuntimeExecutionAvailable,
+  type RuntimeService,
+  type RuntimeSessionService,
+  type TaskService,
+  type WorkspaceService,
 } from "./services.js";
 import type { RunService } from "./orchestrator.js";
 
@@ -179,6 +181,9 @@ export function detectKanbanWorkspaceType(rootPath: string): {
  * error, never an empty string.
  */
 export function boardRoot(workspace: Workspace): string {
+  if (workspace.type === "volume") {
+    throw new DomainError("workspace-unavailable", "Container volume workspaces are read-only history. Choose a local directory.");
+  }
   if (!workspace.path) {
     throw new DomainError(
       "kanban-workspace-path-invalid",
@@ -531,7 +536,7 @@ export class KanbanService {
     // below, because a workspace *is* the board once it carries board settings.
     const existing = this.deps.workspaces
       .list()
-      .find((workspace) => workspace.path !== undefined && resolve(workspace.path) === rootPath);
+      .find((workspace) => workspace.type === "local" && workspace.path !== undefined && resolve(workspace.path) === rootPath);
     if (existing?.board) {
       throw new DomainError(
         "kanban-workspace-duplicate",
@@ -571,14 +576,21 @@ export class KanbanService {
   listWorkspaces(): Workspace[] {
     return this.deps.workspaces
       .list()
-      .filter((workspace) => Boolean(workspace.board))
+      .filter((workspace) => workspace.type === "local" && Boolean(workspace.board))
       .sort((a, b) => a.name.localeCompare(b.name));
   }
 
   getWorkspace(id: ID): Workspace {
     const workspace = this.deps.workspaces.get(id);
     if (!workspace) throw new DomainError("kanban-workspace-not-found", `Board workspace not found: ${id}`);
-    return workspace;
+    return this.deps.workspaces.requireUsable(id);
+  }
+
+  /** A native resume must not use a retired run's recorded cwd or session ID. */
+  assertSessionExecutionAvailable(session: KanbanSession): void {
+    const { runs } = this.writeServices();
+    const run = runs.get(session.runId);
+    if (run) runs.assertRunExecutionAvailable(run);
   }
 
   /** The board folder of a workspace (see `boardRoot`). */
@@ -768,6 +780,7 @@ export class KanbanService {
             `Board session ${previous.id} points at a missing run: ${previous.runId}`
           );
         }
+        runs.assertRunExecutionAvailable(resumedRun);
         const resumedTask = tasks.get(resumedRun.taskId);
         if (!resumedTask) {
           throw new DomainError("task-not-found", `Run ${resumedRun.id} points at a missing task: ${resumedRun.taskId}`);
@@ -805,6 +818,8 @@ export class KanbanService {
       if (!existing) {
         throw new DomainError("task-not-found", `Kanban card ${card.id} points at a missing task: ${card.taskId}`);
       }
+      const boundRuntime = existing.runtimeId ? this.deps.runtimes.get(existing.runtimeId) : undefined;
+      if (boundRuntime) assertRuntimeExecutionAvailable(boundRuntime);
       task = existing;
     } else {
       task = await tasks.create({
@@ -1013,7 +1028,7 @@ export class KanbanService {
 
   private runtimeForAgent(agentId: KanbanAgentKind): Runtime {
     const kind = RUNTIME_KIND_BY_AGENT[agentId];
-    const runtime = this.deps.runtimes.list().find((candidate) => candidate.kind === kind);
+    const runtime = this.deps.runtimes.list().find((candidate) => candidate.kind === kind && runtimeIsolation(candidate).status === "host");
     if (!runtime) {
       throw new DomainError(
         "kanban-runtime-missing",

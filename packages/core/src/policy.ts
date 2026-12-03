@@ -7,7 +7,7 @@
  *   runtime defaults  <  agent profile  <  task  <  run continuation override
  *
  * The orchestrator computes a single `ResolvedRunConfig` before the run
- * starts; every execution layer (docker backend, harness adapters, policy
+ * starts; every execution layer (harness adapters, policy
  * budget enforcement) consumes *only* that resolved result — never the raw
  * task/profile/runtime fields, and never runtime-specific bypasses.
  */

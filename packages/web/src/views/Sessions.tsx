@@ -1,6 +1,7 @@
 import { useState } from "react";
 import { get, post, fmtRelative } from "../api";
 import { ErrorBox, Modal, useAsync } from "../components";
+import { runtimeIsolation, type Runtime } from "../../../core/src/types";
 import { HARNESS_THREAD_LIMIT, HARNESS_THREAD_SOURCES, type HarnessThreadSourceMeta } from "../harness";
 import { useI18n } from "../i18n-react";
 import { navigate } from "../router";
@@ -49,18 +50,18 @@ export function SessionsView() {
   const [workspaceChoice, setWorkspaceChoice] = useState("");
   /** 递增触发当前 tab 的 threads / auth 重新读取。 */
   const [reloadSeq, setReloadSeq] = useState(0);
-  const runtimes = useAsync<any[]>(() => get("/api/runtimes"), []);
+  const runtimes = useAsync<Runtime[]>(() => get("/api/runtimes"), []);
   const workspaces = useAsync<any[]>(() => get("/api/workspaces"), []);
 
   const runtimeList = runtimes.data ?? [];
-  const workspaceList = workspaces.data ?? [];
+  const workspaceList = (workspaces.data ?? []).filter((w: { type?: string }) => w.type !== "volume");
   // A workspace filter is an explicit choice here — the page starts with
   // every local thread, newest first, since it is not bound to the
   // workspace currently being composed for.
   const workspaceId = workspaceList.some((w: any) => w.id === workspaceChoice) ? workspaceChoice : "";
 
   const active = HARNESS_THREAD_SOURCES.find((s) => s.kind === kind) ?? HARNESS_THREAD_SOURCES[0];
-  const enabledFor = (k: string) => runtimeList.some((r: any) => r.kind === k && r.enabled);
+  const enabledFor = (k: string) => runtimeList.some((r) => r.kind === k && r.enabled && runtimeIsolation(r).status !== "unavailable");
   const labels = workspaceLabels(workspaceList, t("sessions.filter.workspaceFallback"));
 
   return (

@@ -11,7 +11,6 @@ import type {
   ID,
   Run,
   RunEvent,
-  RuntimeKind,
   Task,
   Workspace,
 } from "./types.js";
@@ -389,10 +388,10 @@ export interface NewHandoffInput {
   fromRunId: ID;
   fromRuntimeId?: ID;
   fromRuntimeName?: string;
-  fromRuntimeKind?: RuntimeKind;
+  fromRuntimeKind?: Handoff["fromRuntimeKind"];
   toRuntimeId?: ID;
   toRuntimeName?: string;
-  toRuntimeKind?: RuntimeKind;
+  toRuntimeKind?: Handoff["toRuntimeKind"];
   source: HandoffSource;
   sources?: HandoffSource[];
   /** How the content was produced (compaction / degraded digest / harness). */

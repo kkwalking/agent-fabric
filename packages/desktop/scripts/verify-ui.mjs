@@ -212,8 +212,18 @@ function writeFixture(dir) {
     id, workspaceId: "ws_verify_board", title, prompt: title, column,
     agentId: "dsh", executionMode: "direct", createdAt: now, updatedAt: now,
   });
+  const runtime = (id, name, kind, extra = {}) => ({
+    id, name, kind, enabled: true, usableInTask: true,
+    createdAt: now, updatedAt: now, ...extra,
+  });
   const db = {
-    providers: [], models: [], runtimes: [], secrets: [], profiles: [],
+    providers: [], models: [], secrets: [], profiles: [],
+    runtimes: [
+      runtime("rt_verify_docker", "Retired Docker fixture", "docker"),
+      runtime("rt_verify_container", "Retired container fixture", "opencode", { containerized: true }),
+      runtime("rt_verify_isolated", "Declared isolation fixture", "custom", { executionBackend: "isolated" }),
+      runtime("rt_verify", "verify", "codex", { credentialSource: "harness-native" }),
+    ],
     sources: [],
     runs: [], eventShards: [], artifacts: [], handoffs: [],
     runtimeSessions: [], nativeStates: [], kanbanSessions: [],
@@ -226,6 +236,7 @@ function writeFixture(dir) {
       // The board's workspace first: opening /kanban selects the first one
       // unless this browser already remembers another.
       workspace("ws_verify_board", "af-board", "/tmp/af-verify-board", {
+        runtimeId: "rt_verify_docker",
         board: { workspaceType: "git", defaultAgentId: "dsh", defaultExecutionMode: "direct" },
       }),
       workspace("ws_verify_alpha", "verify-alpha", "/tmp/af-verify-alpha"),
@@ -237,7 +248,7 @@ function writeFixture(dir) {
     ],
     tasks: [
       task("task_verify_1", "verify task one", "ws_verify_alpha"),
-      task("task_verify_2", "verify task two", "ws_verify_alpha"),
+      { ...task("task_verify_2", "verify task two", "ws_verify_alpha"), runtimeId: "rt_verify_docker" },
       task("task_verify_3", "verify task three", "ws_verify_beta"),
       task("task_verify_orphan", "verify orphan task", undefined),
       task("task_verify_live", "verify live task", "ws_verify_live"),
@@ -264,7 +275,6 @@ function writeFixture(dir) {
       workspaceId: "ws_verify_alpha",
       inputInstruction: "verify task one",
       continuity: "fresh",
-      lifecycle: "ephemeral",
       artifactIds: [],
       eventCount: runMessages + 2,
       createdAt: now,
@@ -278,6 +288,9 @@ function writeFixture(dir) {
     id: longRunId2,
     taskId: "task_verify_2",
     taskTitle: "verify task two",
+    runtimeId: "rt_verify_docker",
+    runtimeName: "Retired Docker fixture",
+    lifecycle: { mode: "persistent" },
     inputInstruction: "verify task two",
   });
   // A failed execution, with the record an inspector shows: the harness error,
@@ -531,7 +544,7 @@ const createThrowawayTask = async (cdp, title) =>
   evaluate(
     cdp,
     `(async () => {
-       const runtimes = await (await fetch("/api/runtimes")).json();
+       const runtimes = await (await fetch("/api/runtimes?usableInTask=true")).json();
        const runtime = runtimes.find((r) => r.usableInTask);
        if (!runtime) return null;
        const created = await (await fetch("/api/runs", {
@@ -762,7 +775,7 @@ try {
          // tasks, so the run is created on whichever host harness is available.
          // The run itself fails harmlessly (spawn ENOENT and friends); its task
          // record is all this check needs.
-         const runtimes = await (await fetch("/api/runtimes")).json();
+         const runtimes = await (await fetch("/api/runtimes?usableInTask=true")).json();
          const runtime = runtimes.find((r) => r.usableInTask);
          if (!runtime) return { error: "no task-usable runtime" };
          const created = await (await fetch("/api/runs", {
@@ -1462,45 +1475,33 @@ try {
 
   }
 
-  // 5g. The Docker section says whether a containerized runtime can run at all.
-  //     Without this a Project task just refuses, with no way to tell a missing
-  //     Docker from a stopped one.
-  const dockerUi = await evaluate(
+  // 5g. Docker diagnostics are gone, including when an old bookmark is used.
+  const retiredSettings = await evaluate(
     cdp,
     `(async () => {
-       history.pushState({}, "", "/settings/docker");
-       window.dispatchEvent(new PopStateEvent("popstate"));
-       await new Promise((r) => setTimeout(r, 2200));
-       const status = document.querySelector('.settings-page [role=status]');
-       const text = status?.innerText ?? "";
-       const page = status?.closest(".settings-page");
-       const out = {
-         panel: Boolean(document.querySelector(".settings-overlay")),
-         readOnly: Boolean(page && !page.querySelector("input, .settings-save-row")),
-         text: text.slice(0, 160),
-         // One of the four states must be named; a blank or generic line would
-         // leave the user where they started.
-         namesState: /Docker 可用|未安装 Docker|守护进程没有运行|无法确认 Docker|Docker is available|not installed|daemon is not running|could not be determined/.test(text),
-         hasRecheck: [...(status?.querySelectorAll("button") ?? [])].some((b) => /重新检测|Re-check/.test(b.textContent)),
-       };
-       // The button must actually re-probe.
        const realFetch = window.fetch;
-       let probed = 0;
-       window.fetch = async (input, init) => {
+       let probes = 0;
+       window.fetch = (input, init) => {
          const url = typeof input === "string" ? input : input.url;
-         if (url.includes("/api/docker/status")) probed += 1;
+         if (url.includes("/api/docker/status")) probes += 1;
          return realFetch(input, init);
        };
-       [...(status?.querySelectorAll("button") ?? [])][0]?.click();
-       await new Promise((r) => setTimeout(r, 2500));
-       window.fetch = realFetch;
-       out.reprobed = probed >= 1;
-       return out;
+       try {
+         history.pushState({}, "", "/settings/docker");
+         window.dispatchEvent(new PopStateEvent("popstate"));
+         await new Promise((r) => setTimeout(r, 2200));
+         return {
+           title: document.querySelector(".settings-page-title")?.textContent?.trim(),
+           hasDocker: [...document.querySelectorAll(".settings-nav-label")].some((node) => /Docker/i.test(node.textContent)),
+           probes,
+         };
+       } finally {
+         window.fetch = realFetch;
+       }
      })()`
   );
-  check(dockerUi.panel === true && dockerUi.namesState === true, `the Docker section reports a real state (${JSON.stringify(dockerUi.text.slice(0, 80))})`);
-  check(dockerUi.hasRecheck === true && dockerUi.reprobed === true, "Re-check actually probes the daemon again");
-  check(dockerUi.readOnly, "the Docker diagnostics page has no configuration fields or Save button");
+  check(/^(通用|General)$/.test(retiredSettings.title ?? "") && !retiredSettings.hasDocker, "the old Docker settings route falls back to General and has no Docker tab");
+  check(retiredSettings.probes === 0, "settings no longer probes Docker");
 
   // 5h. Empty data: the very first screen of a fresh install.
   //     Skipped in fixture mode, where the data exists by construction.
@@ -2096,7 +2097,7 @@ try {
        if (out.opened) {
          // Three well-spaced stops across the panel, rather than a burst that
          // lands in the first page's mount.
-         for (const id of ["proxy", "harness", "docker"]) {
+         for (const id of ["proxy", "harness", "about"]) {
            history.pushState({}, "", "/settings/" + id);
            window.dispatchEvent(new PopStateEvent("popstate"));
            await new Promise((r) => setTimeout(r, 1100));
@@ -2352,23 +2353,34 @@ try {
     //        failure. The question used to read "Delete rt_mvven…?" (the id),
     //        and a rejected DELETE was an unhandled rejection: the row stayed
     //        put with nothing said.
-    const resourceDelete = await evaluate(
-      cdp,
-      `(async () => {
-         history.pushState({}, "", "/runtimes");
-         window.dispatchEvent(new PopStateEvent("popstate"));
-         await new Promise((r) => setTimeout(r, 1600));
-         const row = document.querySelector("main tbody tr");
-         const name = row?.querySelector("td")?.getAttribute("title") ?? row?.querySelector("td")?.textContent ?? "";
-         const del = [...(row?.querySelectorAll("button") ?? [])].find((b) => b.classList.contains("danger"));
-         del?.click();
-         await new Promise((r) => setTimeout(r, 600));
-         const modal = document.querySelector(".modal");
+    // The table may mount after a slow first read, and a click can start a
+    // smooth scroll that outlives the old fixed 1.6s wait. Retry once if CDP
+    // times out; a second timeout or any failed assertion still fails.
+    const deleteExpression = `(async () => {
+       const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+       const until = async (read, timeout = 6000) => {
+         for (const deadline = Date.now() + timeout; Date.now() < deadline; await pause(100)) {
+           const value = read();
+           if (value) return value;
+         }
+         return null;
+       };
+       const originalFetch = window.fetch;
+       history.pushState({}, "", "/runtimes");
+       window.dispatchEvent(new PopStateEvent("popstate"));
+       try {
+         const row = await until(() => [...document.querySelectorAll("main tbody tr")]
+           .find((candidate) => [...candidate.querySelectorAll("button.danger")].length > 0));
+         if (!row) return { error: "no runtime row with a delete button" };
+         row.scrollIntoView({ block: "center" });
+         await pause(150);
+         const del = [...row.querySelectorAll("button.danger")][0];
+         del.click();
+         const modal = await until(() => document.querySelector(".modal"));
          const question = modal?.querySelector("p")?.textContent?.trim() ?? "";
          const out = { question, hasRawId: /rt_[a-z0-9]{12,}/.test(question) };
          modal?.querySelector("button")?.click();
-         await new Promise((r) => setTimeout(r, 400));
-         const originalFetch = window.fetch;
+         await pause(400);
          window.fetch = (input, init) => {
            const url = typeof input === "string" ? input : input?.url ?? "";
            if (url.includes("/api/runtimes/") && (init?.method ?? "GET").toUpperCase() === "DELETE") {
@@ -2376,23 +2388,31 @@ try {
            }
            return originalFetch(input, init);
          };
-         try {
-           del?.click();
-           await new Promise((r) => setTimeout(r, 600));
-           const again = document.querySelector(".modal");
-           [...(again?.querySelectorAll("button") ?? [])]
-             .find((b) => /删除|Delete/.test(b.textContent ?? "") && b.classList.contains("danger"))
-             ?.click();
-           await new Promise((r) => setTimeout(r, 1000));
-           const banner = document.querySelector(".action-error");
-           out.banner = banner?.getAttribute("role") === "alert" ? (banner.textContent ?? "").trim() : null;
-         } finally {
-           window.fetch = originalFetch;
-           document.querySelector(".action-error button")?.click();
-         }
+         del.click();
+         const again = await until(() => document.querySelector(".modal"));
+         [...(again?.querySelectorAll("button") ?? [])]
+           .find((b) => /删除|Delete/.test(b.textContent ?? "") && b.classList.contains("danger"))
+           ?.click();
+         const banner = await until(() => document.querySelector(".action-error"), 8000);
+         out.banner = banner?.getAttribute("role") === "alert" ? (banner.textContent ?? "").trim() : null;
          return out;
-       })()`
-    );
+       } finally {
+         window.fetch = originalFetch;
+         document.querySelector(".action-error button")?.click();
+       }
+    })()`;
+    let resourceDelete;
+    for (let attempt = 1; attempt <= 2; attempt++) {
+      try {
+        resourceDelete = await evaluate(cdp, deleteExpression);
+        break;
+      } catch (error) {
+        // A CDP reply that never arrives is retried once; page-thrown errors
+        // and failed checks below keep their existing strictness.
+        if (attempt === 2 || !/got no reply within/.test(String(error))) throw error;
+        console.warn(`[verify-ui] resource-delete check timed out over CDP; retrying once`);
+      }
+    }
     check(
       /删除|Delete/.test(resourceDelete.question ?? "") && resourceDelete.hasRawId === false,
       `deleting a resource names the row, not its id (${JSON.stringify(resourceDelete.question)})`
@@ -2627,9 +2647,7 @@ try {
        return { unwrapped, counts, total: Object.values(counts).reduce((a, b) => a + b, 0) };
      })()`
   );
-  // 9b-1s. Adding a runtime is a dialog with two choices, and the table has no
-  //        per-record "usable in tasks" switch: a task is the unit of work and
-  //        a runtime is how it runs, so that question is not the user's.
+  // 9b-1s. Adding a runtime selects a local harness, not a container.
   const runtimeDialog = await evaluate(
     cdp,
     `(async () => {
@@ -2644,20 +2662,13 @@ try {
        addBtn?.click();
        await new Promise((r) => setTimeout(r, 800));
        const dialog = document.querySelector(".add-runtime-dialog");
-       const labels = [...(dialog?.querySelectorAll(".board-dialog-label") ?? [])]
-         .map((l) => (l.textContent ?? "").trim());
-       const modes = [...(dialog?.querySelectorAll(".runtime-mode-card") ?? [])]
-         .map((c) => (c.textContent ?? "").trim());
        const out = {
          opened: Boolean(dialog),
          inlineCard: [...document.querySelectorAll("main .card h2")]
            .some((h) => /新增.*运行时|Add runtime/.test(h.textContent ?? "")),
-         labels,
-         modes: modes.length,
-         hasCommandField: [...(dialog?.querySelectorAll(".board-dialog-label") ?? [])]
-           .some((l) => /命令|command/i.test(l.textContent ?? "")),
-         hasUsableField: [...(dialog?.querySelectorAll(".board-dialog-label") ?? [])]
-           .some((l) => /可用于任务|usable/i.test(l.textContent ?? "")),
+         selectCount: dialog?.querySelectorAll("select").length,
+         kinds: [...(dialog?.querySelectorAll("select option") ?? [])].map((o) => o.value),
+         hasRetiredFields: /Docker|容器|镜像|命令|container|image|command|可用于任务|usable in tasks/i.test(dialog?.textContent ?? ""),
          headers,
        };
        document.querySelector(".add-runtime-dialog .board-dialog-close")?.click();
@@ -2669,13 +2680,91 @@ try {
     `adding a runtime opens a dialog, not a page (open: ${runtimeDialog.opened}, inline card: ${runtimeDialog.inlineCard})`
   );
   check(
-    runtimeDialog.hasCommandField === false && runtimeDialog.hasUsableField === false && runtimeDialog.modes === 2,
-    `the runtime dialog asks only how it runs (modes: ${runtimeDialog.modes}, command field: ${runtimeDialog.hasCommandField}, usable field: ${runtimeDialog.hasUsableField}, fields: ${JSON.stringify(runtimeDialog.labels)})`
+    runtimeDialog.selectCount === 1 && runtimeDialog.hasRetiredFields === false &&
+      runtimeDialog.kinds?.join(",") === "opencode,pi,codex,claude-code,dsh",
+    `the runtime dialog offers only supported local harnesses (${JSON.stringify(runtimeDialog.kinds)})`
   );
   check(
     runtimeDialog.headers.some((h) => /可用于任务|usable in tasks/i.test(h)) === false,
     `the runtime table has no per-record "usable in tasks" column (${JSON.stringify(runtimeDialog.headers)})`
   );
+
+  if (!emptyMode) {
+    // Legacy records are visible from the catalog and historical runs, not
+    // targets in a new task or when continuing a historical thread.
+    const retiredRuntime = await evaluate(
+      cdp,
+      `(async () => {
+         const ids = ["rt_verify_docker", "rt_verify_container"];
+         const isolation = await Promise.all(ids.map(async (id) => {
+           const response = await fetch("/api/runtimes/" + id + "/isolation");
+           return response.ok ? (await response.json()).status : null;
+         }));
+         const go = async (path) => {
+           history.pushState({}, "", path);
+           window.dispatchEvent(new PopStateEvent("popstate"));
+           await new Promise((r) => setTimeout(r, 1600));
+         };
+         const row = (name) => [...document.querySelectorAll("main tbody tr")]
+           .find((el) => el.textContent.includes(name));
+         const unavailable = /不可用|Unavailable/i;
+         const retired = ["Retired Docker fixture", "Retired container fixture"].map((name) => {
+           const item = row(name);
+           return Boolean(item && unavailable.test(item.textContent) && !item.querySelector("button"));
+         });
+         const declaredIsolation = /隔离|Isolated/i.test(row("Declared isolation fixture")?.textContent ?? "");
+         const change = async (el, value) => {
+           Object.getOwnPropertyDescriptor(Object.getPrototypeOf(el), "value").set.call(el, value);
+           el.dispatchEvent(new Event(el.tagName === "SELECT" ? "change" : "input", { bubbles: true }));
+           await new Promise((r) => setTimeout(r, 150));
+         };
+         const selectorState = async (composer, select) => {
+           const prompt = composer.querySelector("textarea");
+           const previousPrompt = prompt.value;
+           await change(prompt, "verify no implicit host execution");
+           const send = composer.querySelector("button.send");
+           const current = select.value;
+           const options = [...select.options].map((o) => o.value).filter(Boolean);
+           const disabled = send.disabled;
+           await change(select, "rt_verify");
+           const readyAfterSelection = !send.disabled && select.value === "rt_verify";
+           await change(prompt, previousPrompt);
+           return { current, options, disabled, readyAfterSelection };
+         };
+         await go("/new");
+         const newComposer = document.querySelector(".new-task-composer");
+         const workspace = newComposer?.querySelector("select.pill:first-child");
+         if (workspace) await change(workspace, "ws_verify_board");
+         const newTask = await selectorState(newComposer, newComposer.querySelector("select.pill:nth-child(2)"));
+         const lifecyclePicker = [...newComposer.querySelectorAll("select")].some((el) => /容器|lifecycle/i.test(el.title));
+         await go("/tasks/task_verify_2");
+         const composer = document.querySelector(".thread-composer");
+         const thread = await selectorState(composer, composer.querySelector("select.pill:first-child"));
+         document.querySelector(".thread-menu-root > button")?.click();
+         await new Promise((r) => setTimeout(r, 300));
+         const threadRuntime = document.querySelector(".thread-menu")?.textContent ?? "";
+         await go("/runs/run_verify_long_b");
+         const run = document.querySelector("main")?.textContent ?? "";
+         return { isolation, retired, declaredIsolation, newTask, lifecyclePicker, thread,
+           historicalThread: threadRuntime.includes("Retired Docker fixture") && unavailable.test(threadRuntime),
+           historicalRun: run.includes("Retired Docker fixture") && /常驻|persistent/i.test(run),
+         };
+       })()`
+    );
+    const legacyIds = ["rt_verify_docker", "rt_verify_container"];
+    check(
+      retiredRuntime.isolation.every((status) => status === "unavailable") && retiredRuntime.retired.every(Boolean) && retiredRuntime.declaredIsolation,
+      "stored Docker runtimes are unavailable and read-only; other isolation declarations remain visible"
+    );
+    check(
+      !retiredRuntime.lifecyclePicker && [retiredRuntime.newTask, retiredRuntime.thread].every((state) =>
+        state.current === "" && state.disabled && state.readyAfterSelection && state.options.length > 0 &&
+        state.options.every((id) => !legacyIds.includes(id))
+      ),
+      "a retired Docker default requires explicitly selecting a supported runtime in both composers"
+    );
+    check(retiredRuntime.historicalThread && retiredRuntime.historicalRun, "historical Docker task and run metadata remain visible");
+  }
 
   // 9b-1r. The rail's header offers exactly the actions it can perform, and the
   //        filter toggle says which panel it opens. A "search" button used to

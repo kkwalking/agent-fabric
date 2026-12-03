@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { Command, Option } from "commander";
+import { Argument, Command, Option } from "commander";
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { ApiClient } from "./client.js";
@@ -16,36 +16,6 @@ function apiUrl(): string {
  * a,b` became `["a", ",", "b"]`).
  */
 const collect = (value: string, previous: string[]): string[] => [...previous, value];
-
-/**
- * Splits a `--command` string into argv words, respecting single/double
- * quotes. A plain `split(" ")` mangles quoted arguments — `--command 'codex
- * exec "fix the bug"'` must stay three words, not five.
- */
-function splitCommand(command: string): string[] {
-  const words: string[] = [];
-  let current = "";
-  let quote: '"' | "'" | undefined;
-  let hasWord = false;
-  for (const ch of command) {
-    if (quote) {
-      if (ch === quote) quote = undefined;
-      else current += ch;
-    } else if (ch === '"' || ch === "'") {
-      quote = ch;
-      hasWord = true;
-    } else if (ch === " " || ch === "\t") {
-      if (hasWord) words.push(current);
-      current = "";
-      hasWord = false;
-    } else {
-      current += ch;
-      hasWord = true;
-    }
-  }
-  if (hasWord) words.push(current);
-  return words;
-}
 
 /** Global flags, mirrored onto subcommands further down. */
 const GLOBAL_FLAGS = ["--api <url>", "--json", "--token <t>"];
@@ -231,11 +201,8 @@ function buildProgram(): Command {
     .description("manage agent runtimes")
     .argument("<action>", "list | add | enable | disable | remove")
     .argument("[name]", "runtime name or id")
-    .option("--kind <kind>", "opencode | pi | codex | claude-code | dsh | docker | mock | custom")
-    .option("--image <image>", "docker image (for containerized runtimes)")
-    .option("--command <cmd>", "command inside container (docker kind)")
-    .option("--containerized", "run inside a Docker container")
-    .option("--isolated", "declare isolated (container-backed) execution")
+    .addOption(new Option("--kind <kind>", "runtime kind (required for add)")
+      .choices(["opencode", "pi", "codex", "claude-code", "dsh", "mock", "custom"]))
     .option("--host", "declare host execution")
     .option("--description <text>", "description")
     .action(async (action: string, name: string | undefined, _opts: unknown, cmd: Command) => {
@@ -249,9 +216,6 @@ function buildProgram(): Command {
               id: r.id,
               name: r.name,
               kind: r.kind,
-              image: r.image ?? "-",
-              backend: r.executionBackend ?? (r.containerized ? "isolated" : "host"),
-              containerized: r.containerized,
               enabled: r.enabled,
             }))
           )
@@ -259,19 +223,13 @@ function buildProgram(): Command {
         return;
       }
       if (action === "add") {
-        if (!name) throw new Error("usage: af runtimes add <name> --kind <kind> [--image] [--containerized]");
-        // The declared execution backend records where the harness runs:
-        // `--isolated` (or `--containerized`) means container-backed, `--host`
-        // means on this machine. Never inferred from the runtime's name.
-        const isolated = Boolean(cmd.opts().isolated) || Boolean(cmd.opts().containerized);
+        const { kind, host, description } = cmd.opts();
+        if (!name || !kind) throw new Error("usage: af runtimes add <name> --kind <kind> [--host] [--description <text>]");
         const r = await c.post<unknown>("/api/runtimes", {
           name,
-          kind: cmd.opts().kind ?? "docker",
-          image: cmd.opts().image,
-          command: cmd.opts().command ? splitCommand(String(cmd.opts().command)) : undefined,
-          containerized: isolated,
-          executionBackend: cmd.opts().host ? "host" : isolated ? "isolated" : undefined,
-          description: cmd.opts().description,
+          kind,
+          executionBackend: host ? "host" : undefined,
+          description,
         });
         console.log(json(cmd) ? pretty(r) : `runtime created: ${(r as { id: string }).id}`);
         return;
@@ -299,7 +257,7 @@ function buildProgram(): Command {
     .argument("<action>", "list | add | import | save | usage | remove")
     .argument("[name]", "workspace name or id")
     .option("--path <dir>", "local directory path")
-    .option("--type <type>", "local | volume", "local")
+    .addOption(new Option("--type <type>", "workspace type").choices(["local"]).default("local"))
     .option("--run <id>", "run id to attribute a save to")
     .action(async (action: string, name: string | undefined, _opts: unknown, cmd: Command) => {
       const c = client(cmd);
@@ -449,8 +407,6 @@ function buildProgram(): Command {
     .option("--profile <id>", "agent profile id")
     .option("--tool <tool>", "tool allowed for this task (repeatable)", collect, [] as string[])
     .option("--timeout <ms>", "task timeout in ms")
-    .option("--lifecycle <mode>", "container lifecycle: ephemeral | keep-alive | persistent")
-    .option("--idle-timeout <ms>", "keep-alive idle timeout in ms")
     .option("--from-repo", "use the current directory as the workspace")
     .option("--follow", "stream events live until the run finishes")
     .option("--no-wait", "submit and return immediately")
@@ -475,12 +431,6 @@ function buildProgram(): Command {
         console.error(`workspace: ${ws.id} (${abs})`);
       }
 
-      const lifecycle = opts.lifecycle
-        ? { mode: opts.lifecycle, idleTimeoutMs: opts.idleTimeout ? Number(opts.idleTimeout) : undefined }
-        : opts.idleTimeout
-          ? { mode: "keep-alive", idleTimeoutMs: Number(opts.idleTimeout) }
-          : undefined;
-
       const result = await c.post<{ task: { id: string }; run: Record<string, unknown> }>("/api/runs", {
         prompt: text,
         title: opts.title,
@@ -490,7 +440,6 @@ function buildProgram(): Command {
         profileId: opts.profile,
         tools: (opts.tool as string[] | undefined)?.length ? opts.tool : undefined,
         timeoutMs: opts.timeout ? Number(opts.timeout) : undefined,
-        lifecycle,
       });
       const runId = result.run.id as string;
       console.log(json(cmd) ? pretty(result) : `task ${result.task.id} -> run ${runId} (${result.run.status})`);
@@ -561,7 +510,6 @@ function buildProgram(): Command {
           status: r.status,
           continuity: r.continuity ?? "new",
           runtime: r.runtimeName ?? "-",
-          lifecycle: (r.lifecycle as { mode?: string } | undefined)?.mode ?? "-",
           handoff: r.previousHandoffId ? "<-" : (r.generatedHandoffId ? "->" : ""),
           createdAt: r.createdAt,
         }))));
@@ -662,17 +610,6 @@ function buildProgram(): Command {
     });
 
   program
-    .command("containers")
-    .description("inspect containers kept alive by the keep-alive lifecycle")
-    .argument("<action>", "kept")
-    .action(async (action: string, _opts: unknown, cmd: Command) => {
-      if (action !== "kept") throw new Error(`unknown action: ${action}`);
-      const c = client(cmd);
-      const rows = await c.get<Record<string, unknown>[]>("/api/containers/kept");
-      console.log(json(cmd) ? pretty(rows) : pretty(rows));
-    });
-
-  program
     .command("usage")
     .description("show aggregated usage & cost")
     .action(async (_opts: unknown, cmd: Command) => {
@@ -759,37 +696,26 @@ function buildProgram(): Command {
       throw new Error(`unknown action: ${action}`);
     });
 
-  /* ---------------- runtime native states (v2 §13–§15) ---------------- */
+  /* ---------------- historical runtime native states ---------------- */
 
   program
     .command("native-states")
-    .description("inspect harness-native state storage (opaque, per-runtime)")
-    .argument("<action>", "list | remove")
-    .argument("[id]", "native state id (for remove)")
-    .option("--runtime <id>", "filter by runtime id (for list)")
-    .action(async (action: string, id: string | undefined, _opts: unknown, cmd: Command) => {
+    .description("inspect historical runtime native-state metadata")
+    .addArgument(new Argument("<action>", "operation").choices(["list"]))
+    .option("--runtime <id>", "filter by runtime id")
+    .action(async (_action: string, _opts: unknown, cmd: Command) => {
       const c = client(cmd);
-      if (action === "list") {
-        const qs = cmd.opts().runtime ? `?runtimeId=${cmd.opts().runtime}` : "";
-        const rows = await c.get<Record<string, unknown>[]>(`/api/native-states${qs}`);
-        if (json(cmd)) return console.log(pretty(rows));
-        console.log(table(rows.map((s) => ({
-          id: s.id,
-          runtime: s.runtimeId,
-          kind: s.runtimeKind,
-          mountPath: s.mountPath,
-          lastUsedRun: s.lastUsedRunId ?? "-",
-          path: s.path,
-        }))));
-        return;
-      }
-      if (action === "remove") {
-        if (!id) throw new Error("usage: af native-states remove <id>");
-        const r = await c.delete<unknown>(`/api/native-states/${id}`);
-        console.log(json(cmd) ? pretty(r) : "native state removed");
-        return;
-      }
-      throw new Error(`unknown action: ${action}`);
+      const qs = cmd.opts().runtime ? `?runtimeId=${cmd.opts().runtime}` : "";
+      const rows = await c.get<Record<string, unknown>[]>(`/api/native-states${qs}`);
+      if (json(cmd)) return console.log(pretty(rows));
+      console.log(table(rows.map((s) => ({
+        id: s.id,
+        runtime: s.runtimeId,
+        kind: s.runtimeKind,
+        mountPath: s.mountPath,
+        lastUsedRun: s.lastUsedRunId ?? "-",
+        path: s.path,
+      }))));
     });
 
   /* ---------------- artifacts ---------------- */

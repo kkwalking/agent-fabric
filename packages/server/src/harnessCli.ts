@@ -18,7 +18,7 @@
  * 1. **the folders user tools are installed in** (`userBinDirs`: npm's prefixes,
  *    bun, volta, asdf, mise, pnpm, cargo, `~/.local/bin`, Homebrew, …), added to
  *    this process's PATH at boot so every later spawn — board PTY, run adapter,
- *    docker client — inherits them;
+ *    git client — inherits them;
  * 2. **the login shell's PATH** (`loginShellPath`): `$SHELL -ilc` is asked what
  *    a terminal opened now has, because a profile (`nvm use`, `eval "$(direnv…)"`)
  *    can put a folder in PATH that no fixed list knows about. Cached for a
@@ -265,7 +265,7 @@ function addToPath(dirs: string[]): void {
  * Adds the folders user tools are installed in to this process's PATH.
  *
  * Called once at boot so that everything the server later spawns — the board's
- * PTY, a run's harness, the docker client — resolves the same binaries the
+ * PTY, a run's harness, the git client — resolves the same binaries the
  * detection reports. Idempotent: a second call adds nothing.
  */
 export function ensureUserPath(): void {

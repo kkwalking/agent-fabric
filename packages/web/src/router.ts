@@ -54,7 +54,6 @@ export type SettingsSection =
   | "proxy"
   | "notifications"
   | "harness"
-  | "docker"
   | "trash"
   | "about";
 
@@ -64,7 +63,6 @@ const SETTINGS_SECTIONS: ReadonlyArray<SettingsSection> = [
   "proxy",
   "notifications",
   "harness",
-  "docker",
   "trash",
   "about",
 ];

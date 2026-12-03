@@ -19,6 +19,7 @@ interface DesktopBridge {
 
 /** A plain workspace that can be adopted by the board. */
 interface WorkspaceOption extends BoardWorkspace {
+  type?: string;
   ownership?: string;
   taskId?: string;
 }
@@ -92,6 +93,7 @@ export function AddWorkspaceDialog({
             .filter(
               (workspace) =>
                 !workspace.board &&
+                workspace.type !== "volume" &&
                 Boolean(workspace.path) &&
                 workspace.ownership !== "managed" &&
                 workspace.taskId === undefined

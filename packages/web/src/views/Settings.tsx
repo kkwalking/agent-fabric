@@ -38,19 +38,9 @@ const SECTIONS: SectionDef[] = [
   { id: "proxy", label: "settings.nav.proxy", icon: "cloud" },
   { id: "notifications", label: "settings.nav.notifications", icon: "bell" },
   { id: "harness", label: "settings.nav.harness", icon: "terminal" },
-  { id: "docker", label: "settings.nav.docker", icon: "box" },
   { id: "trash", label: "settings.nav.trash", icon: "archive" },
   { id: "about", label: "settings.nav.about", icon: "cpu" },
 ];
-
-/** What `/api/docker/status` answers. */
-interface DockerProbe {
-  available: boolean;
-  binary: string;
-  version?: string;
-  reason?: "not-installed" | "daemon-unreachable" | "probe-failed";
-  detail?: string | null;
-}
 
 /** What `/api/settings/file` answers. */
 interface FileInfo {
@@ -303,7 +293,6 @@ export function SettingsView({ section, onSection, onClose }: SettingsProps) {
               <NotificationsSection config={config} save={saveSection} />
             )}
             {config && current.id === "harness" && <HarnessSection config={config} save={saveSection} />}
-            {config && current.id === "docker" && <DockerSection />}
             {config && current.id === "trash" && (
               <div className="settings-page settings-page-wide">
                 <h2 className="settings-page-title">{t("settings.nav.trash")}</h2>
@@ -924,62 +913,6 @@ function HarnessCliState(props: { row?: HarnessCliRow; detecting: boolean }) {
   );
 }
 
-function DockerSection() {
-  const { t } = useI18n();
-  return (
-    <Page title="settings.nav.docker" description={t("docker.description")}>
-      <DockerStatus />
-    </Page>
-  );
-}
-
-/**
- * Whether this machine can actually run a containerized runtime.
- *
- * A task that needs an isolated runtime refuses to run anywhere else, so with
- * no working Docker the user is stuck — and "the CLI is installed but the
- * daemon is not running" looks identical to "not installed at all" from the
- * outside. Re-probed on demand because it is the Docker app's state that
- * changes, not ours.
- */
-function DockerStatus() {
-  const { t } = useI18n();
-  const [state, setState] = useState<DockerProbe | null>(null);
-  const [busy, setBusy] = useState(false);
-  const probe = useCallback(async () => {
-    setBusy(true);
-    try {
-      setState(await get<DockerProbe>("/api/docker/status", undefined, true));
-    } catch (e) {
-      setState({ available: false, binary: "docker", reason: "probe-failed", detail: e instanceof Error ? e.message : String(e) });
-    } finally {
-      setBusy(false);
-    }
-  }, []);
-  useEffect(() => {
-    void probe();
-  }, [probe]);
-  if (!state) return <div className="settings-hint">{t("docker.checking")}</div>;
-  const heading = state.available
-    ? t("docker.ready").replace("{version}", state.version ?? "?")
-    : state.reason === "not-installed"
-      ? t("docker.missing")
-      : state.reason === "daemon-unreachable"
-        ? t("docker.stopped")
-        : t("docker.failed");
-  return (
-    <div className={`settings-hint ${state.available ? "" : "settings-warn"}`} role="status">
-      <strong>{heading}</strong>
-      {!state.available && state.detail && (
-        <div className="mono" style={{ marginTop: 4, fontSize: 11, opacity: 0.8 }}>{state.detail}</div>
-      )}
-      <button className="btn-outline" style={{ marginTop: 6 }} disabled={busy} onClick={() => void probe()}>
-        {busy ? t("docker.checking") : t("docker.recheck")}
-      </button>
-    </div>
-  );
-}
-
 /** Read-only facts: where things live, and the environment variables that override them. */
 function AboutSection({ config }: { config: Record<string, unknown> }) {
   const { t } = useI18n();
@@ -987,7 +920,6 @@ function AboutSection({ config }: { config: Record<string, unknown> }) {
     ["AGENTFABRIC_API", "settings.env.api"],
     ["AGENTFABRIC_DATA_DIR", "settings.env.dataDir"],
     ["AGENTFABRIC_HOST / AGENTFABRIC_PORT", "settings.env.hostPort"],
-    ["AGENTFABRIC_DOCKER_BIN", "settings.env.dockerBin"],
     ["AGENTFABRIC_OPENCODE_BIN", "settings.env.opencodeBin"],
     ["AGENTFABRIC_WEB_DIR", "settings.env.webDir"],
   ];

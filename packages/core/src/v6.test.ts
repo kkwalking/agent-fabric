@@ -13,7 +13,6 @@
  *   per-turn runs, session ref, handoff toward another harness.
  * - §10: quota exhaustion is classified (`errorKind: "usage-limit"`),
  *   not a plain run failure.
- * - §13: containerized Codex is refused.
  * - §15: acceptance scenarios A (run + native resume) and B (adopt →
  *   handoff → continue on Pi); C is covered by the quota classification
  *   plus the same handoff path.
@@ -222,24 +221,6 @@ test("missing codex login fails fast with the fix, not a harness error (v6 §2)"
   }
 });
 
-test("containerized codex is refused — local execution only (v6 §13)", async () => {
-  const fx = makeFixtures();
-  const restore = useBins(fx);
-  let h: Harness | undefined;
-  try {
-    h = await freshHarness();
-    const codex = runtimeOf(h, "codex");
-    await h.runtimes.update(codex.id, { containerized: true });
-    const { run } = await h.runService.submit({ prompt: "try docker", runtimeId: codex.id });
-    const finished = await waitForRun(h.runService, run.id);
-    assert.equal(finished.status, "failed");
-    assert.match(finished.error ?? "", /Containerized Codex refused/i);
-  } finally {
-    if (h) await quiesce(h);
-    restore();
-  }
-});
-
 // Discovery filters sessions recorded under temp directories, so the
 // fixture workspaces must live outside the system's temp dirs.
 const wsRoot = mkdtempSync(join(homedir(), ".af-v6-ws-root-"));
@@ -398,11 +379,10 @@ test("scenario B: adopt an existing codex thread, then continue on Pi via handof
 /** Appends native turns to the fake codex threads file — the user kept
     talking in the harness after adoption (or after an AgentFabric resume). */
 function growCodexThread(threadsFile: string, threadId: string, turns: Array<Record<string, unknown>>): void {
-  const db = JSON.parse(readFileSync(threadsFile, "utf8")) as { threads: Array<{ id: string; updatedAt?: number }> };
+  const db = JSON.parse(readFileSync(threadsFile, "utf8")) as { threads: Array<{ id: string; updatedAt?: number; turns?: unknown[] }> };
   const thread = db.threads.find((t) => t.id === threadId);
   assert.ok(thread, "fixture thread must exist");
-  (thread as { turns?: unknown[] }).turns ??= [];
-  (thread as { turns: unknown[] }).turns.push(...turns);
+  (thread.turns ??= []).push(...turns);
   thread.updatedAt = (thread.updatedAt ?? 0) + 100;
   writeFileSync(threadsFile, JSON.stringify(db));
 }

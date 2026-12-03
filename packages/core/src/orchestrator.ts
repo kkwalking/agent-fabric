@@ -2,11 +2,10 @@ import { Store, newId } from "./store.js";
 import { DomainError } from "./errors.js";
 import { SecretRedactor } from "./redaction.js";
 import { EventBus } from "./eventbus.js";
-import { existsSync } from "node:fs";
+import { isRetiredRuntime, runtimeIsolation } from "./types.js";
 import {
   ArtifactService,
   ModelService,
-  NativeStateService,
   ProfileService,
   ProviderService,
   RuntimeService,
@@ -14,6 +13,7 @@ import {
   SecretService,
   TaskService,
   WorkspaceService,
+  assertRuntimeExecutionAvailable,
   now,
   sameResumeWorkspace,
   type NewTaskInput,
@@ -36,13 +36,6 @@ import {
   type CompletionFn,
 } from "./handoffSummary.js";
 import { HandoffService, buildAssistedHandoffContent, renderHandoffPrompt } from "./handoff.js";
-import {
-  ContainerLeaseManager,
-  DEFAULT_KEEP_ALIVE_IDLE_MS,
-  recoverKeepAliveContainers,
-  type ContainerOps,
-  type RecoverableContainer,
-} from "./lifecycle.js";
 import { addUsage, emptyUsage, estimateCost } from "./cost.js";
 import { buildProxyEnv } from "./proxy.js";
 import { resolveRunConfig, type ResolvedRunConfig } from "./policy.js";
@@ -51,7 +44,6 @@ import {
   type ArtifactDraft,
   type AgentRuntimeAdapter,
   type HarnessAuthStatus,
-  type ReusableContainer,
   type RuntimeContext,
   type RuntimeRegistry,
   type RuntimeResult,
@@ -77,8 +69,6 @@ import type {
   RunStatus,
   Runtime,
   RuntimeCapability,
-  RuntimeLifecycle,
-  RuntimeNativeState,
   RuntimeSessionRef,
   Secret,
   Task,
@@ -117,29 +107,13 @@ export interface ResumeCompatibility {
   reason: string;
 }
 
-/**
- * Native resume requires *all* of (v3 §13):
- * 1. same harness,
- * 2. runtime capability supports native resume under the execution
- *    backend actually in use (v3 §16/§17),
- * 3. a valid, active RuntimeSessionRef,
- * 4. the corresponding Runtime Native State — for a containerized target
- *    the session's state record must exist and its directory must be on
- *    disk; a session created on the other backend cannot be attached
- *    (its state lives where the target run cannot read it),
- * 5. the same workspace (v3 §14: native sessions are bound to their
- *    working context).
- *
- * The checks are named and ordered so future dimensions (runtime
- * version, harness version, native-state version, model, runtime
- * configuration — v3 §15) slot in without changing the contract.
- */
+/** Native resume is bound to the original host harness and workspace. */
 function evaluateResumeCompatibility(
   ref: RuntimeSessionRef,
   target: Runtime,
   caps: RuntimeCapability,
   workspaceId: ID | undefined,
-  nativeStates: NativeStateService
+  retiredSession: boolean
 ): ResumeCompatibility {
   // 1. Same harness.
   if (ref.runtimeKind !== target.kind) {
@@ -153,19 +127,10 @@ function evaluateResumeCompatibility(
   if (ref.status !== "active" || !ref.resumeSupported) {
     return { compatible: false, reason: `native session reference ${ref.nativeSessionRef} is not resumable` };
   }
-  // 4. Corresponding runtime native state.
-  if (target.containerized) {
-    const state = ref.nativeStateId ? nativeStates.get(ref.nativeStateId) : undefined;
-    if (!state || !existsSync(state.path)) {
-      return {
-        compatible: false,
-        reason: `no runtime native state behind session ${ref.nativeSessionRef} — it cannot survive a container`,
-      };
-    }
-  } else if (ref.nativeStateId || ref.executionBackend === "docker") {
+  if (retiredSession) {
     return {
       compatible: false,
-      reason: `session ${ref.nativeSessionRef} lives in containerized native state; resume it with a containerized runtime`,
+      reason: "This session used retired Docker execution and cannot be resumed locally. Use a handoff to start a new session.",
     };
   }
   // 5. Same workspace.
@@ -175,7 +140,7 @@ function evaluateResumeCompatibility(
       reason: `workspace changed (${ref.workspaceId ?? "none"} → ${workspaceId ?? "none"}); native sessions stay bound to their workspace`,
     };
   }
-  return { compatible: true, reason: `same harness (${target.kind}) + same workspace + native state available` };
+  return { compatible: true, reason: `same harness (${target.kind}) + same workspace + host session` };
 }
 
 /**
@@ -221,14 +186,11 @@ export interface RunSpec {
 
 /**
  * Per-run execution environment the platform provisioned outside the run
- * record (v11 §25/§26): skills / MCP mounts and env, plus the descriptors the
+ * record (v11 §25/§26): skills / MCP paths and env, plus the descriptors the
  * runtime context exposes. Registered in memory right before execution —
  * provisioning is recreated on every attempt, so it never needs to persist.
  */
 export interface RunExecutionExtras {
-  extraMounts?: Array<{ hostPath: string; containerPath: string }>;
-  /** Read-write platform mounts (v12 §4.1: the judge's verdict output dir). */
-  writableMounts?: Array<{ hostPath: string; containerPath: string }>;
   env?: Record<string, string>;
   provisioning?: RuntimeContext["provisioning"];
 }
@@ -381,6 +343,8 @@ export interface ContinueOptions {
   currentRuntime?: { id: ID; name: string; kind: string };
   targetRuntime?: { id: ID; name: string; kind: string; capabilities: RuntimeCapability };
   resumeAvailable: boolean;
+  /** A retired execution choice cannot default to a host runtime. */
+  runtimeSelectionRequired?: boolean;
   suggestedMode: "resume" | "handoff";
   suggestedContinuity: RunContinuity;
   resumableSession?: RuntimeSessionRef;
@@ -406,7 +370,6 @@ export type CompletionFactory = (opts: {
 export class RunService {
   private controllers = new Map<string, { controller: AbortController; reason: "cancel" | "timeout" | "policy" }>();
   private active = new Map<string, Promise<void>>();
-  private leaseManager: ContainerLeaseManager;
   /**
    * Execution environments provisioned for a run that is about to start
    * (v11 §25/§26). Held in memory: provisioning is rebuilt for every attempt,
@@ -427,21 +390,10 @@ export class RunService {
     private store: Store,
     private bus: EventBus,
     private registry: RuntimeRegistry,
-    private containerOps: ContainerOps = { destroy: async () => {} },
     private completionFactory: CompletionFactory = ({ provider, model, apiKey }) =>
       createHttpCompletionFn(provider, model, apiKey),
     threadSources: Partial<Record<string, LocalHarnessThreadSource>> = {}
   ) {
-    this.leaseManager = new ContainerLeaseManager(containerOps, {
-      onDestroyed: async (lease) => {
-        await this.emitRunEvent(lease.runId, "container.destroyed", {
-          containerId: lease.containerId,
-          reason: "idle-timeout",
-          runtimeId: lease.runtimeId,
-          taskId: lease.taskId,
-        });
-      },
-    });
     this.threadSources = threadSources;
   }
 
@@ -479,84 +431,6 @@ export class RunService {
       });
   }
 
-  /** Kept keep-alive containers (for API/UI inspection). */
-  keptContainers() {
-    return this.leaseManager.list();
-  }
-
-  /**
-   * Re-arm keep-alive destroy timers after a server restart so retained
-   * containers never leak. Container labels identify the containers, but
-   * they are written at creation and never change — a reused keep-alive
-   * container still carries the *first* run's labels. The retention window
-   * therefore comes from the newest Run record that references the
-   * container: its end time plus the lifecycle that run executed under.
-   *
-   * A container whose backing run never ended (the process died mid-run),
-   * or whose newest run is cancelled/timed out (such a run destroys its
-   * container, so one still listed means the destroy did not land), is
-   * destroyed on sight: its harness state is mid-flight and v4 §24 forbids
-   * handing that to a follow-up run. The same goes for a container that
-   * no run references at all — the process died between creating it and
-   * recording it.
-   *
-   * The docker filter is daemon-wide, not store-scoped, so only containers
-   * whose `agentfabric.task` label names a Task this store knows are
-   * touched — the same rule the shutdown teardown applies: another
-   * deployment's containers on a shared daemon are never adopted, and
-   * never destroyed.
-   */
-  async recoverKeepAliveContainers(): Promise<void> {
-    if (!this.containerOps.listKeepAlive) return;
-    const runs = this.store.list<Run>("runs");
-    const ownedTaskIds = new Set(this.taskService().list().map((t) => t.id));
-    const containers: RecoverableContainer[] = [];
-    let foreign = 0;
-    for (const info of await this.containerOps.listKeepAlive()) {
-      const labels = info.labels ?? {};
-      if (labels["agentfabric.keepalive"] !== "true") continue;
-      const taskId = labels["agentfabric.task"];
-      if (!taskId || !ownedTaskIds.has(taskId)) {
-        foreign += 1;
-        continue;
-      }
-      const backing = runs
-        .filter((r) => r.containerId === info.containerId)
-        .sort((a, b) => (a.endTime ?? a.updatedAt).localeCompare(b.endTime ?? b.updatedAt))
-        .at(-1);
-      if (!backing?.endTime || backing.status === "cancelled" || backing.status === "timeout") {
-        // Destroying is best-effort here so one unremovable container does
-        // not keep the rest of the recovery from being armed; the failure
-        // is reported, not swallowed.
-        try {
-          await this.containerOps.destroy(info.containerId);
-        } catch (err) {
-          console.error(
-            `[agent-fabric] failed to destroy non-reusable keep-alive container ${info.containerId}:`,
-            err instanceof Error ? err.message : err
-          );
-        }
-        continue;
-      }
-      const idleTimeoutMs = backing.lifecycle?.idleTimeoutMs ?? DEFAULT_KEEP_ALIVE_IDLE_MS;
-      containers.push({
-        containerId: info.containerId,
-        name: info.name,
-        labels,
-        runId: backing.id,
-        idleTimeoutMs,
-        retainedAt: backing.endTime,
-        expiresAt: new Date(Date.parse(backing.endTime) + idleTimeoutMs).toISOString(),
-      });
-    }
-    if (foreign > 0) {
-      console.error(
-        `[agent-fabric] ${foreign} keep-alive container(s) belong to a Task this deployment does not know; leaving them untouched`
-      );
-    }
-    await recoverKeepAliveContainers(this.leaseManager, containers);
-  }
-
   /* ---------------- supervisor-facing execution hooks (v11 §13–§15) ---------------- */
 
   /**
@@ -566,6 +440,11 @@ export class RunService {
    * the right branch (v11 §11).
    */
   async createRunForTask(task: Task, spec: RunSpec): Promise<Run> {
+    const runtimeId = spec.runtimeId ?? task.runtimeId;
+    const runtime = runtimeId ? this.runtimeService().get(runtimeId) : undefined;
+    if (runtime) assertRuntimeExecutionAvailable(runtime);
+    const workspaceId = spec.workspaceId ?? task.workspaceId;
+    if (workspaceId) this.workspaceService().requireUsable(workspaceId);
     return this.createRunFromTask(task, spec);
   }
 
@@ -628,6 +507,9 @@ export class RunService {
   }
 
   async submit(input: NewTaskInput, options?: { runId?: ID }): Promise<SubmitResult> {
+    if (Object.hasOwn(input, "lifecycle")) {
+      throw new DomainError("config-invalid", "Container task lifecycle configuration is no longer supported.");
+    }
     const resolved = await this.resolveTask(input);
     this.assertProviderUsable(resolved.modelId);
     this.assertRuntimeUsable(resolved.runtimeId ? this.runtimeService().get(resolved.runtimeId) : undefined);
@@ -672,6 +554,7 @@ export class RunService {
    */
   private assertRuntimeUsable(runtime: Runtime | undefined): void {
     if (!runtime) return;
+    assertRuntimeExecutionAvailable(runtime);
     if (!runtime.usableInTask) throw new RuntimeNotUsableError(runtime);
   }
 
@@ -692,10 +575,14 @@ export class RunService {
     const task = this.taskService().get(taskId);
     if (!task) throw new Error(`Task not found: ${taskId}`);
     if (!input.prompt?.trim()) throw new Error("prompt is required to continue a task");
+    if (Object.hasOwn(input, "lifecycle")) {
+      throw new DomainError("config-invalid", "Container task lifecycle configuration is no longer supported.");
+    }
 
     const previousRuns = this.forTask(taskId);
     const previousRun = previousRuns[previousRuns.length - 1];
     const target = await this.pickTargetRuntime(task, input.runtimeId);
+    this.assertRuntimeUsable(target);
     const adapter = this.registry.get(target.kind);
     const caps = effectiveCapabilities(adapter, target);
 
@@ -710,18 +597,17 @@ export class RunService {
     const modelId = this.isHarnessNative(target) ? undefined : input.modelId ?? profile?.modelId ?? undefined;
 
     const previousRuntime = previousRun?.runtimeId ? this.runtimeService().get(previousRun.runtimeId) : undefined;
-    const sameHarness = previousRuntime?.kind === target.kind;
+    const sameHarness = previousRuntime?.kind === target.kind && !isRetiredRuntime(previousRuntime) &&
+      !(previousRun && this.isRetiredRun(previousRun));
     const workspaceId = input.workspaceId ?? task.workspaceId ?? previousRun?.workspaceId;
     this.assertProviderUsable(input.modelId ?? profile?.modelId ?? task.modelId ?? previousRun?.modelId);
-    // A runtime the product marks unusable for tasks never executes here —
-    // not as a UI filter the API could bypass.
-    this.assertRuntimeUsable(target);
+    if (workspaceId) this.workspaceService().requireUsable(workspaceId);
     // The candidate lookup filters by harness; every other dimension
     // (capability, state, workspace) is decided by the compatibility
     // gate so the blocking reason is always available for the result.
     const resumable = this.runtimeSessionService().latestResumable(taskId, target.kind);
     const resumeGate = resumable
-      ? evaluateResumeCompatibility(resumable, target, caps, workspaceId, this.nativeStateService())
+      ? evaluateResumeCompatibility(resumable, target, caps, workspaceId, this.isRetiredSession(resumable))
       : undefined;
     const armed = this.armedHandoff(taskId);
     // An explicitly requested handoff (the standalone Handoff action) is
@@ -729,6 +615,10 @@ export class RunService {
     // even on the same harness, where a native resume would otherwise win.
     const handoffArmed = Boolean(armed) && input.mode !== "resume";
     const forcedHandoff = input.mode === "handoff";
+    if (input.mode === "resume" && ((previousRun && this.isRetiredRun(previousRun)) ||
+        (resumable && this.isRetiredSession(resumable)))) {
+      throw new DomainError("runtime-unavailable", "This session used retired Docker execution. Use a handoff to start a new session.");
+    }
     const resumePossible =
       sameHarness && Boolean(resumable && resumeGate?.compatible) && !forcedHandoff && !handoffArmed;
 
@@ -825,18 +715,26 @@ export class RunService {
     // "continue" means the harness the work just happened on — an untouched
     // continue must not silently jump back to the task's birth harness and
     // turn a plain resume into a cross-harness handoff request.
-    const targetId = runtimeId ?? previousRuntime?.id ?? task.runtimeId ?? this.runtimeService().enabled()[0]?.id;
+    const targetId = runtimeId ?? previousRun?.runtimeId ?? task.runtimeId ?? this.runtimeService().enabled()[0]?.id;
     const target = targetId ? this.runtimeService().get(targetId) : undefined;
     const adapter = target ? this.registry.get(target.kind) : undefined;
     const caps = effectiveCapabilities(adapter, target);
     const workspaceId = task.workspaceId ?? previousRun?.workspaceId;
     const resumable = target ? this.runtimeSessionService().latestResumable(taskId, target.kind) : undefined;
     const resumeGate = resumable && target
-      ? evaluateResumeCompatibility(resumable, target, caps, workspaceId, this.nativeStateService())
+      ? evaluateResumeCompatibility(resumable, target, caps, workspaceId, this.isRetiredSession(resumable))
       : undefined;
-    const sameHarness = previousRuntime && target && previousRuntime.kind === target.kind;
+    const previousRetired = previousRun && this.isRetiredRun(previousRun);
+    const sameHarness = previousRuntime && target && previousRuntime.kind === target.kind &&
+      !isRetiredRuntime(previousRuntime) && !previousRetired;
     const handoffReady = Boolean(this.armedHandoff(taskId));
-    const resumeAvailable = Boolean(sameHarness && resumable && resumeGate?.compatible) && !handoffReady;
+    const isolation = target && runtimeIsolation(target);
+    const runtimeSelectionRequired = !runtimeId && (isolation?.status === "unavailable" || Boolean(previousRetired));
+    const workspace = workspaceId ? this.workspaceService().get(workspaceId) : undefined;
+    const unavailable = isolation?.status === "unavailable" ? isolation.reason
+      : runtimeSelectionRequired ? "The previous run used retired Docker execution. Choose a supported runtime."
+      : workspace?.type === "volume" ? "This task uses a retired volume workspace. Choose a local directory." : undefined;
+    const resumeAvailable = !unavailable && Boolean(sameHarness && resumable && resumeGate?.compatible) && !handoffReady;
     const suggestedMode: "resume" | "handoff" = resumeAvailable ? "resume" : "handoff";
 
     const explanation = handoffReady
@@ -859,12 +757,13 @@ export class RunService {
       currentRuntime: previousRuntime ? { id: previousRuntime.id, name: previousRuntime.name, kind: previousRuntime.kind } : undefined,
       targetRuntime: target ? { id: target.id, name: target.name, kind: target.kind, capabilities: caps } : undefined,
       resumeAvailable,
+      runtimeSelectionRequired: runtimeSelectionRequired || undefined,
       suggestedMode,
       suggestedContinuity: resumeAvailable ? "resume" : previousRun ? "handoff" : "new",
       resumableSession: resumable,
       handoffReady,
       handoffAvailable: Boolean(previousRun && this.latestHandoffFrom(previousRun.id)),
-      explanation: explanation + noAdapter,
+      explanation: unavailable ?? explanation + noAdapter,
     };
   }
 
@@ -914,9 +813,29 @@ export class RunService {
   private runtimeSessionService() {
     return new RuntimeSessionService(this.store);
   }
-  private nativeStateService() {
-    return new NativeStateService(this.store);
+  private isRetiredSession(ref: RuntimeSessionRef): boolean {
+    const runtime = ref.runtimeId ? this.runtimeService().get(ref.runtimeId) : undefined;
+    const run = this.get(ref.runId);
+    return ref.runtimeKind === "docker" || ref.executionBackend === "docker" || Boolean(ref.nativeStateId ||
+      run?.containerId || run?.nativeStateId || (runtime && isRetiredRuntime(runtime)));
   }
+
+  private isRetiredRun(run: Run): boolean {
+    const runtime = run.runtimeId ? this.runtimeService().get(run.runtimeId) : undefined;
+    if (run.containerId || run.nativeStateId || (runtime && isRetiredRuntime(runtime))) return true;
+    const ref = run.runtimeSessionRefId ? this.runtimeSessionService().get(run.runtimeSessionRefId) : undefined;
+    return ref ? this.isRetiredSession(ref) : false;
+  }
+
+  assertRunExecutionAvailable(run: Run): void {
+    if (this.isRetiredRun(run)) {
+      throw new DomainError("runtime-unavailable", "This run used retired Docker execution. Start a new run with a supported runtime.");
+    }
+    const runtime = run.runtimeId ? this.runtimeService().get(run.runtimeId) : undefined;
+    if (runtime) assertRuntimeExecutionAvailable(runtime);
+    if (run.workspaceId) this.workspaceService().requireUsable(run.workspaceId);
+  }
+
   private handoffService() {
     return new HandoffService(this.store);
   }
@@ -978,8 +897,11 @@ export class RunService {
   /** Resolve profile/runtime/model/workspace defaults into a concrete task. */
   private async resolveTask(input: NewTaskInput): Promise<NewTaskInput> {
     const profile = input.profileId ? this.profileService().get(input.profileId) : undefined;
-    const runtimeId = input.runtimeId ?? profile?.runtimeId ?? this.runtimeService().enabled()[0]?.id;
+    const workspace = input.workspaceId ? this.workspaceService().requireUsable(input.workspaceId) : undefined;
+    const runtimeId = input.runtimeId ?? profile?.runtimeId ?? workspace?.runtimeId ?? this.runtimeService().enabled()[0]?.id;
     const runtime = runtimeId ? this.runtimeService().get(runtimeId) : undefined;
+    if (runtime) assertRuntimeExecutionAvailable(runtime);
+    if (!runtime && runtimeId) throw new DomainError("runtime-create-failed", `Runtime not found: ${runtimeId}`);
     // Harness-native runtimes (v6 §3) never bind an AgentFabric Model —
     // they run on the harness's own account and default model (Codex +
     // ChatGPT), so no model default is injected and any explicit modelId
@@ -990,9 +912,12 @@ export class RunService {
 
     let workspaceId = input.workspaceId;
     if (!workspaceId && profile?.workspaceConfig) {
+      if (profile.workspaceConfig.type === "volume") {
+        throw new DomainError("workspace-unavailable", "This profile uses a retired volume workspace. Choose a local directory.");
+      }
       const ws = await this.workspaceService().ensureExists({
         name: profile.workspaceConfig.name ?? `${profile.name} workspace`,
-        type: profile.workspaceConfig.type ?? "local",
+        type: "local",
         path: profile.workspaceConfig.path,
       });
       workspaceId = ws.id;
@@ -1059,9 +984,6 @@ export class RunService {
       continuity: extra.continuity ?? "new",
       previousHandoffId: extra.previousHandoffId,
       runtimeSessionRefId: extra.runtimeSessionRefId,
-      // Copied verbatim from the Task, which owns the policy. The Run never
-      // derives it, and nothing downstream re-resolves it.
-      lifecycle: task.lifecycle,
       profileId: extra.profileId,
       env: extra.env,
       secretIds: extra.secretIds,
@@ -1095,6 +1017,10 @@ export class RunService {
     }
     const id = runtimeId ?? lastRunRuntimeId ?? task.runtimeId;
     const runtime = id ? this.runtimeService().get(id) : undefined;
+    const lastRun = runs.at(-1);
+    if (!runtimeId && lastRun && this.isRetiredRun(lastRun)) {
+      throw new DomainError("runtime-unavailable", "The previous run used retired Docker execution. Choose a supported runtime.");
+    }
     if (!runtime) {
       // An explicit choice that does not resolve is an error, not a hint:
       // silently running a different harness would produce a run that is
@@ -1313,6 +1239,7 @@ export class RunService {
     if (!previousRun) throw new Error(`No run to hand off from for task: ${taskId}`);
     const previousRuntime = previousRun.runtimeId ? this.runtimeService().get(previousRun.runtimeId) : undefined;
     const target = runtimeId ? await this.pickTargetRuntime(task, runtimeId) : undefined;
+    if (target) assertRuntimeExecutionAvailable(target);
     // prompt is unused on this path: a previous run always exists, so only
     // userNotes/title are read by prepareHandoff.
     const handoff = await this.prepareHandoff(
@@ -1406,6 +1333,11 @@ export class RunService {
    */
   async importHarnessThread(input: ImportHarnessThreadInput): Promise<ImportHarnessThreadResult> {
     const kind = input.runtimeKind;
+    if (input.workspaceId) this.workspaceService().requireUsable(input.workspaceId);
+    if (input.targetRuntimeId) {
+      const target = this.runtimeService().get(input.targetRuntimeId);
+      if (target) assertRuntimeExecutionAvailable(target);
+    }
     const source = this.threadSource(kind);
     const runtime = this.runtimeService().enabled().find((r) => r.kind === kind);
     if (!runtime) throw new Error(`No enabled "${kind}" runtime available to adopt a ${kind} thread`);
@@ -1420,9 +1352,7 @@ export class RunService {
             or nested directory must not silently become a workspace record —
             so adoption never guesses one from the cwd. ---- */
     let workspaceId = input.workspaceId;
-    if (workspaceId) {
-      if (!this.workspaceService().get(workspaceId)) throw new Error(`Workspace not found: ${workspaceId}`);
-    } else if (input.createWorkspaceName?.trim()) {
+    if (!workspaceId && input.createWorkspaceName?.trim()) {
       if (!detail.cwd) throw new Error("Cannot create a workspace for this thread: it recorded no working directory");
       // Imported in place: the record references the directory the session
       // ran in and never copies user files. It fails loudly when that
@@ -1546,13 +1476,16 @@ export class RunService {
     const runtime = this.runtimeService().enabled().find((r) => r.kind === kind);
     if (!runtime) throw new Error(`No enabled "${kind}" runtime available to sync its thread`);
 
-    const detail = await this.threadSource(kind).readThread(threadId);
-    if (!detail.id) throw new Error(`Thread not found: ${threadId}`);
-    const turns = groupHarnessThreadTurns(detail);
-
+    if (task.workspaceId) this.workspaceService().requireUsable(task.workspaceId);
     const threadRef = this.runtimeSessionService()
       .list({ taskId })
       .find((r) => r.nativeSessionRef === threadId);
+    if (threadRef && this.isRetiredSession(threadRef)) {
+      throw new DomainError("runtime-unavailable", "This session used retired Docker execution and cannot be synced locally.");
+    }
+    const detail = await this.threadSource(kind).readThread(threadId);
+    if (!detail.id) throw new Error(`Thread not found: ${threadId}`);
+    const turns = groupHarnessThreadTurns(detail);
     const accounted =
       taskRuns.filter((r) => r.continuity === "new").length +
       taskRuns.filter((r) => r.continuity === "resume" && threadRef && r.runtimeSessionRefId === threadRef.id).length;
@@ -1805,9 +1738,8 @@ export class RunService {
     const events = turns.flatMap((t) => t.events);
     const startedAt = Date.now();
 
-    const workspace = previousRun.workspaceId
-      ? this.workspaceService().get(previousRun.workspaceId)
-      : undefined;
+    const sourceWorkspace = previousRun.workspaceId ? this.workspaceService().get(previousRun.workspaceId) : undefined;
+    const workspace = sourceWorkspace?.type === "local" ? sourceWorkspace : undefined;
     const heuristic = (detail: string) => ({
       content: buildAssistedHandoffContent({
         task,
@@ -2053,6 +1985,7 @@ export class RunService {
       return;
     }
 
+    this.assertRunExecutionAvailable(run);
     const runtime = run.runtimeId ? this.runtimeService().get(run.runtimeId) : undefined;
     if (!runtime || !runtime.enabled) {
       await this.finish(runId, "failed", `Runtime not found or disabled: ${run.runtimeId ?? "(none)"}`, emptyUsage());
@@ -2099,20 +2032,16 @@ export class RunService {
     // value still wins.
     const extras = this.executionExtras.get(runId);
     const mergedEnv: Record<string, string> = {
-      ...buildProxyEnv(this.store.config().proxy, Boolean(runtime.containerized)),
+      ...buildProxyEnv(this.store.config().proxy),
       ...(extras?.env ?? {}),
       ...(task.env ?? {}),
       ...(run.env ?? {}),
     };
     const mergedSecretIds = [...new Set([...(task.secretIds ?? []), ...(run.secretIds ?? [])])];
     const secrets = this.secretService().resolve(mergedSecretIds);
-    // The Run's own snapshot, copied from the Task when it was created.
-    const lifecycle = run.lifecycle;
     const continuity: RunContinuity = run.continuity ?? "new";
     const runtimeSession = run.runtimeSessionRefId ? this.runtimeSessionService().get(run.runtimeSessionRefId) : undefined;
     const previousHandoff = run.previousHandoffId ? this.handoffService().get(run.previousHandoffId) : undefined;
-    const caps = effectiveCapabilities(adapter, runtime);
-
     // The single resolved configuration every executor consumes (v4 §13):
     // runtime defaults < agent profile < task < run continuation override.
     const profile = run.profileId ? this.profileService().get(run.profileId) : undefined;
@@ -2128,44 +2057,6 @@ export class RunService {
       defaultTimeoutMs: DEFAULT_TIMEOUT_MS,
     });
 
-    // Containerized harness runs attach the runtime's opaque native-state
-    // directory so the harness's own session store survives container
-    // destruction (v2 §12–§15). Resuming reattaches the exact state the
-    // resumable reference was created with.
-    let nativeState: RuntimeNativeState | undefined;
-    let nativeStateReattached = false;
-    if (runtime.containerized && caps.supportsNativeSession) {
-      const mountPath = String(
-        runtime.config?.nativeStateMountPath ?? adapter.nativeStateMountPath ?? "/root/.agentfabric-state"
-      );
-      nativeState =
-        (runtimeSession?.nativeStateId ? this.nativeStateService().get(runtimeSession.nativeStateId) : undefined) ??
-        (await this.nativeStateService().ensureForRuntime(runtime, mountPath));
-      nativeStateReattached = Boolean(runtimeSession?.nativeStateId);
-      await this.store.update<Run>("runs", runId, { nativeStateId: nativeState.id, updatedAt: now() });
-    }
-
-    // Keep-alive: reuse a retained container instead of a fresh one. The
-    // lease is scoped to the same logical execution context — runtime +
-    // workspace + *task* — so one task's harness state is never silently
-    // inherited by an unrelated task (v4 §21/§22).
-    let reusableContainer: ReusableContainer | undefined;
-    if (lifecycle.mode === "keep-alive") {
-      const lease = this.leaseManager.acquire(runtime.id, workspace?.id, task.id);
-      if (lease) {
-        reusableContainer = { containerId: lease.containerId, name: lease.containerName };
-        // Record the reuse before executing: if this process dies mid-run,
-        // recovery resolves the container's retention window from the
-        // *newest* run referencing it — without this write, that would
-        // still be the creator run, and the container would be adopted
-        // with a window it no longer has.
-        await this.store.update<Run>("runs", runId, { containerId: lease.containerId, updatedAt: now() });
-      }
-    }
-
-    // Cancellation can land while native state was being prepared, before
-    // a controller existed. Do not start the harness after cancel marked the
-    // pending Run terminal (notably for callers polling and cancelling fast).
     if (this.get(runId)?.status === "cancelled") return;
     // Abort controller for cancel/timeout.
     const controller = new AbortController();
@@ -2218,12 +2109,9 @@ export class RunService {
         env: mergedEnv,
         resolved,
         providerApiKey,
-        lifecycle,
         continuity,
         runtimeSession,
         previousHandoff,
-        reusableContainer,
-        nativeState,
         signal: controller.signal,
         usageAcc,
         abortForPolicy,
@@ -2239,7 +2127,6 @@ export class RunService {
         provider: provider?.name,
         workspace: workspace?.name,
         timeoutMs,
-        lifecycle: lifecycle.mode,
         continuity,
         resumedSession: continuity === "resume" ? runtimeSession?.nativeSessionRef : undefined,
         handoffId: previousHandoff?.id,
@@ -2264,27 +2151,9 @@ export class RunService {
           workspaceId: workspace.id,
           name: workspace.name,
           path: workspace.path,
-          mountPath: workspace.mountPath,
           source: workspace.source ?? "create",
         });
       }
-      if (nativeState) {
-        await ctx.emit("native.state.attached", {
-          nativeStateId: nativeState.id,
-          mountPath: nativeState.mountPath,
-          runtimeId: runtime.id,
-          runtimeKind: runtime.kind,
-          reattached: nativeStateReattached,
-        });
-      }
-      if (reusableContainer) {
-        await ctx.emit("container.reused", {
-          containerId: reusableContainer.containerId,
-          runtimeId: runtime.id,
-          lifecycle: lifecycle.mode,
-        });
-      }
-
       // Workspace and runtime are both live by now: the agent step is the next
       // thing that happens, whatever producer created the record.
       run =
@@ -2301,25 +2170,14 @@ export class RunService {
         result = { error: err instanceof Error ? err.message : String(err) };
       }
       clearTimeout(timer);
-      if (lifecycle.mode === "keep-alive" && result.containerId) {
-        // Keep-alive containers are owned by the lease manager, not the
-        // adapter's cleanup path.
-      } else {
-        try {
-          await adapter.cleanup?.(ctx);
-        } catch {
-          /* best effort */
-        }
+      try {
+        await adapter.cleanup?.(ctx);
+      } catch {
+        /* best effort */
       }
       this.controllers.delete(runId);
 
-      if (result.containerId) {
-        await this.store.update<Run>("runs", runId, { containerId: result.containerId, updatedAt: now() });
-      }
-
-      // Post-run pipeline: workspace save, session reference, harness
-      // handoff, container retention (spec v1 §11/§3/§7/§1).
-      await this.afterRun(ctx, result, lifecycle, controller.signal.aborted);
+      await this.afterRun(ctx, result);
 
       const aborted = controller.signal.aborted;
       const reason = abortState.reason;
@@ -2341,8 +2199,7 @@ export class RunService {
       }
     } catch (err) {
       // Safety net: fail the run instead of leaving it running forever
-      // and release the timeout timer (spec v1 §2: runs are records, not
-      // container state — a crashed execution must stay inspectable).
+      // and release the timeout timer; a crashed execution stays inspectable.
       clearTimeout(timer);
       this.controllers.delete(runId);
       const message = err instanceof Error ? err.message : String(err);
@@ -2354,19 +2211,8 @@ export class RunService {
     }
   }
 
-  /**
-   * Runs after the adapter returns, before the run is marked finished:
-   * 1. Save the workspace so container destruction can never lose work.
-   * 2. Persist the harness-native session reference (verbatim).
-   * 3. Store a harness-generated handoff when the harness produced one.
-   * 4. Apply the container lifecycle policy (keep-alive retention).
-   *
-   * An *aborted* keep-alive run (cancel/timeout/policy) never retains its
-   * container: the in-container harness process was killed and its state
-   * is uncertain, so the container is destroyed instead of being marked
-   * reusable (v4 §23/§24).
-   */
-  private async afterRun(ctx: RuntimeContext, result: RuntimeResult, lifecycle: RuntimeLifecycle, aborted: boolean): Promise<void> {
+  /** Save the workspace, native session reference and generated handoff. */
+  private async afterRun(ctx: RuntimeContext, result: RuntimeResult): Promise<void> {
     const caps = effectiveCapabilities(this.registry.get(ctx.runtime.kind), ctx.runtime);
 
     // 1. Workspace save.
@@ -2397,8 +2243,7 @@ export class RunService {
         taskId: ctx.task.id,
         runId: ctx.run.id,
         workspaceId: ctx.workspace?.id,
-        nativeStateId: ctx.nativeState?.id,
-        executionBackend: ctx.runtime.containerized ? "docker" : "local",
+        executionBackend: "local",
         metadata: result.nativeSessionMetadata,
       });
       await this.store.update<Run>("runs", ctx.run.id, { runtimeSessionRefId: ref.id, updatedAt: now() });
@@ -2408,21 +2253,7 @@ export class RunService {
         runtimeKind: ref.runtimeKind,
         previousRefId,
         resumeSupported: ref.resumeSupported,
-        nativeStateId: ref.nativeStateId,
         executionBackend: ref.executionBackend,
-      });
-    }
-
-    // 2b. Native state preservation: the host-mounted directory already
-    // persisted everything the harness wrote during the run; record the
-    // usage so the next run reattaches this exact state (v2 §15).
-    if (ctx.nativeState) {
-      await this.nativeStateService().markUsed(ctx.nativeState.id, ctx.run.id);
-      await ctx.emit("native.state.persisted", {
-        nativeStateId: ctx.nativeState.id,
-        runtimeId: ctx.runtime.id,
-        runtimeKind: ctx.runtime.kind,
-        lastUsedRunId: ctx.run.id,
       });
     }
 
@@ -2451,43 +2282,6 @@ export class RunService {
         readyForNextAgent: true,
       });
     }
-
-    // 4. Container lifecycle policy.
-    const containerId = result.containerId;
-    if (lifecycle.mode === "keep-alive" && containerId) {
-      if (aborted) {
-        // Correctness over reuse (v4 §24): destroy the container whose
-        // harness process was just killed mid-flight — it must never be
-        // handed to a follow-up run as safely reusable state.
-        await this.containerOps.destroy(containerId);
-        await ctx.emit("container.destroyed", {
-          containerId,
-          runtimeId: ctx.runtime.id,
-          reason: "aborted-run",
-        });
-      } else {
-        const lease = await this.leaseManager.retain({
-          containerId,
-          containerName: `af-keep-${ctx.runtime.id}-${ctx.task.id}`,
-          runtimeId: ctx.runtime.id,
-          runtimeKind: ctx.runtime.kind,
-          workspaceId: ctx.workspace?.id,
-          taskId: ctx.task.id,
-          runId: ctx.run.id,
-          idleTimeoutMs: lifecycle.idleTimeoutMs ?? DEFAULT_KEEP_ALIVE_IDLE_MS,
-        });
-        await ctx.emit("container.retained", {
-          containerId,
-          runtimeId: ctx.runtime.id,
-          taskId: ctx.task.id,
-          expiresAt: lease.expiresAt,
-          idleTimeoutMs: lease.idleTimeoutMs,
-        });
-      }
-    } else if (lifecycle.mode === "ephemeral" && containerId) {
-      await ctx.emit("container.destroyed", { containerId, reason: "ephemeral-lifecycle" });
-    }
-    // persistent: intentionally kept; no destroy, no expiry.
   }
 
   private buildContext(opts: {
@@ -2502,12 +2296,9 @@ export class RunService {
     env: Record<string, string>;
     resolved: ResolvedRunConfig;
     providerApiKey?: string;
-    lifecycle: RuntimeLifecycle;
     continuity: RunContinuity;
     runtimeSession?: RuntimeSessionRef;
     previousHandoff?: Handoff;
-    reusableContainer?: ReusableContainer;
-    nativeState?: RuntimeNativeState;
     signal: AbortSignal;
     usageAcc: Usage;
     abortForPolicy: (message: string) => void;
@@ -2529,7 +2320,6 @@ export class RunService {
       AGENTFABRIC_TASK_ID: task.id,
       AGENTFABRIC_WORKSPACE_ID: workspace?.id ?? "",
       AGENTFABRIC_CONTINUITY: opts.continuity,
-      AGENTFABRIC_LIFECYCLE: opts.lifecycle.mode,
       AGENTFABRIC_MODEL: model?.name ?? "",
       AGENTFABRIC_PROVIDER: provider?.name ?? "",
     };
@@ -2583,15 +2373,10 @@ export class RunService {
       dataDir: store.dataDir,
       providerApiKey: opts.providerApiKey,
       signal,
-      lifecycle: opts.lifecycle,
       continuity: opts.continuity,
       runtimeSession: opts.runtimeSession,
       previousHandoff: opts.previousHandoff,
-      reusableContainer: opts.reusableContainer,
-      nativeState: opts.nativeState,
       workspacePath: workspace?.path,
-      extraMounts: opts.extras?.extraMounts,
-      writableMounts: opts.extras?.writableMounts,
       provisioning: opts.extras?.provisioning,
       emit,
       log: async (line, level = "info") => {

@@ -5,7 +5,6 @@ import { piAdapter } from "./pi.js";
 import { codexAdapter } from "./codex.js";
 import { claudeCodeAdapter } from "./claudecode.js";
 import { dshAdapter } from "./dsh.js";
-import { dockerAdapter } from "./docker.js";
 
 export { mockAdapter, mockCapabilities } from "./mock.js";
 export {
@@ -14,10 +13,7 @@ export {
   extractOpenCodeSessionRef,
   parseOpenCodeUsage,
   opencodeCapabilities,
-  opencodeContainerizedCapabilities,
   opencodeBin,
-  opencodeImage,
-  OPENCODE_IMAGE_CONTRACT_HINT,
 } from "./opencode.js";
 export {
   providerSlug,
@@ -35,10 +31,7 @@ export {
   extractPiSessionRef,
   parsePiUsage,
   piCapabilities,
-  piContainerizedCapabilities,
   piBin,
-  piImage,
-  PI_IMAGE_CONTRACT_HINT,
 } from "./pi.js";
 export {
   codexAdapter,
@@ -50,7 +43,6 @@ export {
   codexAuthStatus,
   codexBin,
   codexProviderCompatibility,
-  CODEX_LOCAL_ONLY_HINT,
 } from "./codex.js";
 export { codexThreadSource, listCodexThreads, readCodexThread } from "./codexAppServer.js";
 export {
@@ -62,7 +54,6 @@ export {
   claudeCodeCapabilities,
   claudeCodeAuthStatus,
   claudeCodeBin,
-  CLAUDE_CODE_LOCAL_ONLY_HINT,
 } from "./claudecode.js";
 export {
   claudeCodeThreadSource,
@@ -80,14 +71,12 @@ export {
   dshAdapter,
   dshCapabilities,
   dshBin,
-  dshImage,
   dshAuthStatus,
   mapDshEvent,
   extractDshSessionRef,
   parseDshUsage,
   newDshEventMapperState,
   dshHeadlessProfileDir,
-  DSH_IMAGE_CONTRACT_HINT,
 } from "./dsh.js";
 export {
   dshThreadSource,
@@ -95,24 +84,7 @@ export {
   readDshSession,
   dshSessionsRoot,
 } from "./dshThreads.js";
-export {
-  dockerAdapter,
-  runDockerContainer,
-  runDockerWithLifecycle,
-  ensureKeepAliveContainer,
-  execDockerInContainer,
-  createDockerContainerOps,
-  killContainerProcesses,
-  mergedResourceLimits,
-  dockerBin,
-  execDocker,
-  commonRunArgs,
-} from "./docker.js";
-export {
-  localExecutionBackend,
-  dockerExecutionBackend,
-  selectBackend,
-} from "./backend.js";
+export { localExecutionBackend } from "./backend.js";
 export { runHarnessCommand } from "./harness.js";
 export { isTempDirPath } from "./tempDirs.js";
 
@@ -125,6 +97,5 @@ export function buildRegistry(): RuntimeRegistry {
   registry.register(codexAdapter);
   registry.register(claudeCodeAdapter);
   registry.register(dshAdapter);
-  registry.register(dockerAdapter);
   return registry;
 }

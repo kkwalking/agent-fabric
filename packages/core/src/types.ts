@@ -83,7 +83,6 @@ export type RuntimeKind =
   | "codex"
   | "claude-code"
   | "dsh"
-  | "docker"
   | "mock"
   | "custom";
 
@@ -117,122 +116,43 @@ export interface FilesystemPolicy {
   deniedPaths?: string[];
 }
 
-/**
- * Container lifecycle policies (spec v1 §1).
- *
- * - `ephemeral` (default): a fresh container per Run, destroyed when the
- *   Run completes, fails, is cancelled or times out.
- * - `keep-alive`: the container is retained for a short idle window after
- *   the Run finishes so a follow-up Run on the same harness/workspace can
- *   reuse it; it is destroyed automatically after `idleTimeoutMs`.
- * - `persistent`: long-lived container (daemon agents etc.). Reserved in
- *   the model — not a core implementation goal of this phase — but the
- *   lifecycle model and cleanup paths already honor it.
- *
- * The policy belongs to the **Task**, chosen once when the Task is created,
- * and applies to every Run of that Task for its whole life. It is not a
- * Runtime property (the same runtime serves Tasks with different needs) and
- * it is not a per-Run override (a later turn silently reverting to a
- * different policy is exactly the surprise this model removes).
- */
-export type RuntimeLifecycleMode = "ephemeral" | "keep-alive" | "persistent";
-
-export interface RuntimeLifecycle {
-  mode: RuntimeLifecycleMode;
-  /** Keep-alive only: destroy the container after this much idle time. */
-  idleTimeoutMs?: number;
-}
-
-/**
- * Where a Runtime actually executes (v11 hardening §4/§6).
- *
- * This is the *declared* isolation metadata — the field a policy decision
- * reads. `containerized` remains the backend switch (which carrier the
- * adapter spawns on); `executionBackend` is the answer to "is the work
- * isolated from the AgentFabric host?". They normally agree, and a runtime
- * whose record predates this field is read through `executionBackendOf()`,
- * which derives the backend from `containerized`.
- *
- * - `isolated`: the harness runs inside a container/VM boundary and never on
- *   the AgentFabric host.
- * - `host`: the harness runs as a local process on the AgentFabric host,
- *   fully supported for development, debugging and internal tests.
- */
+/** Declared runtime execution boundary, not a sandbox guarantee by itself. */
 export type RuntimeExecutionBackend = "isolated" | "host";
 
-/**
- * Runtime isolation requirement of one execution (v11 hardening §4).
- * Derived from the runtime's declared isolation metadata, never from its
- * name or kind.
- */
 export interface RuntimeIsolation {
-  /** True when the runtime executes inside an isolation boundary. */
   sandboxed: boolean;
-  /** The declared execution backend this verdict was read from. */
   executionBackend: RuntimeExecutionBackend;
-  /** True when the backend is container-backed (the adapter spawns Docker). */
-  containerized: boolean;
-  /** Image the isolated runtime runs, when configured. */
-  image?: string;
-  /** Human-readable reason, used verbatim in a refusal. */
+  status: "host" | "isolated" | "unavailable";
   reason: string;
 }
 
-/**
- * Reads a Runtime's isolation metadata. Explicit `executionBackend` wins;
- * otherwise the legacy `containerized` boolean decides, so every runtime
- * record that existed before this concept is read correctly without a
- * migration.
- */
-export function executionBackendOf(runtime: Pick<Runtime, "containerized" | "executionBackend">): RuntimeExecutionBackend {
-  if (runtime.executionBackend) return runtime.executionBackend;
-  return runtime.containerized ? "isolated" : "host";
+/** Persisted discriminator only. Never run these records through a host adapter. */
+export function isRetiredRuntime(runtime: Pick<Runtime, "kind" | "containerized">): boolean {
+  return runtime.kind === "docker" || runtime.containerized === true;
 }
 
-/**
- * The isolation verdict for a runtime (v11 hardening §4.2). A sandboxed
- * runtime must additionally be container-backed and name an image: a
- * "containerized" record without an image cannot actually start, so it is
- * not an isolation guarantee.
- */
-export function runtimeIsolation(runtime: Pick<Runtime, "name" | "containerized" | "executionBackend" | "image">): RuntimeIsolation {
-  const executionBackend = executionBackendOf(runtime);
-  const containerized = Boolean(runtime.containerized);
-  const image = runtime.image?.trim() || undefined;
-  if (executionBackend !== "isolated") {
+export function runtimeIsolation(runtime: Pick<Runtime, "name" | "kind" | "containerized" | "executionBackend">): RuntimeIsolation {
+  const retired = isRetiredRuntime(runtime);
+  const executionBackend = retired ? "isolated" : runtime.executionBackend ?? "host";
+  if (retired) {
     return {
       sandboxed: false,
       executionBackend,
-      containerized,
-      image,
-      reason: `Runtime "${runtime.name}" executes on the AgentFabric host`,
+      status: "unavailable",
+      reason: `Runtime "${runtime.name}" used retired Docker execution. Choose a supported runtime to start a new session.`,
     };
   }
-  if (!containerized) {
+  // The available execution adapters run on the host. A stored declaration
+  // of isolation alone must neither attest a boundary nor permit host execution.
+  if (executionBackend === "isolated") {
     return {
       sandboxed: false,
       executionBackend,
-      containerized,
-      image,
-      reason: `Runtime "${runtime.name}" declares isolated execution but is not backed by a container`,
+      status: "unavailable",
+      reason: `Runtime "${runtime.name}" requires isolated execution, but no supported adapter provides that boundary. Choose another runtime.`,
     };
   }
-  if (!image) {
-    return {
-      sandboxed: false,
-      executionBackend,
-      containerized,
-      image,
-      reason: `Runtime "${runtime.name}" declares isolated execution but has no container image configured`,
-    };
-  }
-  return {
-    sandboxed: true,
-    executionBackend,
-    containerized,
-    image,
-    reason: `Runtime "${runtime.name}" executes in an isolated container (${image})`,
-  };
+  return { sandboxed: false, executionBackend, status: "host", reason: `Runtime "${runtime.name}" executes on the AgentFabric host` };
 }
 
 /**
@@ -264,21 +184,12 @@ export interface RuntimeCapability {
 export interface Runtime {
   id: ID;
   name: string;
-  kind: RuntimeKind;
+  /** The retired kind is kept only for loading historical records. */
+  kind: RuntimeKind | "docker";
   description?: string;
-  /** Docker image used when the runtime is containerized. */
-  image?: string;
-  /** Command override inside the container (docker kind). */
-  command?: string[];
-  /** Working directory for local runtimes. */
   cwd?: string;
-  /** If true, the adapter runs inside a Docker container. */
-  containerized?: boolean;
-  /**
-   * Declared execution backend (v11 hardening §4). Absent on records created
-   * before the field existed; read it through `executionBackendOf()`, which
-   * derives the backend from `containerized`.
-   */
+  /** Historical discriminator, not accepted in new runtime configuration. */
+  readonly containerized?: boolean;
   executionBackend?: RuntimeExecutionBackend;
   /**
    * Credential source (v6 §2): `harness-native` runtimes authenticate with
@@ -336,10 +247,10 @@ export interface Workspace {
   id: ID;
   name: string;
   type: WorkspaceType;
-  /** Absolute path for local/volume workspaces. */
+  /** Local directory, or a historical volume location that must not be used. */
   path?: string;
-  /** Mount target inside the container. */
-  mountPath?: string;
+  /** Historical volume metadata only. */
+  readonly mountPath?: string;
   persistent: boolean;
   /**
    * Default runtime for tasks started in this workspace. The workspace is the
@@ -498,14 +409,6 @@ export interface Task {
   resourceLimits?: ResourceLimits;
   timeoutMs?: number;
   policy?: ExecutionPolicy;
-  /**
-   * Container lifecycle for **every Run of this Task**. Written once when
-   * the Task is created (see `taskLifecycle()`) and never changed: later
-   * turns — continue / retry / handoff — inherit it verbatim, so the policy
-   * a user picked cannot silently change mid-conversation. Required: the
-   * record always carries the decision, so no reader has to derive it.
-   */
-  lifecycle: RuntimeLifecycle;
   metadata?: Record<string, unknown>;
   /** Execution state projected by the board's session tracking. */
   execution?: TaskExecution;
@@ -562,9 +465,9 @@ export interface Run {
   modelName?: string;
   providerId?: ID;
   workspaceId?: ID;
-  containerId?: string;
-  /** Runtime Native State attached to this run (containerized runs). */
-  nativeStateId?: ID;
+  /** Historical execution metadata; not an executable handle. */
+  readonly containerId?: string;
+  readonly nativeStateId?: ID;
   /** The concrete instruction this Run executed (may include handoff context). */
   inputInstruction?: string;
   /**
@@ -587,12 +490,6 @@ export interface Run {
   generatedHandoffId?: ID;
   /** Runtime-native session reference used/created by this run. */
   runtimeSessionRefId?: ID;
-  /**
-   * The container lifecycle this Run executed under — copied verbatim from
-   * the Task at creation. A snapshot, not a decision: the Run never resolves
-   * it, and no reader re-derives it.
-   */
-  lifecycle: RuntimeLifecycle;
   /** Per-run execution parameters (override the task's defaults). */
   profileId?: ID;
   env?: Record<string, string>;
@@ -623,24 +520,12 @@ export interface Run {
 /* Runtime Native State (v2 §13–§14)                                   */
 /* ------------------------------------------------------------------ */
 
-/**
- * AgentFabric-managed persistent storage for a harness's *private* state
- * — the data the harness needs to resume its own native sessions
- * (native session store, internal databases, config/cache files, …).
- *
- * This is deliberately distinct from a Workspace:
- * - Workspace = the user's actual work (source code, project files).
- * - Runtime Native State = harness-internal plumbing, opaque to
- *   AgentFabric (v2: "Runtime native state is opaque").
- *
- * AgentFabric only Create / Mount / Preserve / Reattach / Delete this
- * directory; it never reads or transforms its contents.
- */
+/** Read-only metadata for retired container state; paths are never opened. */
 export interface RuntimeNativeState {
   id: ID;
   /** Runtime (harness instance) this state belongs to. */
   runtimeId: ID;
-  runtimeKind: RuntimeKind;
+  runtimeKind: Runtime["kind"];
   /** Host directory managed opaquely by AgentFabric. */
   path: string;
   /** Mount target inside the container (the harness's own state dir). */
@@ -669,7 +554,7 @@ export interface RuntimeSessionRef {
   id: ID;
   runtimeId?: ID;
   /** Runtime kind (harness type) the native session belongs to. */
-  runtimeKind: RuntimeKind;
+  runtimeKind: Runtime["kind"];
   runtimeName?: string;
   /** Harness version, when known. */
   runtimeVersion?: string;
@@ -680,14 +565,9 @@ export interface RuntimeSessionRef {
   taskId?: ID;
   runId: ID;
   workspaceId?: ID;
-  /**
-   * Runtime Native State the session depends on. Resuming reattaches
-   * this state so an ephemeral container can still restore the session
-   * (v2 §12/§15).
-   */
-  nativeStateId?: ID;
-  /** Execution backend the session was created under. */
-  executionBackend?: "local" | "docker";
+  /** Legacy container references are readable but never locally resumable. */
+  readonly nativeStateId?: ID;
+  readonly executionBackend?: "local" | "docker";
   status: "active" | "expired";
   metadata?: Record<string, unknown>;
   createdAt: string;
@@ -946,11 +826,11 @@ export interface Handoff {
   fromRunId: ID;
   fromRuntimeId?: ID;
   fromRuntimeName?: string;
-  fromRuntimeKind?: RuntimeKind;
+  fromRuntimeKind?: Runtime["kind"];
   /** Target runtime (known at creation time when the switch is explicit). */
   toRuntimeId?: ID;
   toRuntimeName?: string;
-  toRuntimeKind?: RuntimeKind;
+  toRuntimeKind?: Runtime["kind"];
   /**
    * Set when the handoff was pre-generated on explicit request (the UI
    * Handoff action): it is harness-agnostic and armed for the next turn —
@@ -1004,8 +884,6 @@ export type EventType =
   | "handoff.generated"
   | "runtime.session.resumed"
   | "runtime.session.created"
-  | "native.state.attached"
-  | "native.state.persisted"
   | "workspace.attached"
   | "workspace.saved"
   | "workspace.prepared"
@@ -1014,9 +892,6 @@ export type EventType =
   | "provisioning.prepared"
   | "provisioning.cleaned"
   | "task.recovered"
-  | "container.reused"
-  | "container.retained"
-  | "container.destroyed"
   | "log";
 
 export type LogLevel = "debug" | "info" | "warn" | "error";

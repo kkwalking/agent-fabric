@@ -1,5 +1,5 @@
 /**
- * Realistic fake harness CLIs + fake docker shim shared by the v2/v3
+ * Realistic fake harness CLIs shared by the v2/v3
  * test suites (v3 §3: fakes must model *real* harness behavior).
  *
  * The fakes implement the verified wire protocols of the real tools:
@@ -16,18 +16,6 @@
  *   error events, tokens+cost on step_finish, and a session store at
  *   $XDG_DATA_HOME/opencode/storage/session/ that `--session <id>`
  *   really reads; unknown sessions exit non-zero.
- *
- * - fake docker: parses `docker run …` argv, records it, writes the
- *   cidfile and executes the in-container command locally while
- *   emulating the bind mounts the real executor performs:
- *     /root/.pi                    → PI_CODING_AGENT_DIR=<host>/agent
- *     /root/.local/share/opencode  → XDG_DATA_HOME=<tmp>/ (symlink
- *                                    `opencode` → host dir)
- *     /workspace                   → process cwd = host workspace
- *
- * So a containerized fake run only native-resumes when the opaque
- * native state really contains the session — mount the wrong state and
- * the harness fails, just like the real CLIs.
  */
 
 import { mkdirSync, writeFileSync } from "node:fs";
@@ -49,6 +37,7 @@ if (process.env.FAKE_HARNESS_DUMP) {
   appendFileSync(process.env.FAKE_HARNESS_DUMP, JSON.stringify({
     harness: "pi",
     argv: args,
+    pid: process.pid,
     env: Object.fromEntries(Object.entries(process.env).filter(([k]) =>
       !["PATH", "HOME", "SHELL", "USER", "LOGNAME", "TMPDIR", "PWD", "OLDPWD", "SHLVL", "LANG", "TERM", "_"].includes(k) && !k.startsWith("npm_") && !k.startsWith("NPM_"))),
     modelsJson,
@@ -217,7 +206,7 @@ emit("step_finish", { part: { type: "step-finish", reason: "stop", cost: 0.0031,
  * DSH does. Credential handling mirrors the harness too: with no
  * .credentials.yaml in $DSH_HOME and no DEEPSEEK_API_KEY in the
  * environment, the run reports MISSING_CREDENTIAL and exits 1, so
- * containerized auth failures are testable offline.
+ * auth failures are testable offline.
  */
 export const FAKE_DSH_SCRIPT = `#!/usr/bin/env node
 import { mkdirSync, existsSync, readFileSync, writeFileSync, appendFileSync } from "node:fs";
@@ -306,125 +295,6 @@ emit({ type: "text", text: reply });
 emit({ type: "status", phase: "step_end", turn: resumeId ? 2 : 1, step: 1, usage: { inputTokens: 546, outputTokens: 72, totalTokens: 7274, cacheReadTokens: 6656 } });
 emit({ type: "status", phase: "turn_end", turn: resumeId ? 2 : 1, reason: { kind: "completed" } });
 emit({ type: "final", text: reply });
-`;
-
-export const FAKE_DOCKER_SCRIPT = `#!/usr/bin/env node
-import { spawn } from "node:child_process";
-import { appendFileSync, mkdtempSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
-
-const args = process.argv.slice(2);
-if (process.env.FAKE_DOCKER_LOG) appendFileSync(process.env.FAKE_DOCKER_LOG, JSON.stringify(args) + "\\n");
-
-const VALUE_FLAGS = new Set([
-  "--name", "--cidfile", "-w", "--workdir", "-e", "--env", "-v", "--volume",
-  "--cpus", "--memory", "--pids-limit", "--network", "--label", "--entrypoint", "--user", "-u",
-]);
-
-// Mount emulation: translate the bind mounts the real executor would
-// perform into the env/cwd the harness CLIs actually honor.
-function mountsToEnv(volumes) {
-  const env = {};
-  let workspaceHost;
-  for (const vol of volumes) {
-    const [host, container] = vol.split(":");
-    if (container === "/root/.pi") {
-      env.PI_CODING_AGENT_DIR = host + "/agent";
-    } else if (container === "/root/.dsh") {
-      // DSH keeps sessions, profiles and credentials under $DSH_HOME;
-      // mounting the opaque native state there is what makes native
-      // resume survive container destruction.
-      env.DSH_HOME = host;
-    } else if (container === "/root/.local/share/opencode") {
-      // XDG_DATA_HOME/<opencode> must resolve to the mounted host dir.
-      const alt = mkdtempSync(join(tmpdir(), "af-xdg-"));
-      try { symlinkSync(host, join(alt, "opencode")); } catch {}
-      env.XDG_DATA_HOME = alt;
-    } else if (container === "/workspace") {
-      workspaceHost = host;
-    } else if (container === "/root/.agentfabric/opencode.json") {
-      // The generated harness config (v4 §1) is mounted read-only; point
-      // the harness env back at the host file.
-      env.OPENCODE_CONFIG = host;
-    }
-  }
-  return { env, workspaceHost };
-}
-
-function passthrough(command, extraEnv, cidfile, cwd) {
-  const cid = "fakectr_" + Math.random().toString(36).slice(2, 10);
-  if (cidfile) { try { writeFileSync(cidfile, cid); } catch {} }
-  const child = spawn(command[0], command.slice(1), {
-    env: { ...process.env, ...extraEnv },
-    cwd,
-    stdio: ["ignore", "pipe", "pipe"],
-  });
-  // Pipe (not inherit): when this fake docker CLI is killed, its stdout
-  // pipe write-end closes and the caller sees EOF — like the real docker
-  // CLI — instead of an orphaned grandchild holding the pipe open.
-  child.stdout.on("data", (c) => process.stdout.write(c));
-  child.stderr.on("data", (c) => process.stderr.write(c));
-  child.on("error", (err) => { console.error(String(err)); process.exit(127); });
-  child.on("close", (code) => process.exit(code ?? 0));
-}
-
-const sub = args[0];
-if (sub === "run" || sub === "exec") {
-  const detached = args.includes("-d");
-  const extraEnv = {};
-  const volumes = [];
-  let cidfile;
-  let workdir;
-  let firstPositional;
-  for (let i = 1; i < args.length; i++) {
-    const a = args[i];
-    if (a === "--") { firstPositional = i + 1; break; }
-    if (a.startsWith("-")) {
-      if (VALUE_FLAGS.has(a)) {
-        const v = args[++i];
-        if (a === "-e" || a === "--env") {
-          const idx = v.indexOf("=");
-          extraEnv[v.slice(0, idx)] = v.slice(idx + 1);
-        } else if (a === "--cidfile") {
-          cidfile = v;
-        } else if (a === "-v" || a === "--volume") {
-          volumes.push(v);
-        } else if (a === "-w" || a === "--workdir") {
-          workdir = v;
-        }
-      }
-      continue;
-    }
-    firstPositional = i;
-    break;
-  }
-  // run: <image> <command…>   exec: <container> <command…>
-  const command = args.slice((firstPositional ?? args.length - 1) + 1);
-
-  // Emulated in-container process kill (v4 §23): record that the platform
-  // stopped the harness process inside the container, then succeed.
-  if (command[0] === "pkill") {
-    process.exit(0);
-  }
-
-  // Detached containers (keep-alive creation): a real daemon would start
-  // "sh -c sleep infinity" in the background; just materialize a
-  // container id and return.
-  if (detached) {
-    const cid = "fakectr_" + Math.random().toString(36).slice(2, 10);
-    if (cidfile) { try { writeFileSync(cidfile, cid); } catch {} }
-    console.log(cid);
-    process.exit(0);
-  }
-
-  const { env: mountEnv, workspaceHost } = mountsToEnv(volumes);
-  const cwd = workspaceHost && (!workdir || workdir === "/workspace") ? workspaceHost : undefined;
-  passthrough(command, { ...extraEnv, ...mountEnv }, cidfile, cwd);
-} else if (sub === "inspect") {
-  console.log("true");
-}
-// ps / rm / start: succeed silently.
 `;
 
 /* ------------------------------------------------------------------ */

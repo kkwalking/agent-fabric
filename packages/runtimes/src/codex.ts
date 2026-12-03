@@ -25,7 +25,7 @@ import { runHarnessCommand } from "./harness.js";
  *   be Codex-harness config, never the AgentFabric Provider → Model
  *   chain.
  * - **Local execution only** (v6 §13): the whole point is reusing the
- *   logged-in CLI on this machine; containerized runs are refused.
+ *   logged-in CLI on this machine.
  *
  * Protocol verified against codex-cli 0.153.x (`codex exec --json`,
  * one JSON object per stdout line):
@@ -63,10 +63,6 @@ export const codexCapabilities: Partial<RuntimeCapability> = {
   supportsWorkspace: true,
   supportsInteractiveExecution: false,
 };
-
-export const CODEX_LOCAL_ONLY_HINT =
-  "Codex Local runs on your machine on purpose — it reuses the Codex CLI's own ChatGPT login and subscription, " +
-  "which cannot be carried into a container. Containerized Codex is out of scope for this phase (v6 §13).";
 
 /* ------------------------------------------------------------------ */
 /* Event mapping (v6 §5)                                               */
@@ -492,10 +488,6 @@ export const codexAdapter: AgentRuntimeAdapter = {
   // claiming structure it does not have.
 
   async run(ctx: RuntimeContext): Promise<RuntimeResult> {
-    if (ctx.runtime.containerized) {
-      await ctx.emit("runtime.error", { error: CODEX_LOCAL_ONLY_HINT, backend: "docker", source: "codex" }, { level: "error" });
-      return { error: `Containerized Codex refused to start: ${CODEX_LOCAL_ONLY_HINT}` };
-    }
     // Fail fast with an actionable message when the harness's own login is
     // missing (v6 §2) — better than a confusing harness-internal error.
     const auth = await codexAuthStatus();
@@ -542,7 +534,6 @@ export const codexAdapter: AgentRuntimeAdapter = {
 
   describe() {
     return {
-      needsDocker: false,
       needsModel: false,
       cli: codexBin(),
       credentialSource: "harness-native",

@@ -1,4 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
+import { runtimeIsolation, type Runtime } from "../../../core/src/types";
+import { isSelectableRuntime } from "../harness";
 import { get, post, subscribeSSE, fmtCostShort, fmtDuration, fmtTime, fmtTokens, ApiError } from "../api";
 import { ErrorBox, Icon, Modal, StatusBadge, useAsync, AppLink } from "../components";
 import { AcpChat } from "../components/AcpChat";
@@ -138,10 +140,10 @@ export function TaskThreadView({ taskId }: { taskId: string }) {
   const handoffCancelRef = useRef<() => void>(() => {});
   /** In-flight pre-generation request, so the banner Cancel can abort it. */
   const handoffAbortRef = useRef<AbortController | null>(null);
-  const runtimeCatalog = useAsync<any[]>(() => get("/api/runtimes"), [taskId]);
+  const runtimeCatalog = useAsync<Runtime[]>(() => get("/api/runtimes"), [taskId]);
   // The server's decision on which runtimes may execute a task — the pool
   // the "Continue with X" escape hatches draw from.
-  const usableRuntimes = useAsync<any[]>(() => get("/api/runtimes?usableInTask=true"), [taskId]);
+  const usableRuntimes = useAsync<Runtime[]>(() => get("/api/runtimes?usableInTask=true"), [taskId]);
   const providers = useAsync<any[]>(() => get("/api/providers"), []);
   const providerList = providers.data ?? [];
 
@@ -355,12 +357,13 @@ export function TaskThreadView({ taskId }: { taskId: string }) {
   // Cross-harness escape hatches offered when the current harness cannot
   // continue (v6 §10, v7 §14): drawn from the runtime list the server
   // serves as usable for tasks. Each turn filters out its own harness kind.
-  const switchTargets = (usableRuntimes.data ?? [])
-    .map((r: any) => ({ id: r.id, name: r.name, kind: r.kind }));
+  const switchTargets = (usableRuntimes.data ?? []).filter(isSelectableRuntime);
   // runtimeId → kind lookup so each turn can exclude its own harness.
   const runtimeKinds = Object.fromEntries(
-    (runtimeCatalog.data ?? []).map((r: any) => [r.id, r.kind as string])
+    (runtimeCatalog.data ?? []).map((r) => [r.id, r.kind])
   );
+  const lastRuntime = runtimeCatalog.data?.find((r) => r.id === lastTurn?.run.runtimeId);
+  const lastRuntimeUnavailable = lastRuntime && runtimeIsolation(lastRuntime).status === "unavailable";
   const lastModelLabel = modelLabel(providerList, lastTurn?.run ?? {});
 
   // Confirmed handoff: generate the context summary as a standalone action —
@@ -438,6 +441,7 @@ export function TaskThreadView({ taskId }: { taskId: string }) {
                     <span className="thread-menu-key">{t("thread.runtimeLabel")}</span>
                     <span className="thread-menu-value">
                       <Icon name="box" size={13} /> {lastTurn?.run.runtimeName ?? "—"}
+                      {lastRuntimeUnavailable && ` · ${t("resources.isolation.unavailable")}`}
                     </span>
                   </div>
                   <div className="thread-menu-row">
@@ -1291,10 +1295,8 @@ function Composer({
   handoffState?: "generating" | "ready";
 }) {
   const t = useT();
-  // The composer's runtime list is served, not derived: `?usableInTask=true`
-  // returns the enabled runtimes the product allows to execute a task.
-  // Submit and continue enforce the same rule server-side.
-  const runtimes = useAsync<any[]>(() => get("/api/runtimes?usableInTask=true"), []);
+  // The server also enforces runtime eligibility when continuing a task.
+  const runtimes = useAsync<Runtime[]>(() => get("/api/runtimes?usableInTask=true"), []);
   const models = useAsync<any[]>(() => get("/api/models"), []);
   const providers = useAsync<any[]>(() => get("/api/providers"), []);
   // AGENT_UI_HIDDEN: composer 里的 Agent 选择器已注释。这个请求与 profileId
@@ -1338,8 +1340,9 @@ function Composer({
   /** Send was gated: a handoff must be generated explicitly before this message. */
   const [handoffGate, setHandoffGate] = useState(false);
 
-  const runtimeList = runtimes.data ?? [];
-  const inSelectable = (id?: string) => Boolean(id && runtimeList.some((r: any) => r.id === id));
+  const runtimeList = (runtimes.data ?? []).filter(isSelectableRuntime);
+  const inSelectable = (id?: string) => Boolean(id && runtimeList.some((r) => r.id === id));
+  const explicitRuntimeId = runtimeTouched && inSelectable(runtimeChoice) ? runtimeChoice : undefined;
   const modelList = models.data ?? [];
   const providerList = providers.data ?? [];
   const profile = (profiles.data ?? []).find((p: any) => p.id === profileId);
@@ -1353,23 +1356,26 @@ function Composer({
   // previousRunStatus refreshes it when that run finishes (its native
   // session ref only exists once the run is done); handoffState re-runs it
   // when a handoff is armed or consumed.
-  const options = useAsync<any>(
-    () => get(`/api/tasks/${taskId}/continue-options${runtimeTouched && runtimeChoice ? `?runtimeId=${runtimeChoice}` : ""}`),
-    [taskId, runtimeTouched, runtimeChoice, previousRuntimeId, previousRunStatus, handoffState]
+  const options = useAsync<{ targetRuntime?: { id: string }; runtimeSelectionRequired?: boolean }>(
+    () => get(`/api/tasks/${taskId}/continue-options${explicitRuntimeId ? `?runtimeId=${encodeURIComponent(explicitRuntimeId)}` : ""}`),
+    [taskId, explicitRuntimeId, previousRuntimeId, previousRunStatus, handoffState]
   );
 
-  // Visible defaults — the submitted ids are always the concrete values on
-  // screen: same-runtime continue when possible (and only ever a runtime
-  // that may execute tasks), else the first usable runtime; last used
-  // model, else first model of the first provider.
-  const effectiveRuntimeId = runtimeTouched
-    ? runtimeChoice
-    : inSelectable(options.data?.targetRuntime?.id)
-      ? options.data.targetRuntime.id
-      : inSelectable(previousRuntimeId)
-        ? previousRuntimeId
-        : runtimeList[0]?.id ?? "";
-  const effectiveRuntime = runtimeList.find((r: any) => r.id === effectiveRuntimeId);
+  const targetRuntimeId = options.data?.targetRuntime?.id;
+  const runtimeSelectionRequired = Boolean(
+    options.data?.runtimeSelectionRequired ||
+    (previousRuntimeId && !inSelectable(previousRuntimeId)) ||
+    (targetRuntimeId && !inSelectable(targetRuntimeId)) ||
+    (runtimeTouched && !explicitRuntimeId)
+  );
+  // Only an explicit user choice can replace an unavailable runtime, even
+  // with an armed handoff. Wait for the initial preview before defaulting.
+  const effectiveRuntime = runtimeList.find((r) => r.id === explicitRuntimeId) ?? (
+    options.data && !options.error && !runtimeSelectionRequired
+      ? runtimeList.find((r) => r.id === (targetRuntimeId ?? previousRuntimeId)) ?? runtimeList[0]
+      : undefined
+  );
+  const effectiveRuntimeId = effectiveRuntime?.id ?? "";
   // Harness-native targets (v6 §3, v7 §3) run on their own account/model
   // — the AgentFabric model selector does not apply.
   const harnessNativeTarget =
@@ -1388,7 +1394,7 @@ function Composer({
   // confirms, or cancels one — it only re-aims the next submit. Whether that
   // submit resumes or continues from an armed handoff is decided server-side.
   const selectRuntime = (nextId: string) => {
-    if (!nextId || nextId === effectiveRuntimeId) return;
+    if (!inSelectable(nextId) || nextId === effectiveRuntimeId) return;
     setRuntimeChoice(nextId);
     setRuntimeTouched(true);
   };
@@ -1411,7 +1417,7 @@ function Composer({
   const postContinue = (allowDegraded: boolean) =>
     post(`/api/tasks/${taskId}/continue`, {
       prompt: prompt.trim(),
-      runtimeId: effectiveRuntimeId || undefined,
+      runtimeId: effectiveRuntimeId,
       // Harness-native targets never bind an AgentFabric model (v6 §3).
       modelId: harnessNativeTarget ? undefined : effectiveModelId || undefined,
       profileId: profileId || undefined,
@@ -1420,7 +1426,7 @@ function Composer({
     });
 
   const submit = async (allowDegraded = false) => {
-    if (!prompt.trim() || busy) return;
+    if (!prompt.trim() || busy || live || !effectiveRuntime) return;
     setBusy(true);
     setError(null);
     try {
@@ -1451,6 +1457,7 @@ function Composer({
   /** Explicit gate confirmed: generate the handoff, then send the message. */
   const generateThenSubmit = async () => {
     setHandoffGate(false);
+    if (busy || live || !effectiveRuntime) return;
     setBusy(true);
     setError(null);
     try {
@@ -1474,7 +1481,13 @@ function Composer({
 
   return (
     <div className="thread-composer-wrap">
-      <ErrorBox message={error} />
+      <ErrorBox message={error ?? runtimes.error ?? (!explicitRuntimeId ? options.error : null)} />
+      {!runtimes.loading && !runtimes.error && runtimeList.length === 0 && (
+        <div className="board-hint warn">{t("newtask.missingRuntime")}</div>
+      )}
+      {!effectiveRuntime && runtimeSelectionRequired && runtimeList.length > 0 && (
+        <div className="board-hint warn">{t("thread.chooseAnotherRuntime")}</div>
+      )}
       {handoffGate && (
         <HandoffConfirmModal
           thenSubmit
@@ -1525,8 +1538,10 @@ function Composer({
             value={effectiveRuntimeId}
             onChange={(e) => selectRuntime(e.target.value)}
             title={t("thread.runtimeTitle")}
+            disabled={runtimeList.length === 0}
           >
-            {runtimeList.map((r: any) => (
+            {!effectiveRuntimeId && <option value="" disabled>{t("resources.select")}</option>}
+            {runtimeList.map((r) => (
               <option key={r.id} value={r.id}>{r.name} ({r.kind})</option>
             ))}
           </select>
@@ -1562,7 +1577,7 @@ function Composer({
               <Icon name="stop" size={11} /> {t("thread.stop")}
             </button>
           )}
-          <button className="send" title={t("thread.sendTitle")} disabled={busy || live || !prompt.trim()} onClick={() => submit()}>
+          <button className="send" title={t("thread.sendTitle")} disabled={busy || live || !prompt.trim() || !effectiveRuntime} onClick={() => submit()}>
             {busy ? <span className="spinner" /> : <Icon name="arrowUp" size={16} />}
           </button>
         </div>

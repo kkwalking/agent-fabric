@@ -339,7 +339,7 @@ if (!app.requestSingleInstanceLock()) {
     buildMenu();
     return boot();
   });
-  // Quitting must go through the server's own teardown (kill harness/git/docker
+  // Quitting must go through the server's own teardown (kill harness/git
   // clients, remove their containers). Electron would otherwise exit on the
   // spot, leaving that work orphaned — which is exactly what `shutdown()` exists
   // to prevent. Synchronous on purpose: it has to finish before the process ends.

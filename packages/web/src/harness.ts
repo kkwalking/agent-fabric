@@ -1,3 +1,9 @@
+import { runtimeIsolation, type Runtime } from "../../core/src/types";
+
+export function isSelectableRuntime(runtime: Runtime): boolean {
+  return runtime.enabled && runtime.usableInTask && runtimeIsolation(runtime).status !== "unavailable";
+}
+
 /**
  * Local harness thread discovery (v6 §6/§11, v7 §9/§11) — the harnesses
  * that expose existing local work, shared by the Sessions page and the

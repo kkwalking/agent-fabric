@@ -1,4 +1,5 @@
 import { ReactNode, useEffect, useRef, useState } from "react";
+import { isRetiredRuntime, runtimeIsolation, type Runtime } from "../../../core/src/types";
 import { del, get, post, shortId } from "../api";
 import { StatusBadge, useAsync, ErrorBox, Field, Modal } from "../components";
 import { AddRuntimeDialog } from "../components/AddRuntimeDialog";
@@ -8,7 +9,7 @@ import type { MessageKey, Translate } from "../i18n";
 interface Column {
   key: string;
   label: MessageKey;
-  render?: (row: any) => ReactNode;
+  render?: (row: any, t: Translate) => ReactNode;
 }
 
 interface CreateField {
@@ -56,6 +57,14 @@ function fmtSaved(iso?: string): string {
   return new Date(at).toLocaleString(undefined, { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" });
 }
 
+function runtimeIsolationLabel(runtime: Runtime, t: Translate) {
+  const { status } = runtimeIsolation(runtime);
+  if (status === "unavailable" && !isRetiredRuntime(runtime) && runtime.executionBackend === "isolated") {
+    return `${t("resources.isolation.isolated")} · ${t("resources.isolation.unavailable")}`;
+  }
+  return t(`resources.isolation.${status}`);
+}
+
 const configs: Record<string, Config> = {
   runtimes: {
     title: "resources.kind.runtimes",
@@ -65,27 +74,19 @@ const configs: Record<string, Config> = {
       { key: "id", label: "resources.col.id", render: (r) => <Id value={r.id} /> },
       { key: "name", label: "resources.col.name", render: (r) => <span className="nw">{r.name}</span> },
       { key: "kind", label: "resources.col.kind" },
-      { key: "enabled", label: "resources.col.enabled", render: (r) => <StatusBadge status={r.enabled ? "running" : "cancelled"} /> },
       {
-        // The column states whether the runtime runs in a container, so an
-        // operator can see the execution backend without opening the record.
-        key: "executionBackend",
-        label: "resources.col.isolation",
-        render: (r) => (r.executionBackend ?? (r.containerized ? "isolated" : "host")),
+        key: "enabled",
+        label: "resources.col.enabled",
+        render: (r) => runtimeIsolation(r).status === "unavailable" ? "—" : <StatusBadge status={r.enabled ? "running" : "cancelled"} />,
       },
+      { key: "executionBackend", label: "resources.col.isolation", render: runtimeIsolationLabel },
     ],
-    createFields: [
-      { key: "name", label: "resources.f.name", required: true },
-      { key: "kind", label: "resources.f.kind", type: "select", options: ["opencode", "pi", "codex", "claude-code", "dsh", "docker", "mock", "custom"] },
-      { key: "executionBackend", label: "resources.f.executionBackend", type: "select", options: ["isolated", "host"] },
-      { key: "containerized", label: "resources.f.containerized", type: "select", options: ["true", "false"] },
-      { key: "image", label: "resources.f.image", placeholder: "node:22-alpine" },
-      { key: "command", label: "resources.f.command", placeholder: "sh -c echo hello" },
-      { key: "description", label: "resources.f.description" },
-    ],
-    rowActions: (row, reload, t) => (
+    createFields: [],
+    rowActions: (row, reload, t) => !isRetiredRuntime(row) && (
       <>
-        <button className="small" onClick={() => toggleRuntime(row, reload)}>{t(row.enabled ? "resources.a.disable" : "resources.a.enable")}</button>
+        {runtimeIsolation(row).status !== "unavailable" && (
+          <button className="small" onClick={() => toggleRuntime(row, reload)}>{t(row.enabled ? "resources.a.disable" : "resources.a.enable")}</button>
+        )}
         <button className="small danger" onClick={() => removeItem({ path: "/api/runtimes", id: row.id, name: row.name, reload, onError: reportActionError })}>{t("resources.a.delete")}</button>
       </>
     ),
@@ -99,11 +100,9 @@ const configs: Record<string, Config> = {
           <dt>{t("resources.col.description")}</dt><dd>{r.description ?? "—"}</dd>
           <dt>{t("resources.detail.credentials")}</dt>
           <dd>{r.credentialSource === "harness-native" ? t("resources.detail.harnessNative") : "AgentFabric"}</dd>
-          <dt>{t("resources.col.enabled")}</dt><dd>{r.enabled ? t("resources.yes") : t("resources.no")}</dd>
-          <dt>{t("resources.f.executionBackend")}</dt><dd>{r.executionBackend ?? (r.containerized ? "isolated" : "host")}</dd>
-          <dt>{t("resources.f.containerized")}</dt><dd>{String(Boolean(r.containerized))}</dd>
-          <dt>{t("resources.f.image")}</dt><dd>{r.image ?? "—"}</dd>
-          <dt>{t("resources.detail.command")}</dt><dd>{Array.isArray(r.command) && r.command.length > 0 ? r.command.join(" ") : "—"}</dd>
+          <dt>{t("resources.col.enabled")}</dt><dd>{runtimeIsolation(r).status === "unavailable" ? "—" : t(r.enabled ? "resources.yes" : "resources.no")}</dd>
+          <dt>{t("resources.col.isolation")}</dt>
+          <dd>{runtimeIsolationLabel(r, t)}{isRetiredRuntime(r) && ` · ${t("resources.isolation.retired")}`}</dd>
           <dt>{t("resources.detail.cwd")}</dt><dd>{r.cwd ?? "—"}</dd>
           <dt>{t("resources.detail.defaultModel")}</dt><dd>{r.defaultModelId ?? "—"}</dd>
           <dt>{t("resources.detail.contextWindow")}</dt><dd>{r.contextWindow ?? "—"}</dd>
@@ -111,12 +110,14 @@ const configs: Record<string, Config> = {
           <dt>{t("resources.detail.created")}</dt><dd>{fmtSaved(r.createdAt)}</dd>
           <dt>{t("resources.detail.updated")}</dt><dd>{fmtSaved(r.updatedAt)}</dd>
         </dl>
-        <div className="row">
+        {!isRetiredRuntime(r) && <div className="row">
           <span className="right">
-            <button className="small" onClick={() => toggleRuntime(r, reload)}>{r.enabled ? t("resources.a.disable") : t("resources.a.enable")}</button>
+            {runtimeIsolation(r).status !== "unavailable" && (
+              <button className="small" onClick={() => toggleRuntime(r, reload)}>{t(r.enabled ? "resources.a.disable" : "resources.a.enable")}</button>
+            )}
             <button className="small danger" onClick={() => { removeItem({ path: "/api/runtimes", id: r.id, name: r.name, reload, onError: reportActionError }); close(); }}>{t("resources.a.delete")}</button>
           </span>
-        </div>
+        </div>}
       </>
     ),
   },
@@ -215,33 +216,32 @@ async function toggleRuntime(row: any, reload: () => void) {
  */
 function HarnessStatusCard() {
   const t = useT();
-  const runtimes = useAsync<any[]>(() => get("/api/runtimes"), []);
-  const kinds = [...new Set(
-    (runtimes.data ?? [])
-      .filter((r) => r.enabled && ["claude-code", "codex"].includes(r.kind))
-      .map((r) => r.kind)
-  )];
+  const runtimes = useAsync<Runtime[]>(() => get("/api/runtimes"), []);
+  const active = (runtimes.data ?? []).filter((r) => r.enabled && runtimeIsolation(r).status !== "unavailable");
+  const harnesses = ["claude-code", "codex"].flatMap((kind) => {
+    const runtime = active.find((r) => r.kind === kind);
+    return runtime ? [runtime] : [];
+  });
   return (
     <div className="card">
       <h2>{t("resources.harness.title")}</h2>
       <p className="sub">{t("resources.harness.desc")}</p>
-      {kinds.length === 0 ? (
+      {harnesses.length === 0 ? (
         <div className="muted">{t("resources.harness.none")}</div>
       ) : (
-        kinds.map((kind) => <HarnessStatusRow key={kind} kind={kind} runtimes={runtimes.data ?? []} />)
+        harnesses.map((runtime) => <HarnessStatusRow key={runtime.kind} runtime={runtime} />)
       )}
     </div>
   );
 }
 
-function HarnessStatusRow({ kind, runtimes }: { kind: string; runtimes: any[] }) {
+function HarnessStatusRow({ runtime }: { runtime: Runtime }) {
   const t = useT();
-  const auth = useAsync<any>(() => get(`/api/harness/${kind}/auth-status`), [kind]);
-  const runtime = runtimes.find((r) => r.kind === kind && r.enabled);
+  const auth = useAsync<any>(() => get(`/api/harness/${runtime.kind}/auth-status`), [runtime.kind]);
   const status = auth.data;
   return (
     <div style={{ marginBottom: 12 }}>
-      <strong>{runtime?.name ?? kind}</strong>
+      <strong>{runtime.name}</strong>
       <div className="table-wrap">
       <table>
         <thead>
@@ -256,7 +256,7 @@ function HarnessStatusRow({ kind, runtimes }: { kind: string; runtimes: any[] })
             <td>{status ? (status.installed ? "✓" : "✗") : "…"}</td>
             <td>{status ? (status.loggedIn ? "✓" : "✗") : "…"}</td>
             <td>{t("resources.detail.harnessNative")}</td>
-            <td>{runtime?.containerized ? "docker" : "local"}</td>
+            <td>{runtimeIsolationLabel(runtime, t)}</td>
             <td className="muted">
               {status?.detail ?? (auth.error ? auth.error : t("resources.harness.checking"))}
               {status?.version ? ` · ${status.version}` : ""}
@@ -319,23 +319,7 @@ export function ResourceView({ kind }: { kind: string }) {
     setSaving(true);
     setSaveError(null);
     try {
-      const body: Record<string, unknown> = { ...form };
-      if (cfg.path === "/api/runtimes") {
-        if (body.command) body.command = String(body.command).split(" ");
-        // The form carries strings; every boolean-typed field must be
-        // coerced, not just the one someone remembered: the server stores
-        // what it is given, and the string "false" is truthy — a runtime
-        // would claim containerized isolation it does not have. Unset ("")
-        // is dropped so the server's kind default applies.
-        for (const key of ["usableInTask", "containerized"]) {
-          if (body[key] === "true" || body[key] === "false") {
-            body[key] = body[key] === "true";
-          } else {
-            delete body[key];
-          }
-        }
-      }
-      await post(cfg.path, body);
+      await post(cfg.path, form);
       setForm({});
       setShowCreate(false);
       reload();
@@ -421,7 +405,7 @@ export function ResourceView({ kind }: { kind: string }) {
                     title={cfg.detail ? t("resources.details") : undefined}
                     onClick={cfg.detail ? () => setDetailId(row.id) : undefined}
                   >
-                    {cfg.columns.map((c) => <td key={c.key}>{c.render ? c.render(row) : String(row[c.key] ?? "")}</td>)}
+                    {cfg.columns.map((c) => <td key={c.key}>{c.render ? c.render(row, t) : String(row[c.key] ?? "")}</td>)}
                     <td className="actions" onClick={(e) => e.stopPropagation()}>{cfg.rowActions?.(row, reload, t)}</td>
                   </tr>
                 ))}

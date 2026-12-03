@@ -20,7 +20,6 @@
  *   per-turn runs, session ref, handoff toward another harness.
  * - §13/§14: quota exhaustion is classified (`errorKind: "usage-limit"`)
  *   as a switch-harness scenario; other harnesses → Claude Code handoff.
- * - §18: containerized Claude Code is refused.
  * - §20: acceptance scenarios A–D.
  */
 import { test, after } from "node:test";
@@ -235,7 +234,7 @@ test("scenario C: claude quota exhaustion is usage-limit, then hands off to Pi (
 });
 
 /* ------------------------------------------------------------------ */
-/* §2 / §18 guards                                                     */
+/* §2 auth guard                                                     */
 /* ------------------------------------------------------------------ */
 
 test("missing claude login fails fast with the fix, not a harness error (v7 §2)", async () => {
@@ -249,24 +248,6 @@ test("missing claude login fails fast with the fix, not a harness error (v7 §2)
     const finished = await waitForRun(h.runService, run.id);
     assert.equal(finished.status, "failed");
     assert.match(finished.error ?? "", /claude login/);
-  } finally {
-    if (h) await quiesce(h);
-    restore();
-  }
-});
-
-test("containerized claude code is refused — local execution only (v7 §18)", async () => {
-  const fx = makeFixtures();
-  const restore = useBins(fx);
-  let h: Harness | undefined;
-  try {
-    h = await freshHarness();
-    const claude = runtimeOf(h, "claude-code");
-    await h.runtimes.update(claude.id, { containerized: true });
-    const { run } = await h.runService.submit({ prompt: "try docker", runtimeId: claude.id });
-    const finished = await waitForRun(h.runService, run.id);
-    assert.equal(finished.status, "failed");
-    assert.match(finished.error ?? "", /Containerized Claude Code refused/i);
   } finally {
     if (h) await quiesce(h);
     restore();

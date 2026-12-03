@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react";
+import { runtimeIsolation } from "../../../core/src/types";
 import { get, post, fmtRelative, shortId } from "../api";
 import { ErrorBox, Icon, StatusBadge, useAsync, usePolling } from "../components";
 import { statusLabel, phaseLabel } from "../i18n";
@@ -45,6 +46,7 @@ export function TaskLifecycleView({ taskId }: { taskId: string }) {
   const d = detail.data;
   const execution = d.task.execution ?? {};
   const failure = execution.failure;
+  const runtimeUnavailable = d.runtime && runtimeIsolation(d.runtime).status === "unavailable";
 
   const act = async (action: string, label: string) => {
     setBusy(label);
@@ -81,16 +83,16 @@ export function TaskLifecycleView({ taskId }: { taskId: string }) {
         <div className="card fail-box">
           <div className="fail-title">{t("lifecycle.failStage", { stage: failure.stage })}</div>
           <div className="fail-reason">[{failure.code}] {failure.message}</div>
-          <div className="fail-actions">
-            {d.retry.agent && (
+          {d.retry.agent && !runtimeUnavailable && (
+            <div className="fail-actions">
               <button className="small primary" disabled={busy !== null} onClick={() => act("retry-run", "agent")}>
                 {t("lifecycle.retryAgent")}
               </button>
-            )}
-            <span className="muted" style={{ marginLeft: 8 }}>
-              {t("lifecycle.retryHintAgent")}
-            </span>
-          </div>
+              <span className="muted" style={{ marginLeft: 8 }}>
+                {t("lifecycle.retryHintAgent")}
+              </span>
+            </div>
+          )}
         </div>
       )}
 
@@ -106,7 +108,10 @@ export function TaskLifecycleView({ taskId }: { taskId: string }) {
           <dt>{t("lifecycle.field.workspacePath")}</dt>
           <dd className="muted">{d.workspace?.path ?? "-"}</dd>
           <dt>{t("lifecycle.field.runtime")}</dt>
-          <dd>{d.runtime ? `${d.runtime.name} (${d.runtime.kind})` : "-"}</dd>
+          <dd>
+            {d.runtime ? `${d.runtime.name} (${d.runtime.kind})` : "-"}
+            {runtimeUnavailable && ` · ${t("resources.isolation.unavailable")}`}
+          </dd>
           <dt>{t("lifecycle.field.phase")}</dt>
           <dd>{phaseLabel(t, d.phase)}</dd>
           <dt>{t("lifecycle.field.agent")}</dt>

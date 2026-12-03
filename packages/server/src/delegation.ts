@@ -1,7 +1,7 @@
 import { createHash, timingSafeEqual } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
-import { DomainError, type Run, type RunService, type RuntimeService, type TaskService, type WorkspaceService } from "@agentfabric/core";
+import { DomainError, runtimeIsolation, type Run, type RunService, type RuntimeService, type TaskService, type WorkspaceService } from "@agentfabric/core";
 
 const kinds = ["codex", "claude-code", "pi"] as const;
 const active = new Set(["pending", "starting", "running"]);
@@ -14,7 +14,7 @@ export type Services = {
   tasks: Pick<TaskService, "get" | "getLive">;
   runs: Pick<RunService, "get" | "submit" | "cancel" | "events">;
   runtimes: Pick<RuntimeService, "get">;
-  workspaces: Pick<WorkspaceService, "get">;
+  workspaces: Pick<WorkspaceService, "get" | "requireUsable">;
 };
 
 export async function loadDelegation(dataDir: string): Promise<Delegation | undefined> {
@@ -100,7 +100,12 @@ export function delegationToolsFor(config: Delegation, { tasks, runs, runtimes, 
   async function submit(args: Record<string, string>): Promise<Run> {
     const { workspaceId, runtimeId, requestId, goal } = args;
     if (!workspace(workspaceId)) throw new ToolError("workspace-not-allowed", "Select an authorized workspace from list_workspaces.");
-    if (!runtime(runtimeId)) throw new ToolError("runtime-not-allowed", "Select an available runtime from list_workspaces.");
+    workspaces.requireUsable(workspaceId);
+    const selected = runtime(runtimeId);
+    if (!selected) throw new ToolError("runtime-not-allowed", "Select an available runtime from list_workspaces.");
+    if (runtimeIsolation(selected).status === "unavailable") {
+      throw new ToolError("runtime-unavailable", "Select an available runtime from list_workspaces.");
+    }
     const key = digest(requestId);
     const taskId = `task_mcp_${key}`;
     const runId = `run_mcp_${key}`;
@@ -146,11 +151,11 @@ export function delegationToolsFor(config: Delegation, { tasks, runs, runtimes, 
         return toolResult({
           workspaces: config.workspaceIds.flatMap((id) => {
             const ws = workspace(id);
-            return ws ? [{ id, name: ws.name }] : [];
+            return ws?.type === "local" ? [{ id, name: ws.name }] : [];
           }),
           runtimes: config.runtimeIds.flatMap((id) => {
             const r = runtime(id);
-            return r ? [{ id, name: r.name, kind: r.kind }] : [];
+            return r && runtimeIsolation(r).status !== "unavailable" ? [{ id, name: r.name, kind: r.kind }] : [];
           }),
         });
       }

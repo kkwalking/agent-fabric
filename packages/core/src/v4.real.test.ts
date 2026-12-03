@@ -1,14 +1,13 @@
 /**
  * REAL closed-loop E2E for v4 (v4.md §26–§30, acceptance §33): every
  * configuration created through AgentFabric must actually take effect in
- * real pi / OpenCode executions — local and Docker — with credentials
+ * real host Pi and OpenCode executions with credentials
  * coming exclusively from AgentFabric Provider records (no manual harness
  * auth, no runtime-env credential bypasses).
  *
  * Gated like v3.real:
  *   AGENTFABRIC_REAL_INTEGRATION=1   — master switch
  *   pi / opencode on PATH            — local harness tests
- *   docker daemon reachable          — containerized tests
  *   DeepSeek key (AGENTFABRIC_REAL_DEEPSEEK_KEY / DEEPSEEK_API_KEY or the
  *   local opencode auth.json)        — real model calls (cheap provider)
  */
@@ -18,7 +17,6 @@ import { execFile } from "node:child_process";
 import { existsSync, mkdtempSync, readFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
-import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { Store } from "./store.js";
 import { EventBus } from "./eventbus.js";
@@ -34,7 +32,6 @@ import {
 } from "./services.js";
 import { opencodeAdapter } from "../../runtimes/src/opencode.js";
 import { piAdapter } from "../../runtimes/src/pi.js";
-import { dockerAdapter } from "../../runtimes/src/docker.js";
 import type { Run } from "./types.js";
 
 const exec = promisify(execFile);
@@ -45,15 +42,6 @@ const enabled = process.env.AGENTFABRIC_REAL_INTEGRATION === "1";
 async function binaryWorks(bin: string, args = ["--version"]): Promise<boolean> {
   try {
     await exec(bin, args, { timeout: 30_000 });
-    return true;
-  } catch {
-    return false;
-  }
-}
-
-async function dockerReady(): Promise<boolean> {
-  try {
-    await exec("docker", ["info", "--format", "{{.ServerVersion}}"], { timeout: 30_000 });
     return true;
   } catch {
     return false;
@@ -75,31 +63,7 @@ function deepseekKey(): string | undefined {
 
 const piOk = enabled && (await binaryWorks("pi"));
 const opencodeOk = enabled && (await binaryWorks("opencode"));
-const dockerOk = enabled && (await dockerReady());
 const key = enabled ? deepseekKey() : undefined;
-
-/**
- * opencode runtime image: prebuilt via env, or built from the reference
- * Dockerfile. The official image alone is not enough — it ships neither
- * python3 nor curl, so the contract image derives from it.
- */
-async function ensureOpenCodeImage(): Promise<string | undefined> {
-  if (process.env.AGENTFABRIC_OPENCODE_IMAGE) return process.env.AGENTFABRIC_OPENCODE_IMAGE;
-  if (!dockerOk) return undefined;
-  const repoRoot = fileURLToPath(new URL("../../..", import.meta.url));
-  const tag = "agentfabric-opencode-itest:latest";
-  try {
-    await exec(
-      "docker",
-      ["build", "-t", tag, "-f", join(repoRoot, "docker", "opencode.Dockerfile"), join(repoRoot, "docker")],
-      { timeout: 10 * 60_000 }
-    );
-    return tag;
-  } catch {
-    return undefined;
-  }
-}
-const opencodeImage = enabled && dockerOk ? await ensureOpenCodeImage() : undefined;
 
 function gate(ready: boolean, missing: string): string | false {
   if (ready) return false;
@@ -124,13 +88,7 @@ async function realHarness(): Promise<RealHarness> {
   const registry = new RuntimeRegistry();
   registry.register(piAdapter);
   registry.register(opencodeAdapter);
-  registry.register(dockerAdapter);
-  const runService = new RunService(store, bus, registry, {
-    destroy: async (id) => {
-      await exec("docker", ["rm", "-f", id], { timeout: 60_000 }).catch(() => {});
-    },
-    listKeepAlive: async () => [],
-  });
+  const runService = new RunService(store, bus, registry);
   return {
     store,
     runService,
@@ -275,47 +233,6 @@ test(
 );
 
 /* ------------------------------------------------------------------ */
-/* §27: custom provider inside a real Docker container                  */
-/* ------------------------------------------------------------------ */
-
-test(
-  "REAL v4 §27: containerized opencode uses the injected provider config",
-  { skip: gate(dockerOk && opencodeOk && Boolean(key) && Boolean(opencodeImage), "docker daemon + opencode runtime image + DeepSeek key") },
-  async () => {
-    const h = await realHarness();
-    const provider = await h.providers.create({
-      name: "AF Real Docker",
-      type: "openai-compatible",
-      baseUrl: "https://api.deepseek.com/v1",
-      apiKey: key!,
-    });
-    const model = await h.models.create({ providerId: provider.id, name: "deepseek-chat" });
-    const ws = await h.workspaces.create({ name: "v4-real-ocd", type: "local", path: mkdtempSync(join(tmpdir(), "af-v4-rocd-")) });
-    const runtime = await h.runtimes.create({
-      name: "v4-real-oc-docker",
-      kind: "opencode",
-      containerized: true,
-      image: opencodeImage!, // built from docker/opencode.Dockerfile
-    });
-
-    const { run } = await h.runService.submit({
-      prompt: "First run the shell command `echo READY`, then reply with exactly: DOCK-OK",
-      runtimeId: runtime.id,
-      modelId: model.id,
-      workspaceId: ws.id,
-      timeoutMs: RUN_TIMEOUT_MS,
-      policy: { autoApprove: true },
-    });
-    const finished = await waitForRunReal(h.runService, run.id);
-    assert.equal(finished.status, "completed", finished.error);
-    assert.ok(finished.containerId, "ran inside a real container");
-    assert.match(await agentMessages(h.runService, run.id), /DOCK-OK/, "containerized opencode used the injected provider");
-    // Same tool-step anchor as the local §27 test (anomalyco/opencode#53207).
-    assert.ok((finished.usage?.inputTokens ?? 0) > 0, "usage recorded across the container boundary");
-  }
-);
-
-/* ------------------------------------------------------------------ */
 /* §10: profile system instructions really steer the real model         */
 /* ------------------------------------------------------------------ */
 
@@ -358,159 +275,6 @@ test(
       /PROF-OK/,
       "profile system instructions visibly shaped the model's reply"
     );
-  }
-);
-
-/* ------------------------------------------------------------------ */
-/* §29 F: real container behavior under the resolved policy             */
-/* ------------------------------------------------------------------ */
-
-test(
-  "REAL v4 §29/§F: read-only mount, network isolation and resource limits hit the real container",
-  { skip: gate(dockerOk, "docker daemon") },
-  async () => {
-    const h = await realHarness();
-    const ws = await h.workspaces.create({ name: "v4-real-pol", type: "local", path: mkdtempSync(join(tmpdir(), "af-v4-rpol-")) });
-    const runtime = await h.runtimes.create({
-      name: "v4-real-policy",
-      kind: "docker",
-      containerized: true,
-      image: "node:22-alpine",
-      command: [
-        "sh",
-        "-c",
-        [
-          "echo hi > /workspace/attempt.txt 2>/dev/null && echo write=allowed || echo write=denied",
-          "echo cpu=$(cat /sys/fs/cgroup/cpu.max)",
-          "echo mem=$(cat /sys/fs/cgroup/memory.max)",
-          "wget -q -T 3 -O /dev/null http://example.com 2>/dev/null && echo net=allowed || echo net=denied",
-        ].join("; "),
-      ],
-    });
-
-    const { run } = await h.runService.submit({
-      prompt: "policy probe",
-      runtimeId: runtime.id,
-      workspaceId: ws.id,
-      timeoutMs: RUN_TIMEOUT_MS,
-      policy: {
-        filesystem: { readOnly: true },
-        network: { enabled: false },
-        cpu: "0.5",
-        memory: "256m",
-      },
-    });
-    const finished = await waitForRunReal(h.runService, run.id);
-    assert.equal(finished.status, "completed", finished.error);
-
-    const out = (await h.runService.events(run.id))
-      .filter((e) => e.type === "shell.output")
-      .map((e) => String(e.data?.line ?? ""))
-      .join("\n");
-    assert.match(out, /write=denied/, "read-only workspace mount blocked the write (v4 §17)");
-    assert.match(out, /net=denied/, "--network none blocked egress (v4 §18)");
-    assert.match(out, /cpu=50000 100000/, "cpu limit applied — 0.5 core (v4 §19)");
-    assert.match(out, /mem=268435456/, "memory limit applied — 256MB (v4 §19)");
-    assert.ok(!existsSync(join(ws.path!, "attempt.txt")), "host workspace stayed untouched");
-  }
-);
-
-/* ------------------------------------------------------------------ */
-/* §30/G: real keep-alive lifecycle                                     */
-/* ------------------------------------------------------------------ */
-
-test(
-  "REAL v4 §21/§22/§23/§24/§30: keep-alive reuse is task-scoped; cancel stops and destroys",
-  { skip: gate(dockerOk, "docker daemon") },
-  async () => {
-    const h = await realHarness();
-    const ws = await h.workspaces.create({ name: "v4-real-ka", type: "local", path: mkdtempSync(join(tmpdir(), "af-v4-rka-")) });
-    const runtime = await h.runtimes.create({
-      name: "v4-real-ka",
-      kind: "docker",
-      containerized: true,
-      image: "node:22-alpine",
-      command: ["sh", "-c", "echo ran-in-container"],
-    });
-
-    /* Run #1 completes and retains a real container. The lifecycle is a
-       Task property, declared when the Task is created. */
-    const { task, run } = await h.runService.submit({
-      prompt: "ka probe 1",
-      runtimeId: runtime.id,
-      workspaceId: ws.id,
-      timeoutMs: RUN_TIMEOUT_MS,
-      lifecycle: { mode: "keep-alive", idleTimeoutMs: 5 * 60_000 },
-    });
-    const first = await waitForRunReal(h.runService, run.id);
-    assert.equal(first.status, "completed", first.error);
-    assert.ok(first.containerId, "container id recorded");
-    assert.ok(
-      (await h.runService.events(run.id)).some((e) => e.type === "container.retained"),
-      "container retained (v4 §30)"
-    );
-    const name = `af-keep-${runtime.id}-${task.id}`;
-    const { stdout: alive1 } = await exec("docker", ["ps", "-a", "--filter", `name=^/${name}$`, "-q"]);
-    assert.ok(alive1.trim(), "the real keep-alive container exists");
-
-    /* Same task continues → the same container is reused (docker exec). */
-    const cont = await h.runService.continueTask(task.id, { prompt: "ka probe 2" });
-    const second = await waitForRunReal(h.runService, cont.run.id);
-    assert.equal(second.status, "completed", second.error);
-    assert.ok(
-      (await h.runService.events(cont.run.id)).some((e) => e.type === "container.reused"),
-      "same-task continuation reused the container"
-    );
-    assert.equal(second.containerId, first.containerId, "same physical container");
-    const { stdout: reusedOut } = await exec("docker", ["ps", "-a", "--filter", `name=^/${name}$`, "-q"]);
-    assert.equal(reusedOut.trim(), alive1.trim(), "container survived reuse");
-
-    /* An unrelated task on the same runtime+workspace gets a fresh one. */
-    const other = await h.runService.submit({
-      title: "unrelated",
-      prompt: "ka probe other",
-      runtimeId: runtime.id,
-      workspaceId: ws.id,
-      timeoutMs: RUN_TIMEOUT_MS,
-    });
-    const third = await waitForRunReal(h.runService, other.run.id);
-    assert.equal(third.status, "completed", third.error);
-    assert.ok(
-      !(await h.runService.events(other.run.id)).some((e) => e.type === "container.reused"),
-      "an unrelated task never reuses task A's container (v4 §21/§22)"
-    );
-    assert.notEqual(third.containerId, first.containerId);
-
-    /* Cancel a slow keep-alive run: the harness process is stopped and the
-       uncertain container destroyed, never retained (v4 §23/§24). */
-    await h.runtimes.update(runtime.id, { command: ["sh", "-c", "sleep 45"] });
-    const slow = await h.runService.submit({
-      title: "slow",
-      prompt: "ka slow",
-      runtimeId: runtime.id,
-      workspaceId: ws.id,
-      timeoutMs: 5 * 60_000,
-    });
-    const slowName = `af-keep-${runtime.id}-${slow.task.id}`;
-    const deadline = Date.now() + 60_000;
-    while (h.runService.get(slow.run.id)!.status !== "running" && Date.now() < deadline) {
-      await new Promise((r) => setTimeout(r, 200));
-    }
-    assert.equal(h.runService.get(slow.run.id)!.status, "running", "slow run is executing in the container");
-    await h.runService.cancel(slow.run.id);
-    const cancelled = await waitForRunReal(h.runService, slow.run.id);
-    assert.equal(cancelled.status, "cancelled", cancelled.error);
-    const { stdout: gone } = await exec("docker", ["ps", "-a", "--filter", `name=^/${slowName}$`, "-q"]);
-    assert.equal(gone.trim(), "", "the aborted container was destroyed (v4 §24)");
-    assert.ok(
-      !(await h.runService.events(slow.run.id)).some((e) => e.type === "container.retained"),
-      "aborted keep-alive run never retains its container"
-    );
-
-    // Cleanup remaining keep-alive containers from this test.
-    for (const lease of h.runService.keptContainers()) {
-      await exec("docker", ["rm", "-f", lease.containerId], { timeout: 60_000 }).catch(() => {});
-    }
   }
 );
 

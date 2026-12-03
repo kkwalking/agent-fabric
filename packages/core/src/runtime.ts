@@ -1,3 +1,4 @@
+import { runtimeIsolation } from "./types.js";
 import type {
   Artifact,
   CredentialSource,
@@ -15,8 +16,6 @@ import type {
   Runtime,
   RuntimeCapability,
   RuntimeKind,
-  RuntimeLifecycle,
-  RuntimeNativeState,
   RuntimeSessionRef,
   Secret,
   Task,
@@ -35,15 +34,6 @@ export interface ArtifactDraft {
   path?: string;
   content?: string;
   meta?: Record<string, unknown>;
-}
-
-/**
- * A kept container (keep-alive lifecycle) offered to the adapter for
- * reuse instead of creating a fresh one.
- */
-export interface ReusableContainer {
-  containerId: string;
-  name?: string;
 }
 
 /**
@@ -99,22 +89,12 @@ export interface RuntimeContext {
   providerApiKey?: string;
   /** Aborted when the run is cancelled or times out. */
   signal: AbortSignal;
-  /** Resolved container lifecycle policy for this run (spec v1 §1). */
-  lifecycle: RuntimeLifecycle;
   /** How this run continues the task: new / resume / handoff. */
   continuity: RunContinuity;
   /** Harness-native session to resume (only when continuity === "resume"). */
   runtimeSession?: RuntimeSessionRef;
   /** Handoff consumed by this run (only when continuity === "handoff"). */
   previousHandoff?: Handoff;
-  /** A kept container that may be reused (keep-alive lifecycle). */
-  reusableContainer?: ReusableContainer;
-  /**
-   * Harness-native private state attached to this run (containerized
-   * runs only, v2 §13–§15). Opaque: mount `path` at `mountPath` and
-   * never interpret the contents.
-   */
-  nativeState?: RuntimeNativeState;
   emit(
     type: EventType,
     data?: Record<string, unknown>,
@@ -128,29 +108,13 @@ export interface RuntimeContext {
   /** Resolved absolute workspace path on the host (if any). */
   workspacePath?: string;
   /**
-   * Additional read-only bind mounts the platform provisioned for this run
-   * (v11 §25/§26): skills and generated MCP configuration. Containerized
-   * backends must mount them; local backends simply see the host paths
-   * through the environment. Never carries credentials in the mount path.
-   */
-  extraMounts?: Array<{ hostPath: string; containerPath: string }>;
-  /**
-   * Read-write bind mounts (v12 §4.1). Only the validation judge run uses
-   * one: its verdict output directory. Every other platform mount is
-   * read-only on purpose — a judge that could write the workspace could
-   * smuggle edits into the final commit.
-   */
-  writableMounts?: Array<{ hostPath: string; containerPath: string }>;
-  /**
    * Provisioned execution environment for this run (v11 §25/§26): where the
-   * skills live on the host and inside the runtime, and the generated MCP
+   * skills live on the host, and the generated MCP
    * configuration file. Host paths only — no secret values.
    */
   provisioning?: {
     skillsHostDir?: string;
-    skillsMountPath?: string;
     mcpConfigHostPath?: string;
-    mcpConfigMountPath?: string;
   };
 }
 
@@ -159,36 +123,17 @@ export interface RuntimeContext {
 /* ------------------------------------------------------------------ */
 
 export interface BackendSpawnOptions {
-  /** Docker image (containerized backend only). */
-  image?: string;
   /** Working directory for a local spawn (host path). */
   cwd?: string;
   /** Environment variables for the process. */
   env?: Record<string, string>;
-  /** Container-side path the workspace is mounted at (containerized only). */
-  workspaceContainerPath?: string;
-  /**
-   * Explicit full command to run inside the container. When absent the
-   * containerized backend drops the leading local binary name and runs
-   * the remaining args (harness images use the harness as entrypoint).
-   */
-  containerCommand?: string[];
-  /**
-   * Additional read-only bind mounts (e.g. AgentFabric-generated harness
-   * config, v4 §1) for containerized backends.
-   */
-  extraMounts?: Array<{ hostPath: string; containerPath: string }>;
-  /** Additional read-write bind mounts (v12 §4.1: the judge's output dir). */
-  writableMounts?: Array<{ hostPath: string; containerPath: string }>;
 }
 
 /** How a backend process finished. */
 export interface BackendExit {
   code: number | null;
-  /** Spawn failure (binary missing, daemon unreachable, …). */
+  /** Spawn failure (binary missing, permissions, …). */
   spawnError?: Error;
-  /** Container id, when the backend ran inside a container. */
-  containerId?: string;
 }
 
 /**
@@ -202,7 +147,7 @@ export interface BackendProcess {
   stdout: AsyncIterable<string>;
   /** stderr as a line stream. */
   stderr: AsyncIterable<string>;
-  /** Resolves once the process/container command finishes. */
+  /** Resolves once the process finishes. */
   exited: Promise<BackendExit>;
   /** Best-effort termination of the process/command. */
   kill(): void;
@@ -211,13 +156,10 @@ export interface BackendProcess {
 /**
  * The execution carrier under a harness adapter (v2 §7):
  *
- *   Harness Adapter → Execution Backend → (local process | Docker container)
- *
- * Local and containerized execution expose the same interface, so a
- * harness adapter can reuse one output parser for both (v2 §8).
+ *   Harness Adapter → Execution Backend → host process
  */
 export interface ExecutionBackend {
-  readonly type: "local" | "docker";
+  readonly type: "local";
   spawn(ctx: RuntimeContext, command: string[], opts?: BackendSpawnOptions): Promise<BackendProcess>;
 }
 
@@ -231,8 +173,6 @@ export interface RuntimeResult {
    * surfaces a switch-harness affordance instead of a plain failure.
    */
   errorKind?: "usage-limit";
-  /** Docker container id, when the adapter ran a container. */
-  containerId?: string;
   /**
    * Opaque reference to the harness-native session this run created or
    * resumed. AgentFabric stores it verbatim; it is never interpreted.
@@ -303,20 +243,6 @@ export interface AgentRuntimeAdapter {
   /** Capabilities declared by this harness (spec v1 §17). */
   readonly capabilities?: Partial<RuntimeCapability>;
   /**
-   * Capabilities when running under the containerized execution backend
-   * (v2 §11): the effective capability set must reflect what the
-   * harness can *actually* do behind Docker, not just what it can do
-   * locally. Only applied when `runtime.containerized` is true.
-   */
-  readonly containerizedCapabilities?: Partial<RuntimeCapability>;
-  /**
-   * Where this harness keeps its private state *inside a container*
-   * (v2 §13). AgentFabric mounts an opaque native-state directory at
-   * this path so native sessions survive container destruction.
-   * Overridable per runtime via `runtime.config.nativeStateMountPath`.
-   */
-  readonly nativeStateMountPath?: string;
-  /**
    * Which parts of an AgentFabric Provider configuration this harness can
    * actually honor (v4 §4). Absent means "no provider support at all".
    */
@@ -333,18 +259,10 @@ export interface AgentRuntimeAdapter {
    * harness's token material.
    */
   checkAuth?(): Promise<HarnessAuthStatus>;
-  /**
-   * Container image the harness executes in when the runtime record has
-   * no `image` configured (v3 §10/§11). Only harnesses with an official,
-   * maintained runtime image may declare one; adapters without a real
-   * default image must leave this undefined and refuse to start
-   * containerized until the user configures an image.
-   */
-  readonly defaultImage?: string;
   run(ctx: RuntimeContext): Promise<RuntimeResult>;
   /** Best-effort cancellation of the currently running task. */
   cancel?(ctx: RuntimeContext): Promise<void>;
-  /** Best-effort cleanup of the underlying container/process. */
+  /** Best-effort cleanup of the underlying process. */
   cleanup?(ctx: RuntimeContext): Promise<void>;
   describe?(): Record<string, unknown>;
 }
@@ -359,41 +277,15 @@ export const DEFAULT_ADAPTER_CAPABILITIES: RuntimeCapability = {
   supportsInteractiveExecution: false,
 };
 
-/**
- * Effective capabilities (v2 §11, v3 §16/§17): the *combined* real
- * ability of
- *
- *   harness capability × execution backend × runtime configuration
- *
- * layered in that order, with explicit runtime-record overrides last:
- * 1. the adapter's declared harness capabilities,
- * 2. narrowing for the containerized backend when the runtime runs
- *    behind Docker (the harness may behave differently in a container),
- * 3. narrowing from the runtime configuration — a containerized runtime
- *    without a usable image cannot execute at all, so it certainly
- *    cannot keep or resume native sessions (v3 §16: declared
- *    capabilities must hold under the execution mode actually in use).
- */
+/** Combine harness defaults with explicit runtime overrides, for executable runtimes only. */
 export function effectiveCapabilities(
   adapter: AgentRuntimeAdapter | undefined,
   runtime?: Runtime
 ): RuntimeCapability {
-  const base = { ...DEFAULT_ADAPTER_CAPABILITIES, ...(adapter?.capabilities ?? {}) };
-  const backend: Partial<RuntimeCapability> | undefined =
-    runtime?.containerized && adapter?.containerizedCapabilities
-      ? adapter.containerizedCapabilities
-      : undefined;
-  const containerImage = runtime?.containerized ? runtime.image ?? adapter?.defaultImage : undefined;
-  const config: Partial<RuntimeCapability> | undefined =
-    runtime?.containerized && !containerImage
-      ? { supportsNativeSession: false, supportsNativeResume: false, supportsStreamingEvents: false }
-      : undefined;
-  return {
-    ...base,
-    ...(backend ?? {}),
-    ...(config ?? {}),
-    ...(runtime?.capabilities ?? {}),
-  };
+  if (runtime && runtimeIsolation(runtime).status === "unavailable") {
+    return { ...DEFAULT_ADAPTER_CAPABILITIES };
+  }
+  return { ...DEFAULT_ADAPTER_CAPABILITIES, ...adapter?.capabilities, ...runtime?.capabilities };
 }
 
 /** Registry of adapters keyed by runtime kind. */

@@ -1,46 +1,21 @@
 import type { RuntimeContext, RuntimeResult, RunEvent, Usage } from "@agentfabric/core";
-import { selectBackend } from "./backend.js";
+import { localExecutionBackend } from "./backend.js";
 import { fireAndForget } from "./fireAndForget.js";
 
 /**
- * The shared harness execution loop (v2 §8, v3 §7): one code path for
- * local and containerized execution.
- *
- *   Harness Adapter → Execution Backend → (local process | container)
- *
- * The adapter supplies the harness-specific pieces (CLI args builder,
- * JSONL event mapper, native-session extractor, usage parser); this loop:
- * 1. spawns the command on the selected execution backend,
- * 2. streams every stdout line through the *same* parsers regardless of
- *    the backend — harness event parsing, native session id extraction,
- *    usage parsing and error parsing are therefore identical for local
- *    and containerized runs (v3 §7: the execution backend never
- *    understands a harness protocol),
- * 3. feeds harness-reported usage into the Run Usage accumulator via
- *    `ctx.recordUsage` (v3 §8/§9 — usage is parsed by the harness
- *    adapter, not by the execution layer) and emits `usage.updated`,
- * 4. collects the exit code and container id into the RuntimeResult.
+ * Shared harness execution loop: launch the CLI through the execution
+ * backend, parse the harness protocol, and report events, usage, and the
+ * native session reference to AgentFabric.
  */
 export interface HarnessExecutionOptions {
-  /** Local binary (ignored by the containerized backend). */
+  /** Harness CLI binary. */
   bin: string;
-  /** Harness CLI arguments (shared by both backends). */
+  /** Harness CLI arguments. */
   args: string[];
   /** The instruction appended as the final argument. */
   prompt: string;
-  /** Event source label ("opencode" / "pi"). */
+  /** Harness event source label. */
   source: string;
-  /** Docker image (containerized backend only). */
-  image?: string;
-  /** Container-side path the workspace is mounted at. */
-  workspaceContainerPath?: string;
-  /**
-   * Additional read-only bind mounts for containerized runs — e.g. the
-   * AgentFabric-generated harness config (v4 §1).
-   */
-  extraMounts?: Array<{ hostPath: string; containerPath: string }>;
-  /** Additional read-write bind mounts (v12 §4.1: the judge's output dir). */
-  writableMounts?: Array<{ hostPath: string; containerPath: string }>;
   /**
    * Maps one raw stdout line to standard events (null = not JSON). A line
    * may carry several logical events (e.g. a codex file_change item with
@@ -61,8 +36,8 @@ export interface HarnessExecutionOptions {
   /**
    * Extracts a per-request Usage from an *authoritative* harness event
    * (e.g. pi `message_end` / opencode `step_finish`). Called for every
-   * stdout line on both backends; return undefined for lines that carry
-   * no usage. Only report usage once per model request — cumulative
+   * stdout line; return undefined for lines that carry no usage. Only
+   * report usage once per model request — cumulative
    * fields (pi's `message_update.usage`) must not be fed in here.
    */
   parseUsage?: (raw: string) => Usage | undefined;
@@ -71,7 +46,7 @@ export interface HarnessExecutionOptions {
 }
 
 export async function runHarnessCommand(ctx: RuntimeContext, opts: HarnessExecutionOptions): Promise<RuntimeResult> {
-  const backend = selectBackend(ctx);
+  const backend = localExecutionBackend;
   const cwd = ctx.workspacePath ?? ctx.runtime.cwd ?? process.cwd();
   const fullCommand = [opts.bin, ...opts.args, opts.prompt];
   // Display form masks the (possibly multi-line) instruction.
@@ -79,7 +54,7 @@ export async function runHarnessCommand(ctx: RuntimeContext, opts: HarnessExecut
 
   await ctx.emit("shell.command", {
     command: display,
-    cwd: backend.type === "docker" ? (opts.workspaceContainerPath ?? "/") : cwd,
+    cwd,
     backend: backend.type,
     source: opts.source,
     // Marks the launch command — the thread view surfaces it on the turn
@@ -89,23 +64,7 @@ export async function runHarnessCommand(ctx: RuntimeContext, opts: HarnessExecut
 
   let proc;
   try {
-    proc = await backend.spawn(ctx, fullCommand, {
-      image: opts.image,
-      cwd,
-      env: ctx.env,
-      workspaceContainerPath: opts.workspaceContainerPath,
-      // Harness-generated config first, then the platform-provisioned mounts
-      // (skills / MCP configuration, v11 §25/§26). The judge run's verdict
-      // output directory is the one platform mount that is writable (v12).
-      extraMounts: [...(opts.extraMounts ?? []), ...(ctx.extraMounts ?? [])],
-      writableMounts: [...(opts.writableMounts ?? []), ...(ctx.writableMounts ?? [])],
-      // Explicit in-container command prefix (e.g. ["node", "/pi.js"] for
-      // images without a harness entrypoint). Default: the harness image's
-      // entrypoint is the harness, so only the args run inside.
-      containerCommand: Array.isArray(ctx.runtime.config?.containerCommand)
-        ? [...(ctx.runtime.config.containerCommand as string[]), ...opts.args, opts.prompt]
-        : undefined,
-    });
+    proc = await backend.spawn(ctx, fullCommand, { cwd, env: ctx.env });
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
     await ctx.emit("runtime.error", { error: message, backend: backend.type, source: opts.source });
@@ -172,7 +131,7 @@ export async function runHarnessCommand(ctx: RuntimeContext, opts: HarnessExecut
     return { error: `Failed to start ${opts.source} (${backend.type}): ${exit.spawnError.message}`, nativeSessionRef };
   }
   if (ctx.signal.aborted) {
-    return { exitCode: exit.code ?? 1, error: `${opts.source} run aborted`, nativeSessionRef, containerId: exit.containerId };
+    return { exitCode: exit.code ?? 1, error: `${opts.source} run aborted`, nativeSessionRef };
   }
   if (exit.code !== 0) {
     // Let the harness adapter give the failure its real identity (v6 §10)
@@ -184,20 +143,17 @@ export async function runHarnessCommand(ctx: RuntimeContext, opts: HarnessExecut
         error: described.error,
         errorKind: described.errorKind,
         nativeSessionRef,
-        containerId: exit.containerId,
       };
     }
     return {
       exitCode: exit.code ?? 1,
       error: `${opts.source} exited with code ${exit.code}`,
       nativeSessionRef,
-      containerId: exit.containerId,
     };
   }
   return {
     exitCode: 0,
     nativeSessionRef,
-    containerId: exit.containerId,
     runtimeVersion: opts.runtimeVersion,
   };
 }

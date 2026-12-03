@@ -1,24 +1,5 @@
-/**
- * REAL harness integration tests (v3 §18–§20) — the final acceptance
- * for Containerized Native Resume. Unlike the fake-harness suites these
- * run actual `pi` / `opencode` CLIs against a real model provider and
- * (for the docker variants) real containers.
- *
- * Gated: they only run when the environment actually supports them.
- *   AGENTFABRIC_REAL_INTEGRATION=1        — master switch
- *   pi / opencode on PATH                 — local variants
- *   docker daemon reachable               — containerized variants
- *   a DeepSeek API key (env AGENTFABRIC_REAL_DEEPSEEK_KEY /
- *   DEEPSEEK_API_KEY, or the local opencode auth.json) — model calls
- *   AGENTFABRIC_PI_IMAGE (optional)       — prebuilt pi runtime image;
- *                                           otherwise built from
- *                                           docker/pi.Dockerfile
- *
- * Each scenario proves the v3 §19/§20 loop:
- *   Run #1 (create session + use workspace + persist native state +
- *   destroy container) → Run #2 (new container, same workspace + state,
- *   resume via the native ref) → the harness explicitly continues
- * Run #1's context (the secret word).
+/** Real host Pi and OpenCode native resume and cross-harness handoff (v3).
+ * Set AGENTFABRIC_REAL_INTEGRATION=1 with the CLIs and provider credentials.
  */
 import { test } from "node:test";
 import assert from "node:assert/strict";
@@ -26,7 +7,6 @@ import { execFile } from "node:child_process";
 import { existsSync, mkdtempSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
-import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { Store } from "./store.js";
 import { EventBus } from "./eventbus.js";
@@ -34,7 +14,6 @@ import { RuntimeRegistry } from "./runtime.js";
 import { RunService } from "./orchestrator.js";
 import {
   ModelService,
-  NativeStateService,
   ProviderService,
   RuntimeService,
   RuntimeSessionService,
@@ -58,15 +37,6 @@ async function binaryWorks(bin: string, args = ["--version"]): Promise<boolean> 
   }
 }
 
-async function dockerReady(): Promise<boolean> {
-  try {
-    await exec("docker", ["info", "--format", "{{.ServerVersion}}"], { timeout: 30_000 });
-    return true;
-  } catch {
-    return false;
-  }
-}
-
 /** DeepSeek key for real model calls (never printed). */
 function deepseekKey(): string | undefined {
   if (process.env.AGENTFABRIC_REAL_DEEPSEEK_KEY) return process.env.AGENTFABRIC_REAL_DEEPSEEK_KEY;
@@ -80,7 +50,7 @@ function deepseekKey(): string | undefined {
   }
 }
 
-/** opencode auth.json content, reused for isolated/containerized runs. */
+/** opencode auth.json content, reused for isolated host runs. */
 function opencodeAuthJson(): string | undefined {
   const custom = process.env.AGENTFABRIC_OPENCODE_AUTH_JSON;
   if (custom) return custom;
@@ -93,48 +63,7 @@ function opencodeAuthJson(): string | undefined {
 
 const piOk = enabled && (await binaryWorks("pi"));
 const opencodeOk = enabled && (await binaryWorks("opencode"));
-const dockerOk = enabled && (await dockerReady());
 const key = enabled ? deepseekKey() : undefined;
-
-/** pi runtime image: prebuilt via env, or built from the reference Dockerfile. */
-async function ensurePiImage(): Promise<string | undefined> {
-  if (process.env.AGENTFABRIC_PI_IMAGE) return process.env.AGENTFABRIC_PI_IMAGE;
-  if (!dockerOk) return undefined;
-  const repoRoot = fileURLToPath(new URL("../../..", import.meta.url));
-  const tag = "agentfabric-pi-itest:latest";
-  try {
-    await exec("docker", ["build", "-t", tag, "-f", join(repoRoot, "docker", "pi.Dockerfile"), join(repoRoot, "docker")], {
-      timeout: 10 * 60_000,
-    });
-    return tag;
-  } catch {
-    return undefined;
-  }
-}
-const piImage = enabled && dockerOk && key ? await ensurePiImage() : undefined;
-
-/**
- * opencode runtime image: prebuilt via env, or built from the reference
- * Dockerfile. The official image alone is not enough — it ships neither
- * python3 nor curl, so the contract image derives from it.
- */
-async function ensureOpenCodeImage(): Promise<string | undefined> {
-  if (process.env.AGENTFABRIC_OPENCODE_IMAGE) return process.env.AGENTFABRIC_OPENCODE_IMAGE;
-  if (!dockerOk) return undefined;
-  const repoRoot = fileURLToPath(new URL("../../..", import.meta.url));
-  const tag = "agentfabric-opencode-itest:latest";
-  try {
-    await exec(
-      "docker",
-      ["build", "-t", tag, "-f", join(repoRoot, "docker", "opencode.Dockerfile"), join(repoRoot, "docker")],
-      { timeout: 10 * 60_000 }
-    );
-    return tag;
-  } catch {
-    return undefined;
-  }
-}
-const opencodeImage = enabled && dockerOk ? await ensureOpenCodeImage() : undefined;
 
 /**
  * Gate for node:test's skip option: `false` means run (an empty string
@@ -167,7 +96,6 @@ interface RealHarness {
   providers: ProviderService;
   models: ModelService;
   workspaces: WorkspaceService;
-  nativeStates: NativeStateService;
 }
 
 /** No seedDefaults: no phantom models — the runs use real providers only. */
@@ -185,7 +113,6 @@ async function realHarness(): Promise<RealHarness> {
     providers: new ProviderService(store),
     models: new ModelService(store),
     workspaces: new WorkspaceService(store),
-    nativeStates: new NativeStateService(store),
   };
 }
 
@@ -253,52 +180,6 @@ test("REAL: pi local native resume continues Run #1's context (v3 §19/§23)", {
 });
 
 /* ------------------------------------------------------------------ */
-/* Pi Docker Native Resume (v3 §19 / §23)                              */
-/* ------------------------------------------------------------------ */
-
-test("REAL: pi docker native resume across destroyed containers (v3 §19/§23)", { skip: gate(Boolean(piImage), "docker daemon + pi runtime image (build docker/pi.Dockerfile)") }, async () => {
-  const h = await realHarness();
-  await ensurePiProviderModel(h);
-  const ws = await h.workspaces.create({ name: "pi-docker-real", type: "local", path: mkdtempSync(join(tmpdir(), "af-ws-")) });
-  const runtime = await h.runtimes.create({
-    name: "pi-docker-real",
-    kind: "pi",
-    containerized: true,
-    image: piImage!,
-    env: { DEEPSEEK_API_KEY: key! },
-  });
-
-  /* Run #1: fresh ephemeral container creates + persists the session. */
-  const { task, run } = await h.runService.submit({
-    prompt: "Remember the secret word ORBIT-17. Reply with exactly: OK",
-    runtimeId: runtime.id,
-    workspaceId: ws.id,
-    timeoutMs: RUN_TIMEOUT_MS,
-  });
-  const first = await waitForRunReal(h.runService, run.id);
-  assert.equal(first.status, "completed", first.error);
-  assert.ok(first.containerId, "ran inside a container");
-
-  const rs = new (await import("./services.js")).RuntimeSessionService(h.store);
-  const ref = rs.list({ taskId: task.id })[0];
-  assert.ok(ref, "native session reference captured from the container stream");
-  assert.equal(ref.executionBackend, "docker");
-  const state = h.nativeStates.get(ref.nativeStateId!)!;
-  assert.ok(existsSync(join(state.path, "agent", "sessions")), "session persisted in the opaque native state");
-  assert.ok((first.usage?.inputTokens ?? 0) > 0, "usage survived the container boundary");
-  assert.ok((await h.runService.events(run.id)).some((e) => e.type === "agent.message" && e.source === "pi"));
-
-  /* Run #2: a NEW container attaches workspace + state and resumes. */
-  const cont = await h.runService.continueTask(task.id, { prompt: "What was the secret word I told you? Reply with just the word." });
-  assert.equal(cont.continuity, "resume");
-  const second = await waitForRunReal(h.runService, cont.run.id);
-  assert.equal(second.status, "completed", second.error);
-  assert.notEqual(second.containerId, first.containerId, "containers are disposable — a new one ran Run #2");
-  assert.equal(second.nativeStateId, state.id, "Run #2 reattached the exact native state");
-  assert.match(await agentMessages(h.runService, cont.run.id), /ORBIT-17/, "containerized pi native resume continues Run #1's context");
-});
-
-/* ------------------------------------------------------------------ */
 /* OpenCode Local Native Resume (v3 §20 / §23)                         */
 /* ------------------------------------------------------------------ */
 
@@ -337,56 +218,6 @@ test("REAL: opencode local native resume continues Run #1's context (v3 §20/§2
   const second = await waitForRunReal(h.runService, cont.run.id);
   assert.equal(second.status, "completed", second.error);
   assert.match(await agentMessages(h.runService, cont.run.id), /MANGO-9/, "resumed opencode continues Run #1's context");
-});
-
-/* ------------------------------------------------------------------ */
-/* OpenCode Docker Native Resume (v3 §20 / §23)                        */
-/* ------------------------------------------------------------------ */
-
-test("REAL: opencode docker native resume across destroyed containers (v3 §20/§23)", { skip: gate(dockerOk && Boolean(opencodeAuthJson()) && Boolean(opencodeImage), "docker daemon + opencode auth + runtime image") }, async () => {
-  const h = await realHarness();
-  const ws = await h.workspaces.create({ name: "oc-docker-real", type: "local", path: mkdtempSync(join(tmpdir(), "af-ws-")) });
-  const runtime = await h.runtimes.create({
-    name: "oc-docker-real",
-    kind: "opencode",
-    containerized: true,
-    image: opencodeImage!, // built from docker/opencode.Dockerfile (v3 §11)
-  });
-
-  // Pre-provision auth inside the opaque native state the container
-  // will mount ($XDG_DATA_HOME/opencode → /root/.local/share/opencode).
-  const state = await h.nativeStates.ensureForRuntime(
-    (await h.runtimes.get(runtime.id))!,
-    "/root/.local/share/opencode"
-  );
-  writeFileSync(join(state.path, "auth.json"), opencodeAuthJson()!);
-
-  const { task, run } = await h.runService.submit({
-    prompt: "Remember the secret word NEBULA-5. First run the shell command `echo READY`, then reply with exactly: OK",
-    runtimeId: runtime.id,
-    workspaceId: ws.id,
-    timeoutMs: RUN_TIMEOUT_MS,
-    policy: { autoApprove: true },
-  });
-  const first = await waitForRunReal(h.runService, run.id);
-  assert.equal(first.status, "completed", first.error);
-  assert.ok(first.containerId);
-
-  const rs = new (await import("./services.js")).RuntimeSessionService(h.store);
-  const ref = rs.list({ taskId: task.id })[0];
-  assert.ok(ref, "session reference captured from the container stream");
-  assert.ok(harnessStatePersisted(state.path), "session persisted in the opaque native state");
-  // Same anchor as the local test: the tool step's step_finish is what
-  // opencode 2 still emits (anomalyco/opencode#53207).
-  assert.ok((first.usage?.inputTokens ?? 0) > 0, "usage survived the container boundary");
-
-  const cont = await h.runService.continueTask(task.id, { prompt: "What was the secret word I told you? Reply with just the word." });
-  assert.equal(cont.continuity, "resume");
-  const second = await waitForRunReal(h.runService, cont.run.id);
-  assert.equal(second.status, "completed", second.error);
-  assert.notEqual(second.containerId, first.containerId);
-  assert.equal(second.nativeStateId, state.id);
-  assert.match(await agentMessages(h.runService, cont.run.id), /NEBULA-5/, "containerized opencode resume continues Run #1's context");
 });
 
 /* ------------------------------------------------------------------ */

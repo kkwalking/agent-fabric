@@ -4,7 +4,7 @@
 
 AgentFabric 是一个开源 Agent Runtime Orchestration 平台。它不定义 Agent 应该如何思考，而是提供统一的基础设施来管理 **LLM Provider、Model、Agent Runtime、Workspace、Task、Run、RuntimeSessionRef、Runtime Native State、Artifacts 与 Observability**。
 
-用户可自由选择模型 Provider、Model 与 Agent Runtime，通过统一协议执行 Agent Task，并在本地进程或隔离容器中运行。
+用户可自由选择模型 Provider、Model 与 Agent Runtime，通过统一协议在本地进程中执行 Agent Task。
 
 ## 架构
 
@@ -29,14 +29,13 @@ AgentFabric 是一个开源 Agent Runtime Orchestration 平台。它不定义 Ag
                         │  Supervisor (Task lifecycle)    │
                         └───────┬─────────────────────────┘
                                 │ Harness Adapter (RuntimeRegistry)
-                                │ + Execution Backend (local / docker)
                   ┌─────────────┼──────────────┬──────────────┬─────────────┐
                   ▼             ▼              ▼              ▼             ▼
              OpenCode       Pi Agent        Codex        Claude Code       DSH
              Adapter        Adapter         Local         Local          Headless
-             (本地+容器)    (本地+容器)     (本地)         (本地)          (本地)
+               (本地)          (本地)        (本地)         (本地)          (本地)
                   │
-                  └── Docker Adapter (容器) · Mock Adapter (模拟)
+                  └── Mock Adapter (模拟)
 ```
 
 设计原则：
@@ -44,11 +43,11 @@ AgentFabric 是一个开源 Agent Runtime Orchestration 平台。它不定义 Ag
 * **Provider → Model**：Model 不绑定具体 Provider 实现，通过统一配置获取模型信息。
 * **Task + Runtime + Model + Workspace + Tools + Secrets + Policy → Run**：一次 Task 提交产生一个独立 Run。
 * **Runtime-neutral**：核心系统只依赖 `AgentRuntimeAdapter` 协议，新增 Runtime 无需改动核心。
-* **Containers are disposable；Workspace is durable**：容器可随意销毁重建，工作成果落在 Workspace。
+* **Workspace is durable**：Run 结束或进程重启不影响 Workspace 中的工作成果。
 * **Harness sessions stay native**：AgentFabric 只保存原生 Session 的不透明引用，不统一、不转换。
 * **Workspace defines the directory. Task defines the intent. Run executes the agent. Runtime is disposable. Supervisor owns the execution lifecycle.**
 * **Workspace is a directory, not a copy**：工作区就是本机上的一个目录，任务在原地执行；平台不 clone、不 checkout、不建分支、不 push。Git 写操作（commit / push）属于 harness，不属于平台。
-* **Runtime is a place to run, not a property of the workspace**：同一个工作区既能用本机 harness（OpenCode / Pi / Codex / Claude Code / DSH）跑，也能用 Docker 隔离运行时跑；运行时与工作区解耦。
+* **Runtime is a place to run, not a property of the workspace**：同一个工作区可以切换本机 harness（OpenCode / Pi / Codex / Claude Code / DSH）；运行时与工作区解耦。
 * **Harness sessions stay native**：AgentFabric 只保存原生 Session 的不透明引用，不统一、不转换；harness 自己的登录态与配额由 harness 管理。
 * **没有 Project 层**：不存在「代码库配置 / 克隆源 / 凭据 / 分支 / publish 策略」这组概念；一个任务只需要一个目录、一个运行时和一个模型。
 
@@ -60,19 +59,18 @@ AgentFabric 是一个开源 Agent Runtime Orchestration 平台。它不定义 Ag
 | Model | 增删改查、所属 Provider、参数、Alias、运行时自由选择 |
 | Task Lifecycle | 单阶段：Workspace → Runtime → Agent；每个 Run 记录 phase / status，失败可按阶段重试 agent。没有 source preparing、validation、finalization、publish 阶段。 |
 | Kanban | 四列看板（Backlog / In Progress / Review / Done）管理本地 Coding Agent CLI：**看板就是一个工作区**（目录，Git optional）、Card、PTY 终端会话 / DSH ACP 交互聊天、Direct / Worktree 执行、hooks 与 ACP turn 自动 Review、重启恢复；支持 Claude Code / Pi / OpenCode / DSH（ACP）。**卡片跑起来会产出一条真正的 Task**，所以侧边栏工作区任务树里能看到它 |
-| Runtime | OpenCode / Pi / Codex / Claude Code / DSH / Docker / Mock，统一 Adapter 协议，可扩展 |
-| Container / Sandbox | Docker 容器创建/销毁、CPU/Memory 限制、Workspace 挂载、Env/Secret 注入、网络策略、生命周期、超时 |
+| Runtime | OpenCode / Pi / Codex / Claude Code / DSH / Mock，统一 Adapter 协议，可扩展 |
 | Workspace | 本机目录 + 可选默认 Runtime / 默认 Model + 可选看板设置；durable，与 Run 关联。**唯一的一等实体**，任务、看板与侧边栏都读同一份记录。 |
 | Task | 指定 Workspace / Runtime / Model / Env / Secrets / 资源限制 / 超时 / Policy；软删除后保留 30 天可恢复，过期物理清理 |
 | Run | Pending→Starting→Running→Completed/Failed/Cancelled/Timeout，phase（workspace/runtime/agent），查看/取消/重跑 |
 | Runtime Native Session | 只保存 Harness 原生 Session 的不透明引用（RuntimeSessionRef），同 Harness 走 Native Resume，跨 Harness 走 Handoff；不存在统一的 AgentFabric Session |
-| Runtime Native State | Harness 私有状态的持久化目录（Opaque），容器销毁后仍可恢复 Native Session |
+| Runtime Native State | 本地 Harness 管理自己的私有会话状态，AgentFabric 只按原生引用请求恢复 |
 | Events & Logs | 统一标准事件，REST 查询 + SSE 实时流 |
 | Artifacts | Run 产物（报告 / 文本，由 harness 通过 `ctx.addArtifact` 写入），REST 查询与内容读取 |
 | Usage & Cost | Input/Output/Cached/Reasoning Token、请求数、时长、估算成本，按 Model/Provider/日期聚合；Web UI 以日历热力图展示活动（可按费用 / Token 切换指标，时间窗口可选 4 / 12 / 26 / 52 周，默认 26 周）；金额按实际精度显示，不足一美分时不留六位零（`$0`、`$0.012`） |
-| Secrets | 统一管理、值不出现在日志/事件、按需注入容器 |
+| Secrets | 统一管理、值不出现在日志/事件、按需注入本地 Runtime 进程 |
 | Agent Profile | 复用 Runtime/Model/Policy/Env/Tools 组合（API 与 CLI 可用） |
-| Execution Policy | 最大时长/模型调用/Token/Cost、CPU/Memory、网络、Shell/Tool 权限 |
+| Execution Policy | 最大时长/模型调用/Token/Cost、传给 Harness 的 Shell/Tool 权限 |
 | Proxy | 全局出网代理配置，注入新启动的 Harness 进程，并提供连通性测试 |
 | 交互入口 | Web UI、`af` CLI、REST + SSE API |
 
@@ -108,7 +106,7 @@ AgentFabric 是一个开源 Agent Runtime Orchestration 平台。它不定义 Ag
 
 ## 快速开始
 
-要求：Node.js ≥ 20（开发使用 24）、Docker（可选，用于容器化 Runtime）。
+要求：Node.js ≥ 20（开发使用 24）；请安装所选的本地 Harness。
 
 ```bash
 npm install
@@ -168,11 +166,11 @@ npm run desktop:dmg -- --arch=x64      # 构建 Intel 版
 
 ```bash
 npm run desktop:install        # 安装，并跑下面两轮
-npm run desktop:verify         # 只跑有数据的夹具：76 项
-npm run desktop:verify:empty   # 只跑空数据目录（全新安装）：43 项
+npm run desktop:verify         # 只跑有数据的夹具
+npm run desktop:verify:empty   # 只跑空数据目录（全新安装）
 ```
 
-* **夹具模式**：在一个临时 `dataDir` 里写入任务、工作区、看板卡片、两条 60 消息的长线程等，覆盖交互行为（切换任务时草稿与滚动位置、看板两步删除、设置未保存保护、Docker 状态、终端空状态等）。
+* **夹具模式**：在一个临时 `dataDir` 里写入任务、工作区、看板卡片、两条 60 消息的长线程等，覆盖交互行为（切换任务时草稿与滚动位置、看板两步删除、设置未保存保护、终端空状态等）。
 * **空安装模式**：不写任何数据，只看用户第一次打开时看到什么（每个页面无错误、侧栏空状态、首次使用的阻断提示指向真实存在的页面）。依赖夹具的那 8 个断言块**显式跳过**（块首有 `FIXTURE-DATA ONLY` 标记），而不是留着假装通过。
 
 验证脚本启动 App 前会先自检两件事——这两类问题 App 内部任何断言都发现不了：
@@ -281,13 +279,13 @@ Agent Profiles 目前仅通过 API 与 CLI 提供，Web UI 未开放入口。
 
 Settings 是一个带左侧导航的弹窗，按分区呈现，而不是把原始 JSON 甩给用户：
 
-`通用`（含界面语言）、`模型`、`代理`、`通知`、`Local Harness`、`Docker`、`回收站`、`关于`。导航在左侧，URL 随之变化（`/settings/proxy`），刷新或重新打开都停在同一页；旧的 `/proxy`、`/llm` 书签分别落到「代理」「模型」分区。
+`通用`（含界面语言）、`模型`、`代理`、`通知`、`Local Harness`、`回收站`、`关于`。导航在左侧，URL 随之变化（`/settings/proxy`），刷新或重新打开都停在同一页；旧的 `/proxy`、`/llm` 书签分别落到「代理」「模型」分区。
 
 * **Harness CLI 自动检测**：`opencode` / `pi` / `codex` / `dsh` / `claude` 五个 CLI 的路径默认**自动检测**，配置文件里对应的 `bin` 留空即可。检测不是 `which`——macOS 上从 Dock 启动的 App 拿到的是 launchd 的 `PATH`（只有 `/usr/bin:/bin:/usr/sbin:/sbin`），npm、bun、nvm、pnpm、asdf、mise、Homebrew 装的 CLI 全都不在里面，于是「装了五个 agent」的机器会被告知「本机没有安装任何 agent CLI」。检测按四条规则依次找，命中即止：
 
   1. **显式指定**：环境变量 `AGENTFABRIC_<NAME>_BIN` 优先于配置文件里的 `bin`；显式指定的路径**不会被猜**——路径不存在就报错说明，不会悄悄换一个二进制；
   2. 服务器进程自己的 `PATH`；
-  3. **包管理器/版本管理器的安装目录**（`~/.local/bin`、`~/.npm-global/bin`、`~/.npmrc` 的 prefix、`~/.bun/bin`、`~/.volta/bin`、`~/.asdf/shims`、mise/fnm/nvm 的 Node 目录、`~/.opencode/bin`、Homebrew 等；nvm 取 `alias/default` 那个版本，没设则取最高版本）。启动时这些目录会**追加到进程 PATH**，所以看板 PTY、Run 的 harness、docker 客户端解析到的都是同一个二进制；
+  3. **包管理器/版本管理器的安装目录**（`~/.local/bin`、`~/.npm-global/bin`、`~/.npmrc` 的 prefix、`~/.bun/bin`、`~/.volta/bin`、`~/.asdf/shims`、mise/fnm/nvm 的 Node 目录、`~/.opencode/bin`、Homebrew 等；nvm 取 `alias/default` 那个版本，没设则取最高版本）。启动时这些目录会**追加到进程 PATH**，所以看板 PTY 和 Run 使用同一套规则来查找本机 harness；
   4. **登录 shell 的 `PATH`**：用 `$SHELL -ilc`（失败再 `-lc`）问一次，覆盖 `nvm use`、自定义 prefix 这类固定清单猜不到的目录；答案缓存一分钟，超时不影响请求。
 
   设置页每个 CLI 下面显示检测到的**绝对路径 + 版本 + 来源**，找不到则显示「未找到」。CLI 装在一个**终端 `PATH` 里没有的目录**时会额外标注——这正是「我明明装了，终端里 `which` 却找不到」的情形。看板的新建任务表单同样用这套检测：chip 的可用性、启动时用的二进制都来自它，所以不会因为 App 的 `PATH` 不同而把已安装的 CLI 判成未安装。`GET /api/harness/clis?refresh=1` 丢弃缓存重新检测（运行期新装的 CLI 用得上）。
@@ -347,20 +345,20 @@ Settings 是一个带左侧导航的弹窗，按分区呈现，而不是把原�
 * **本地 PTY**：用 `node-pty` 直接启动本机 Claude Code / Pi / OpenCode，卡片详情内嵌 xterm 终端，可输入、resize、stop / restart；关闭详情只是 detach，重新打开时服务端回放整段会话历史（不自动重连）。回放不是重放原始字节，而是服务端用 `@xterm/headless` 实时跟着 PTY 解析、attach 时用 `@xterm/addon-serialize` 把当前屏幕 + 最多 1 万行 scrollback 一次性序列化下发——TUI 是绝对定位重绘的，只有这样才能还原出可以往上翻的完整历史（旧实现是 256KB 字节环形缓冲，超了就从头部截断，会切碎转义序列、只能看到碎片）。
 * **DSH（ACP 聊天）**：DSH 自带的 surface 没有交互 TUI（社区另有独立的 dsh-tui 启动器，看板仍选 ACP 以便结构化展示消息 / 工具 / 权限并复用 session/resume）。每张运行中的卡片起一个 `dsh --profile acp` 进程（ACP / Agent Client Protocol stdio），prompt 通过协议发送而不是 argv。卡片详情是 AgentFabric 自己渲染的聊天：assistant 消息（Markdown）、Thinking（默认折叠）、工具调用（状态点，可展开 input / output / error）、权限卡片与 composer；一个 turn 结束进程不退出，可以继续追问。聊天 WS 是 `GET /api/kanban/sessions/:sessionId/agent`（与终端 socket 同一套 `af_token` / loopback 规则，JSON 文本帧），关闭详情同样只是 detach，重新打开 replay 服务端保存的聊天记录（不自动重连）。聊天记录按 session 落盘在 `dataDir/kanban-chats/<sessionId>.json`（流式时防抖、turn 结束 / 权限 / 进程退出 / 服务端关闭时立即写），因此重启后仍能查看。
 * **DSH 续跑 / 像 TUI 一样直接输入**：进程消失（服务端重启、Stop、agent 退出）后打开卡片，聊天会 replay 已保存的记录，状态显示 **paused**。**输入框照常可用**——直接打字发送时，服务端先接回 agent（ACP `session/resume {sessionId, cwd}`，同一个会话、同一份模型上下文），再把这条消息作为新 turn 发出去；这与 TUI / DSH Desktop「停下后继续打字」的体验一致。也可以点 **Resume now** 先接回、再慢慢输入。接不回时明确报错（`kanban-session-resume-failed`），不静默换成新会话；没有可续跑的会话记录（极老的卡片）时，发送会起一个新会话并在聊天里说明。
-* **执行模式**：Direct（直接在工作区目录运行）或 Worktree（`git worktree add --detach <baseRef>` 切出独立工作树，源工作树不受影响）。每张 Worktree 卡片可指定 **base ref**（本地分支 / tag / commit，缺省 `HEAD`），仓库里不存在的 ref 会以 `base-ref-not-found` 明确失败。Worktree 只对「工作区根自己就是 Git 仓库」的看板工作区开放；非 Git / multi-git / google-repo 只能用 Direct。**不实现** isolated 目录拷贝或 Docker 隔离，worktree 就是第一期的隔离手段。
+* **执行模式**：Direct（直接在工作区目录运行）或 Worktree（`git worktree add --detach <baseRef>` 切出独立工作树，源工作树不受影响）。每张 Worktree 卡片可指定 **base ref**（本地分支 / tag / commit，缺省 `HEAD`），仓库里不存在的 ref 会以 `base-ref-not-found` 明确失败。Worktree 只对「工作区根自己就是 Git 仓库」的看板工作区开放；非 Git / multi-git / google-repo 只能用 Direct。Worktree 分离的是工作树，不是进程权限或文件系统沙箱。
 * **并发**：同一个看板工作区允许多个 Direct 会话并行，平台不加写者锁；并发写冲突由 agent 自己处理（用户明确接受这一点）。
 * **状态流转**：Claude / OpenCode 通过 harness hooks 自动流转——`Stop` / `session.idle` → 卡片进 Review（PTY 保持可交互），`UserPromptSubmit` / `busy` → 回 In Progress，权限审批或提问弹卡 → **卡片移到 Review** 并标 Needs Attention（等你回答，不会被当成已完成）。Claude 弹卡片等回答时 turn 还没结束（`Stop` 要等用户答完才触发，AskUserQuestion 也不发 `Notification`），所以是 `PermissionRequest` 把卡送进 Review；你答完后卡继续工作、`Stop` 再把它送回 Review 转成 awaiting_review。用户往 Review 卡片的终端里输入也会自动回 In Progress。DSH 走 ACP，不需要 hooks：一个 turn 以 `end_turn` 或 `cancelled` 结束即进 Review（**进程不退出**），在聊天里发新 prompt 就回 In Progress。Pi 没有 hooks，用卡片详情的 **Mark for review** 手动兜底（所有 agent 都保留该按钮）。
 * **DSH 模型与推理强度**：模型不由 argv 指定，而是 ACP 的 `model` config option。可在 **新建 Card** 时填模型（写 `deepseek-v4-pro`、`DeepSeek-V4-Pro` 或直接的 `["provider","model"]` 都行）并选推理强度，服务端在第一次 turn 前用 `session/set_config_option` 应用；卡片详情显示会话**实际**所在的 provider / model / reasoning effort。**聊天顶栏**有两个下拉：模型（按 provider 分组，选项来自 DSH 的实时目录）与推理强度，随时切换、对下一个 turn 生效，并广播给同一会话的其他标签页；在右侧还能看到上下文 token 用量。填了 DSH 不提供的模型会明确失败（`kanban-agent-model-unavailable`），不会静默回落到默认模型。
 * **DSH 权限模式**：三档就是 DSH 自己的权限预设（沙箱 × 审批捆绑）——**仅可查看**（read-only sandbox，审批会问）、**工作区内修改**（workspace-write，审批会问；缺省档）、**完全权限**（danger-full-access，不再询问）。ACP 没有「切换 mode」的接口，所以档位在启动时以 `DSH_PERMISSION_MODE` 环境变量交给 `dsh --profile acp`，acp profile 的 base 层据此设置沙箱与审批策略，新会话按对应预设固定；不改用户的 `~/.dsh/profiles/acp`。审批请求**从不由看板自动回答**：DSH 的审批就是一次沙箱升权（被拒的写入用更宽的 `sandbox_permissions` 加一句 `justification` 重试），批准即授予更宽模式，所以一律以允许 / 拒绝卡片插进聊天、session 标 `needs_attention`、卡片移到 Review，答完回 `running`。
 * **重启恢复**：服务端退出后所有非终态 session 标记为 `interrupted`，卡片保留原列，用户可 restart；不自动重跑 agent。DSH 的聊天记录与 `nativeSessionId` 都已持久化：重启后旧卡片仍可打开查看完整对话，并用 **Resume session** 接回原会话（见上一条）；**Start new session** 则是全新会话（旧 session 记录与聊天文件保留到卡片被删除）。
-* **边界**：看板 agent 作为宿主机子进程运行（PTY 或 ACP stdio），不经过 Docker 隔离运行时；实现原理见 `docs/kanban-dsh-acp.md`；第一期没有 diff / review / commit / PR、依赖链与 auto-review。
+* **边界**：看板 agent 作为宿主机子进程运行（PTY 或 ACP stdio）；实现原理见 `docs/kanban-dsh-acp.md`；第一期没有 diff / review / commit / PR、依赖链与 auto-review。
 
 ### New task（`/new`）：工作区 + 运行时
 
 侧栏的 **New task** 只有一种模式：选一个工作区（本机目录），选运行时与模型，写清楚要做的事。
 
 * **工作区**：下拉列出所有工作区。工作区统一在侧边栏「工作区」标题右侧的 **+** 里新建（选一个本机目录，可命名；macOS 桌面 App 会直接打开系统原生文件夹选择器），本页只负责选择已有工作区；没有工作区时提交会被禁用，并提示去侧栏新建。
-* **运行时**：`/api/runtimes?usableInTask=true` 全量列表——本机 harness（OpenCode / Pi / Codex / Claude Code / DSH）与 Docker 隔离运行时并列可选，不按隔离级别过滤；工作区决定挂载哪个目录，运行时决定 agent 进程跑在哪。
+* **运行时**：`/api/runtimes?usableInTask=true` 提供可选的本机 harness（OpenCode / Pi / Codex / Claude Code / DSH）；工作区决定在哪个本机目录运行，运行时决定使用哪个 harness。
 * **模型**：harness-native 运行时显示「使用 harness 账号」（它用自己的登录态与默认模型），其余走模型列表。
 * **默认值**：工作区上的 `runtimeId` / `modelId` 是新任务的默认值，切换工作区会重新解析；用户手动选过之后以手选为准。
 * **提交**：`POST /api/runs`，任务直接在 `workspace.path` 里原地执行。没有 Base ref / Working branch / Branch mode / Validation 这些输入项。
@@ -412,7 +410,7 @@ Runs 页每个产生过 native session 的 Run 在操作列提供 **copy session
 
 **Users interact with Tasks. The system executes Runs.** Task 是产品界面，Run 是执行细节。
 
-一个 Task 可以跨多个 Run 持续存在：Workspace 保存工作成果，同 Harness 使用 Native Resume，不同 Harness 通过 Handoff 完成交接，Runtime Container 根据执行需要动态创建和销毁。
+一个 Task 可以跨多个 Run 持续存在：Workspace 保存工作成果，同 Harness 使用 Native Resume，不同 Harness 通过 Handoff 完成交接。
 
 ### 任务删除与恢复（软删除 + 30 天保留）
 
@@ -423,38 +421,24 @@ Runs 页每个产生过 native session 的 Run 在操作列提供 **copy session
 
 ### Task 可用的 Runtime（usableInTask）
 
-每个 Runtime 记录带 `usableInTask` 属性：**是否可作为 Task 的执行目标**。可用列表由后端给出——`GET /api/runtimes?usableInTask=true` 返回启用的、允许执行任务的 Runtime，New task 与 Task Thread 页面渲染这个列表（不自行派生）；服务端在 submit / continue 时做同一校验，目标 Runtime 不可用即拒绝（`code: "runtime-not-usable"`），所以前端过滤不可能被 API 绕过。接管（adopt）来的会话不受此限制、照常进入 Task（接管只投影历史、不执行模型），但继续执行时同样要过这道校验。
+每个 Runtime 记录带 `usableInTask` 属性，声明它是否允许作为 Task 的执行目标。New task 与 Task Thread 使用 `GET /api/runtimes?usableInTask=true` 提供的可选列表；服务端也会在提交与继续时拒绝不可用的执行目标。接管本地会话只投影历史、不执行模型；继续执行仍需支持的 Runtime。
 
-取值来源是 kind 级默认表，创建 Runtime 时写入，显式传入的值优先：
+内置本地 Harness（`opencode`、`pi`、`codex`、`claude-code`、`dsh`）默认可用于任务；`mock` 是测试替身，`custom` 需要注册适配器。`usableInTask` 不能让不支持的执行方式变得可用。
 
-| kind | 默认 `usableInTask` |
-| --- | --- |
-| `opencode` / `pi` / `dsh` | `true` |
-| `codex` / `claude-code` / `docker` / `mock` / `custom` | `false` |
+### Docker 运行时已下线
 
-Runtimes 页每行提供 **allow / disallow in tasks** 切换，想用某个 kind 时翻开即可。表格只保留身份与状态列，点击任意一行弹出该 Runtime 的完整属性窗口（含同样的操作按钮）。**删除前会问一次，问的是名字不是 id**（「删除 Mock Agent？」而不是「删除 rt_mvven…？」）；删除或开关失败时表格上方出现一条红色提示写明失败原因，列表本身仍然可读——这三个操作以前是裸 `await`，失败会变成 unhandled rejection，按钮像没点一样。绕过 UI 直接把任务提交到不可用 Runtime 会以 `runtime-not-usable` 明确失败，而不是等到 harness 启动才炸（没有运行适配器的 kind 仍会以 `No adapter registered for runtime kind "…"` 失败）。
-
-### 容器生命周期
-
-| 模式 | 行为 |
-| --- | --- |
-| `ephemeral`（默认） | 每个 Run 新建容器，Run 结束/失败/取消/超时后销毁 |
-| `keep-alive` | Run 结束后容器保留 `idleTimeoutMs`（默认 10 分钟），期间同 Runtime+Workspace 的下一个 Run 通过 `docker exec` 复用；空闲超时自动销毁。重启后从**持久记录**恢复剩余窗口：取最新使用该容器的 Run 的结束时间 + 它的 lifecycle idle timeout（label 创建后不可变、复用容器仍带首次创建的 Run，只用于识别身份，不作为时间来源）；没有已结束 Run 背书（进程死于 Run 中途）或最新 Run 是取消/超时的容器直接销毁，绝不交给后续 Run 复用（v4 §24）。恢复只处理 `agentfabric.task` 指向本部署已知 Task 的容器——`docker ps` 是 daemon 级的，共享 daemon 上其他部署的容器既不收养也不销毁 |
-| `persistent` | 长期存活容器（Daemon 场景），容器不被销毁 |
-
-生命周期属于 **Task**，在创建 Task 时选定，此后**不可修改**：该 Task 的每一个 Run（首轮、continue、retry、handoff）都继承同一个策略，不存在中途漂移。它既不是 Runtime 的属性（同一个 Runtime 服务需求不同的 Task），也不是按 Run 的覆盖项（下一轮悄悄换回另一种策略，正是这个模型要消除的意外）。
-
-创建时未指定即 `ephemeral`，该决定在创建那一刻固化到 Task 记录上（`taskLifecycle()`），Run 创建时原样拷贝一份快照——因此没有任何读取路径需要推导、兜底或修补这个值。
-
-`GET /api/containers/kept` 与 `af containers kept` 可查看 keep-alive 保留中的容器。
+* **新配置**：API 拒绝 `kind: "docker"`、`containerized: true` 和隔离执行声明（`runtime-unavailable`）；`image`、`command` 等容器专用字段也不再接受（`config-invalid`）。`af runtimes add` 需要显式指定受支持的 `--kind`；`--image`、`--command`、`--isolated` 和 `--containerized` 已移除，显式 `--host` 仍可用。`af run` 不再接受 `--lifecycle` 或 `--idle-timeout`，原有容器生命周期模式不再执行。Docker 设置页、`GET /api/docker/status`、`GET /api/containers/kept` 和 `af containers kept` 也已移除。
+* **历史记录**：存量 `kind: "docker"` 或 `containerized: true` 的 Runtime 仍可通过 `GET /api/runtimes` 或 `af runtimes list --json` 查看，但不会出现在任务可选列表中。`GET /api/runtimes/:id/isolation` 返回 `unavailable` 以及处理指引，尝试执行返回 `runtime-unavailable`。即使本机装有同种 Harness，也不会自动切到本地运行。
+* **旧数据**：旧 `type: "volume"` Workspace 和容器 Native State 只提供元数据查询；实际卷和状态文件原地保留，AgentFabric 不读取、不挂载、不删除，也不迁移。旧卷工作区不可执行（`workspace-unavailable`）。历史 Task / Run 仍可查看，但原容器会话不能在本机 Resume。需要继续工作时，请选择独立的受支持本地 Runtime 和本机工作区，启动新会话。
+* **范围**：下线的是 AgentFabric 自身的 Docker 执行后端，不限制用户在项目或本地 Harness 中自行使用 Docker。
 
 ### Workspace
 
-Workspace 是持久、Runtime-neutral 的一等资源，**就是一个本机目录**（`path` 为绝对路径），不是 Runtime Container，也不是平台生成的副本。
+Workspace 是持久、Runtime-neutral 的一等资源，**就是一个本机目录**（`path` 为绝对路径），不是平台生成的副本。
 
 * **Create / Import**：新建空目录，或导入已有本地目录（`POST /api/workspaces`、`/api/workspaces/import`）。
 * **Defaults**：可选 `runtimeId` / `modelId`，作为新任务的默认运行时与模型；任务可覆盖。
-* **Attach**：Run 时挂载进容器（Docker 运行时）或作为进程 cwd（本机 harness）。
+* **Attach**：Run 将目录作为本机 harness 进程的 cwd。
 * **Save**：Run 结束后校验并记录 `lastSavedAt` / `lastSavedRunId`；目录消失时 `status = "missing"`。
 * **Usage**：`GET /api/workspaces/:id/usage` 查看被哪些 Task/Run 引用。
 
@@ -472,11 +456,11 @@ Runtime / Model           （可选覆盖工作区的默认值）
 
 ### Workspace：本机目录
 
-**Workspace 就是本机上的一个目录**，不是托管副本，也不是 Runtime Container。
+**Workspace 就是本机上的一个目录**，不是托管副本。
 
 * **唯一一等实体**：`path` 是绝对路径，`name` 是显示名；可选 `runtimeId` / `modelId` 作为新任务的默认值，可选 `board` 保存看板设置。没有 `projectId` / `ownership` / `workingBranch` / `baseCommitSha`。
 * **原地执行**：Task 的 `workspaceId` 指向它，agent 进程的 cwd 就是 `path`。平台不复制、不接管、不删除这个目录。
-* **Durable**：Runtime Container 生命周期 ≠ Workspace 生命周期。容器可随时销毁重建，目录与其中未提交的修改始终保留。
+* **Durable**：Run 结束后，目录与其中未提交的修改保留。
 
 ### Run：一个 Task 可以拥有多个 Run
 
@@ -488,11 +472,9 @@ Run 保留粗粒度 `status`（Pending → Starting → Running → Completed / 
 task.created → workspace.preparing → runtime.preparing → agent.running → cleanup → completed / failed / cancelled
 ```
 
-### Runtime：disposable execution environment
+### Runtime：本地执行环境
 
-Runtime 是**可销毁的执行环境**。每次 Run 按 **Task 的 lifecycle 策略**创建容器（默认 `ephemeral`：Run 结束即销毁；策略在创建 Task 时选定，见「容器生命周期」）。Workspace 与 Runtime Native State 以挂载方式注入。
-
-Runtime 声明自己的 **execution backend**（`executionBackend: "isolated" | "host"`，旧记录由 `containerized` 推导）。它描述执行位置（容器内 / 宿主机），UI 与诊断读它；任务不按隔离级别做准入判断，本机 harness 与 Docker 运行时都可执行同一工作区。容器销毁不会影响 Workspace，也不会影响 Harness 的 Native Session。
+Run 在服务端所在机器启动本地 Harness 进程。Workspace 是进程的工作目录，原生会话状态由 Harness 保存；两者都不随 Run 结束而清理。AgentFabric 不为本地进程提供容器沙箱。
 
 ### Supervisor：execution lifecycle 的负责人
 
@@ -500,11 +482,11 @@ Runtime 声明自己的 **execution backend**（`executionBackend: "isolated" | 
 
 * **Workspace lifecycle**：prepare / attach / preserve / cleanup；
 * **Runtime lifecycle**：create / monitor / timeout / stop / cancel / destroy；
-* **Runtime provisioning**：Harness / Agent / Model / environment / Native State mount / Workspace mount；
+* **Runtime provisioning**：Harness / Agent / Model / environment / 工作目录；
 * **Execution monitoring**：process exit、heartbeat、stdout-stderr、结构化事件、cancellation、timeout；
 * **Stage recovery**：崩溃重启后按 crash 时的阶段恢复，不倒退已完成的阶段。
 
-Source（clone / fetch / checkout / branch）、Credential、Finalization、Publish、Validation 这些职责随 Project 实体一起删除。Runtime Container 内只运行 Agent Harness（Runner 侧只做启动、信号转发、输出与结构化事件转发、退出码上报）；Git 操作由 harness 自己完成。
+Source（clone / fetch / checkout / branch）、Credential、Finalization、Publish、Validation 这些职责随 Project 实体一起删除。Runner 负责启动本地 Harness、转发信号和输出、上报退出码；Git 操作由 harness 自己完成。
 
 ### Cancellation
 
@@ -568,11 +550,11 @@ Task 支持既有 Handoff / Native State / Resume：Workspace 表示**用户代�
 
 AgentFabric 只保存 Harness 原生 Session 的不透明引用（`RuntimeSessionRef`：Runtime 类型/版本、native ref、是否可 Resume、执行后端、metadata），不理解更不转换其内部结构。同 Harness 继续走 **Resume**，跨 Harness 继续走 **Handoff**。
 
-* **Runtime Native State**：Harness 用于 Native Resume 的私有状态（Session 存储、内部数据库等）由 AgentFabric 以 Opaque 目录持久化（Create / Mount / Preserve / Reattach / Delete），与 Workspace 严格区分——Workspace 是用户的工作内容，Native State 是 Harness 的私有数据。默认落在 `~/.fabric/native-state/<runtimeId>`，按 Harness 挂载到容器内对应路径（OpenCode `/root/.local/share/opencode`，Pi `/root/.pi`，可用 `runtime.config.nativeStateMountPath` 覆盖）。
-* **Resume**（同 Harness）：`continueTask` 优先用存储的 native ref 恢复 Harness 自己的 Session（本地与容器化执行语义一致）。自动 Resume 需要 **Same Harness × Same Workspace × 有效 RuntimeSessionRef × Native State 真实存在 × 当前执行方式下能力成立**；不满足时不会自动降级，需要显式 Handoff 才能开新 Session。
+* **Runtime Native State**：原生 Session、内部数据库等由本机 Harness 管理，与 Workspace 中的用户文件分开。AgentFabric 保存原生 Session 引用，不转换私有格式。
+* **Resume**（同 Harness）：`continueTask` 在 Harness、Workspace、有效原生会话引用和本地恢复能力都匹配时，用该 Harness 的原生接口继续会话。不能原生恢复时不会自动降级；在支持的目标上启动新会话需要显式选择 Handoff。
 * **Continue 的默认目标 runtime**：显式指定 > **最近一次 run 的 runtime** > task 创建时的默认 > 第一个启用的 runtime。中途换过 Harness 的 task，不带目标的「继续」落在最近干活的 Harness 上。预览（`continue-options`）与实际决策（`pickTargetRuntime`）保持同一顺序。**只有隐式回退可以降级**（最近一次/创建时的 runtime 已被删除时才落到第一个启用的 runtime）；**显式指定的 runtime 解析不到时明确报错**（`runtime-create-failed`，502），绝不静默换一个 harness 执行——那会让「继续」跑在用户没有选择的 runtime 上。
 * **Resume vs Handoff 预览**：`GET /api/tasks/:id/continue-options` 让用户在执行前明确看到即将发生的是 Resume 还是 Handoff，不生成内容。
-* **Runtime Capability**：adapter 声明 `supportsNativeSession / supportsNativeResume / supportsStreamingEvents / supportsHandoffGeneration / supportsWorkspace / supportsInteractiveExecution`，并可通过 `containerizedCapabilities` 按执行后端收窄——声明的能力必须在当前 Execution Backend 下真实可用。容器化 Runtime 未配置可用镜像时，这些能力自动收窄为 false。`GET /api/runtimes/:id/capabilities` 返回生效的能力集合。
+* **Runtime Capability**：adapter 声明 `supportsNativeSession / supportsNativeResume / supportsStreamingEvents / supportsHandoffGeneration / supportsWorkspace / supportsInteractiveExecution`。`GET /api/runtimes/:id/capabilities` 返回生效的能力集合；已下线的执行方式没有可用能力。
 
 ### Handoff ≠ Summary
 
@@ -645,59 +627,22 @@ Checkpoint 模型不可用（未配置 provider/model、调用失败、回答不
 
 ## Harness
 
-每个 Harness 是有明确执行契约的 Runtime kind。除 Docker / Mock 外，它们都是 **harness-native** 认证：使用自己账号登录与套餐额度，AgentFabric 只检测「已安装 / 已登录 / 可用」，**不读取、不复制、不保存**任何 credential，也绝不把订阅转换成 AgentFabric Provider。harness-native Runtime 不注入模型默认值，Usage / Cost 只采用 CLI 自报数字。
+每个 Harness 是有明确执行契约的 Runtime kind。OpenCode / Pi 使用 AgentFabric Provider / Model；Codex / Claude Code / DSH 使用 **harness-native** 认证：使用自己账号登录与套餐额度，AgentFabric 只检测「已安装 / 已登录 / 可用」，**不读取、不复制、不保存**任何 credential，也绝不把订阅转换成 AgentFabric Provider。harness-native Runtime 不注入模型默认值，Usage / Cost 只采用 CLI 自报数字。
 
 | Kind | 执行 | 认证 | 原生 Resume |
 | --- | --- | --- | --- |
-| `opencode` | 本地 + 容器 | AgentFabric Provider / Model | `opencode --session <id>` |
-| `pi` | 本地 + 容器 | AgentFabric Provider / Model | `pi --session <id>` |
+| `opencode` | 本地 | AgentFabric Provider / Model | `opencode --session <id>` |
+| `pi` | 本地 | AgentFabric Provider / Model | `pi --session <id>` |
 | `codex` | 仅本地 | harness-native（ChatGPT 登录） | `codex exec resume <id>` |
 | `claude-code` | 仅本地 | harness-native（Claude.ai 登录） | `claude --resume <id>` |
-| `dsh` | 本地 + 容器 | harness-native（DeepSeek 账号） | `--session-id <id>`（受限，见下） |
-| `docker` | 容器 | — | — |
+| `dsh` | 本地 | harness-native（DeepSeek 账号） | `--session-id <id>`（受限，见下） |
 | `mock` | 本地 | — | — |
 
-OpenCode / Pi / DSH 本地适配器依赖本机已安装的 CLI（`AGENTFABRIC_OPENCODE_BIN` / `AGENTFABRIC_PI_BIN` / `AGENTFABRIC_DSH_BIN` 可覆盖；OpenCode 适配器面向 **v2** CLI，本地装 1.x 会因未知 flag 失败）。**三个容器化 Runtime 都必须显式配置镜像**（`runtime.image`，或用 `AGENTFABRIC_OPENCODE_IMAGE` / `AGENTFABRIC_PI_IMAGE` / `AGENTFABRIC_DSH_IMAGE` 覆盖），未配置时**拒绝启动**并提示契约——参考镜像见 `docker/` 下的三个 Dockerfile，一次构建全部：
-
-```bash
-bash scripts/build-harness-images.sh            # 或只构建一部分：… opencode / … pi / … dsh
-af runtimes add "OpenCode (containerized)"  --kind opencode --isolated --image agentfabric-opencode:latest
-af runtimes add "Pi Agent (containerized)"  --kind pi       --isolated --image agentfabric-pi:latest
-af runtimes add "DSH (containerized)"       --kind dsh      --isolated --image agentfabric-dsh:latest
-```
-
-镜像默认以 ENTRYPOINT 为 harness；无 entrypoint 的镜像可设 `runtime.config.containerCommand`。
-
-**容器化 Harness 的认证在容器内解析，与宿主无关**：宿主是否装了 CLI、是否登录过，不决定容器里的 Run 能不能跑（宿主侧的可用性探测只作用于本地执行）；容器缺凭据时由 Harness 自己在 Run 内报错（DSH 报 `MISSING_CREDENTIAL`）。因此容器化 Runtime 的凭据要么预置进它挂载的 Native State，要么通过 Runtime env / Secrets 注入。
-
-## 容器化 Runtime 镜像
-
-`docker/` 下的 Dockerfile 是各 Harness 的参考镜像，都满足同一条 **Harness Execution Contract**（`docs/harness-image-contract.md`）：Harness CLI 已安装、ENTRYPOINT 就是 Harness、Workspace 挂到 `/workspace`、Native State 挂在各自约定路径、stdout 输出该 Harness 的协议、Native Resume 参数可用，以及 **python3 与 curl 可用**。
-
-| 镜像 | Kind | Native State 挂载点 | 说明 |
-| --- | --- | --- | --- |
-| `agentfabric-opencode:latest` | `opencode` | `/root/.local/share/opencode` | `docker/opencode.Dockerfile`；派生自官方 v2 镜像 |
-| `agentfabric-pi:latest` | `pi` | `/root/.pi` | `docker/pi.Dockerfile`；无官方镜像 |
-| `agentfabric-dsh:latest` | `dsh` | `/root/.dsh` | `docker/dsh.Dockerfile`；无官方镜像 |
-
-**为什么 OpenCode 也要自建**：官方镜像 `ghcr.io/anomalyco/opencode` 是只带 ripgrep 的极简 Alpine 构建，**没有 python3 也没有 curl**，不满足契约第 7 条。`docker/opencode.Dockerfile` 从它派生，只 `apk add python3 curl`，ENTRYPOINT 与其它一切都不动。
-
-**OpenCode 基础镜像钉在 v2**（`ARG OPENCODE_BASE=…:2.0.26`）：`latest` 标签至今仍解析到 1.19.0，而 Adapter 面向 v2 协议——`--variant` 已被删除（variant 改为 `-m provider/model#variant`），且 `run` 会拉起后台常驻进程并缓存首次读到的配置（每个 Run 因此带 `--standalone`）。用 `latest` 构建出的 v1 镜像与 Adapter 不匹配，故 Dockerfile 显式钉版。基础镜像用 `--build-arg OPENCODE_BASE=<镜像>` 可换（内网 mirror 或更新到已验证的 2.x tag）。
-
-```bash
-bash scripts/build-harness-images.sh            # 构建 pi + dsh（AGENTFABRIC_IMAGE_TAG_PREFIX 可改前缀）
-```
-
-`docker/dsh.Dockerfile` 有两个 DSH 特有的取舍，改动前值得先读：
-
-* **镜像里不预置 profile**。DSH 把 `$DSH_HOME/profiles/<name>` 与 sessions、credentials 放在同一个 home 下，而 AgentFabric 把整个 `/root/.dsh` 当作该 Runtime 的 Opaque Native State 挂进去——镜像里烤进去的 profile 目录每次 Run 都会被挂载遮蔽。DSH 会在首次使用时自行重建缺失的 headless profile，且 headless bundle 从全局安装解析，所以构建期不需要（也不该）执行 `dsh plugin add`。
-* **`dsh` 版本被钉住**。`@deepseek-ai/dsh-headless` 的 `latest` dist-tag 落后于 CLI（对 0.2.x 的 CLI 是 `0.0.1-rc.1`），装上这一对会让 DSH 以 peerDependencies 不兼容为由拒绝该插件。钉住 CLI 版本保证镜像可复现；升级用 `--build-arg DSH_VERSION=<version>`。
-
-容器化 DSH 的原生 resume 与本地一致：Native Session 落在挂载的 Native State 里，容器销毁后用 `--session-id` 恢复。
+OpenCode / Pi / DSH 本地适配器依赖本机已安装的 CLI（`AGENTFABRIC_OPENCODE_BIN` / `AGENTFABRIC_PI_BIN` / `AGENTFABRIC_DSH_BIN` 可覆盖；OpenCode 适配器面向 **v2** CLI，本地装 1.x 会因未知 flag 失败）。
 
 ### 事件映射与 Usage
 
-Local 与 Docker 共用同一个 Harness Parser（事件 / Session Ref / Usage / 错误），Execution Backend 只做传输：容器的 stdout/stderr 以原始行流交给对应 Harness Adapter，由同一套解析器处理。
+Harness Adapter 解析本地进程输出，提取标准事件、原生 Session 引用、Usage 和错误。
 
 * **Pi**（`pi --print --mode json`）：`session` 头、`agent_start/end`、`turn_start/end`、`message_start/update/end`、`tool_execution_start/update/end` → `run.progress` / `agent.message` / `agent.thinking` / `tool.started` / `tool.progress` / `tool.completed` / `runtime.error`。
 * **OpenCode**（`opencode run --standalone --format json`，v2）：`step_start` / `text` / `reasoning` / `tool_use` / `step_finish` / `error`（每行携带 `sessionID`）→ 同一套标准事件。v2 的 `tool_use` part 用 `id` 承载 call id（v1 是 `callID`）、错误用 `error.type` 承载类型（v1 是 `error.name`），Adapter 两者都读。**已知上游缺陷**：v2 CLI 的 stdout 转发会丢掉最后一步的 `step_finish`（[opencode#53207](https://github.com/anomalyco/opencode/issues/53207)；下游报告 [multica#8892](https://github.com/multica-ai/multica/issues/8892)）。实测（2.0.21/2.0.26）稳定复现：服务端事件流与 session DB 里最后一步的 `tokens`/`cost` 完整存在（`session.step.ended`），丢的是 CLI——`session.wait()` 落定后转发循环进入 finalizing、只放行不带 usage 的 `session.execution.*`，最后一步的 `step_finish` 因此到不了 stdout。后果：v2 下 Run 的 Usage / Cost 少算最后一步（纯文本回答的 Run 显示为 0），中间工具步的 `step_finish` 照常输出。这是 CLI 的行为，不是 Adapter 的解析问题。
@@ -707,17 +652,17 @@ Local 与 Docker 共用同一个 Harness Parser（事件 / Session Ref / Usage /
 
 无法识别但有价值的事件保留为 raw debug 事件，不丢失。真实 Usage / Cost 从权威事件解析（Pi `message_end.message.usage`、OpenCode `step_finish` 的 `tokens`+`cost`）写入 Run Usage 并产生 `usage.updated` 事件。
 
-Pi 新 Run 永远不用 `--no-session`：走正常 Session 模式，创建并把 Native Session 持久化到 Runtime Native State，随后任意容器销毁后都能用 `--session <id>` 真实恢复。
+Pi 新 Run 永远不用 `--no-session`：走正常 Session 模式，让本机 Pi 保存 Native Session，后续通过 `--session <id>` 恢复。
 
 ### Codex Local
 
-直接使用本机已安装的 `codex` CLI。AgentFabric 只通过 `codex --version` / `codex login status` 检测可用性，未登录时 Run 快速失败并给出 `codex login` 修复指引。容器化被明确拒绝。
+直接使用本机已安装的 `codex` CLI。AgentFabric 只通过 `codex --version` / `codex login status` 检测可用性，未登录时 Run 快速失败并给出 `codex login` 修复指引。
 
 **本地 Thread 发现与读取**走 `codex app-server` 的 JSON-RPC（`thread/list` / `thread/read` / `thread/turns/list`），按 cwd / 最近更新过滤，包含 cli / vscode / exec 三类来源，只读地取出用户输入、Agent 回复与 Tool Activity——不解析 `~/.codex` 内部文件，也绝不触发新的模型请求。
 
 ### Claude Code Local
 
-使用本机已安装的 `claude` CLI 非交互模式。AgentFabric 只通过 `claude --version` / `claude auth status` 检测可用性，未登录时 Run 快速失败并给出 `claude login` 修复指引。容器化被明确拒绝。
+使用本机已安装的 `claude` CLI 非交互模式。AgentFabric 只通过 `claude --version` / `claude auth status` 检测可用性，未登录时 Run 快速失败并给出 `claude login` 修复指引。
 
 Claude Code 官方只提供 `--resume <id>`（无 list 命令），因此发现走本地 transcript（`~/.claude/projects/<encoded-cwd>/<session-id>.jsonl`）——相关解析被严格限制在 Claude Code Adapter 内（`packages/runtimes`），不泄漏进 AgentFabric Core，且防御性处理未知行类型；读取不触发任何模型请求。
 
@@ -727,11 +672,11 @@ DSH 官方 headless bundle（`@deepseek-ai/dsh-headless`）提供完整的无头
 
 `--session-id` 采纳 DSH 持久化的 Session，但 headless 的组成里没有 agent preset，DSH 的采纳校验因此**拒绝一切带 preset 的会话**——即 Desktop / Web surface 建的全部会话；同时也拒绝子代理/分叉会话，以及记录 cwd 与本次运行工作目录不一致的会话。这些校验全部由 DSH 自己在任务开始前强制执行，AgentFabric 原样透传其报错。所以 DSH 会话的完整图景是：Desktop/Web 会话——发现、读取、接管收历史，继续时走 Handoff 或其他 Runtime；只有 headless 自己建的会话能被 `--session-id` 原生续跑。
 
-DSH 没有官方运行镜像，容器化执行需自备镜像（参考 `docker/dsh.Dockerfile`，原生状态挂载点 `/root/.dsh`）：容器内自带 CLI 与 headless profile，宿主侧的 CLI / profile / 凭据检测不参与容器化 Run 的判定。容器里的凭据要么是预置进 Native State 的 DSH 自己的 `.credentials.yaml`，要么通过 Runtime env / Secrets 注入（如 `DEEPSEEK_API_KEY`）；两者都没有时 DSH 在 Run 内报 `MISSING_CREDENTIAL` 并以退出码 1 结束。**turn 内的失败**（凭据缺失、provider 报错等）DSH 仍然会发 `final`，因此失败原因只出现在 `turn_end` 的 reason 里——适配器把它转成 `runtime.error`（保留 DSH 自己的 message 与 code），Run 不会只剩一个裸退出码。
+**turn 内的失败**（凭据缺失、provider 报错等）DSH 仍然会发 `final`，因此失败原因只出现在 `turn_end` 的 reason 里——适配器把它转成 `runtime.error`（保留 DSH 自己的 message 与 code），Run 不会只剩一个裸退出码。
 
 DSH 没有 headless 侧的系统提示词 flag，Agent Profile 的系统指令以前置块拼进任务文本交付（与 Codex 同法）。
 
-看板（Kanban）的 DSH 卡片走的是**另一条** DSH 路径：`dsh --profile acp` 以 ACP stdio 进程运行，由 AgentFabric 自己渲染对话（见「Kanban」一节），不产生 Run 事件、不经过这里的 headless 适配器；本节关于 headless profile、`--session-id` 采纳校验与容器化的描述都只适用于 Task / Run。
+看板（Kanban）的 DSH 卡片走的是**另一条** DSH 路径：`dsh --profile acp` 以 ACP stdio 进程运行，由 AgentFabric 自己渲染对话（见「Kanban」一节），不产生 Run 事件、不经过这里的 headless 适配器；本节关于 headless profile、`--session-id` 采纳校验的描述都只适用于 Task / Run。
 
 ### 系统指令交付
 
@@ -783,8 +728,6 @@ Web UI 侧边栏 Resources 组的 **Native sessions**（`/sessions`）是本地 
 Execution Policy 在 Run 中强制执行：
 
 * `maxDurationMs` 超时、`maxModelCalls` / `maxTokens` / `maxCost` 超限即中止 Run（failed）；
-* `cpu` / `memory` 传给容器；
-* `network.enabled=false` 时容器 `--network none`；
 * `shell` / `toolPermissions` 与 `autoApprove`（如 OpenCode `--auto`）传递给 Harness Adapter。OpenCode 侧 `toolPermissions` 只认 v2 规范工具名：`apply_patch` / `edit` / `execute` / `glob` / `grep` / `list` / `question` / `read` / `shell` / `skill` / `subagent` / `todowrite` / `todoread` / `webfetch` / `websearch`（v1 的 `bash` / `write` / `patch` / `task` 会收到 "unknown tools" 告警并被忽略）。
 
 默认 Run 超时 `DEFAULT_RUN_TIMEOUT_MS` = 30 分钟。Policy 可在 Agent Profile、Task、Run 各层给出，Run 级覆盖 Task 级。
@@ -814,11 +757,7 @@ Execution Policy 在 Run 中强制执行：
 
 ## Proxy
 
-全局出网代理（Settings → 代理 / `config.proxy`）。默认关闭；打开后每个**新启动**的 Harness 进程收到标准代理环境变量，正在运行的进程与 AgentFabric 服务器本身不受影响。支持 `http` / `socks5`，容器化执行时 loopback 代理地址会改写到宿主机（`host.docker.internal`），且容器的 `NO_PROXY` 同时豁免 `host.docker.internal`——容器内对宿主机 loopback 服务（例如本地 Provider 网关）的请求直达宿主，不经代理绕行。「代理」分区提供连通性测试（`POST /api/proxy/test`）。
-
-`Docker` 分区会显示本机 Docker 的真实状态：`GET /api/docker/status` 区分**未安装**（二进制不在 PATH）、**已安装但守护进程没运行**（CLI 在，daemon 连不上，并给出 socket 路径与原始报错）与**可用**（带服务端版本）。Docker 运行时需要本机 Docker 可用；没有可用的 Docker 时这个分区就是唯一能告诉你要修什么的地方；旁边的「重新检测」按钮按需重新探测。
-
-**Provider base URL 与容器**：Provider 的 base URL 指向宿主机 loopback（`127.0.0.1` / `localhost` / `::1`，如本地模型网关）时，容器化 Run 生成的 harness 配置（pi `models.json` / opencode `opencode.json`）会自动改写为 `host.docker.internal`——容器内的 `127.0.0.1` 是容器自己，不改写则每次模型请求都连接失败。宿主执行（非容器化）保持原值不变。
+全局出网代理（Settings → 代理 / `config.proxy`）。默认关闭；打开后每个**新启动**的 Harness 进程收到标准代理环境变量，正在运行的进程与 AgentFabric 服务器本身不受影响。支持 `http` / `socks5`。「代理」分区提供连通性测试（`POST /api/proxy/test`）。本地执行保持 Provider base URL 的原值。
 
 ## 数据与安全
 
@@ -843,8 +782,6 @@ Execution Policy 在 Run 中强制执行：
 # 每次出现追加一个值：`--tool read --tool edit` 得到两个工具；给 `providers update`
 # 传 --header 同样生效（此前被静默丢弃）；`providers --enabled false` 可把已禁用的
 # provider 重新启用或禁用，未传则 update 保持原值、add 默认启用。
-# runtimes add --command 按 shell 引号切分：--command 'codex exec "fix the bug"'
-# 是三个 argv，而不是五个。
 
 # Provider / Model
 af providers list | add | update | remove
@@ -857,10 +794,6 @@ af models add gpt-4o --provider <provider-id> --alias gpt-4o
 af runtimes list | add | enable | disable | remove
 af runtimes add "OpenCode" --kind opencode
 af runtimes add "Pi Agent" --kind pi
-# --isolated（或 --containerized）声明容器执行，必须同时给出 --image；
-# --host 声明在宿主机执行。两者都可用于任何工作区任务。
-af runtimes add "My Docker" --kind docker --isolated --image node:22-alpine --command "sh -c echo hi"
-
 # Workspace / Agent Profile / Secrets
 af workspaces add repo --path /path/to/code
 af workspaces import legacy --path /existing/project    # 导入已有目录
@@ -875,10 +808,9 @@ af tasks detail <task-id>        # Workspace / Runtime / phase / retry
 af tasks cancel <task-id>        # 终止 Runtime，Workspace 保留
 af tasks retry-run <task-id> "继续修剩下的"   # 新 Run，复用同一 Workspace
 
-# 提交任务（lifecycle 在此选定，此后该 Task 全程沿用）
+# 提交任务
 af run "分析当前代码库并修复所有 failing tests" --from-repo --follow
 af run "给 README 补充用法" --runtime <rt> --model <model> --workspace <ws> --timeout 600000
-af run "..." --lifecycle keep-alive --idle-timeout 600000
 af run "..." --no-wait
 
 # 长期任务 / Handoff / 原生 Session
@@ -887,8 +819,7 @@ af tasks continue <task-id> "继续修剩下的两个测试" --mode auto --notes
 af tasks continue <task-id> "switch harness" --runtime <other-rt>   # 跨 Harness → Handoff
 af handoffs list [--task <id>] | show <id> | notes <id> "补充约束"
 af runtime-sessions [--task <id>]
-af native-states list [--runtime <rt-id>] | remove <state-id>
-af containers kept
+af native-states list [--runtime <rt-id>]  # 只读历史元数据
 
 # Runs / Artifacts / Usage / Config
 af runs list | show <run-id> --follow | logs <run-id> | cancel <run-id>
@@ -915,7 +846,7 @@ const myAdapter: AgentRuntimeAdapter = {
     ctx.recordUsage({ inputTokens: 10, outputTokens: 5, modelRequests: 1 });
     return { exitCode: 0 };
   },
-  async cleanup(ctx) { /* 清理容器/进程 */ },
+  async cleanup(ctx) { /* 清理本地进程资源 */ },
 };
 
 const registry = buildRegistry(); // 或 new RuntimeRegistry()
@@ -933,19 +864,16 @@ packages/
              Runtime 协议、Handoff 组装与渲染、Policy、Proxy、生命周期、
              Kanban 领域（看板工作区=Workspace / Card / 会话句柄与列规则，投影到 Task + Run）
   runtimes/  Runtime Adapters：mock / opencode / pi / codex / claude-code /
-             dsh / docker，以及各 Harness 的本地会话探测与 Execution Backend
+             dsh，以及各 Harness 的本地会话探测与进程启动
   server/    Express REST API + SSE + 静态 Web UI 托管 +
              Kanban 会话（node-pty 终端 / DSH ACP 聊天 / WebSocket / agent 启动契约）
   cli/       af 命令行（对接 REST API）
   web/       React + Vite Web UI
-docker/      opencode.Dockerfile / pi.Dockerfile / dsh.Dockerfile（容器化 Harness 的参考镜像）
-docs/        harness-image-contract.md（容器化 Harness 镜像必须满足的契约）、
-             ui-design-system.md（视觉令牌与组件验收标准）、
+docs/        ui-design-system.md（视觉令牌与组件验收标准）、
              interaction-audit-2026-10-25.md（历史交互审查报告）、
              refactor-verification-2026-11-01.md（历史重构核查报告）、
              kanban-dsh-acp.md / .html（Kanban 卡片驱动 DSH 的 ACP 实现原理，HTML 为可视化版）
-scripts/     build-harness-images.sh（构建 Harness 镜像）、
-             e2e-workspace-board-task.mjs（工作区→看板→Task 执行走查，`npm run e2e`）、
+scripts/     e2e-workspace-board-task.mjs（工作区→看板→Task 执行走查，`npm run e2e`）、
              fix-node-pty.js（修复 node-pty 预建 spawn-helper 的可执行位）
 ```
 
@@ -953,15 +881,13 @@ scripts/     build-harness-images.sh（构建 Harness 镜像）、
 
 * 成本为内置价格表的估算值；harness-native Runtime 只采用 CLI 自报成本，绝不按 API 定价估算套餐 Run 成本。
 * 持久化使用 JSON 文件，面向单机部署。
-* Codex / Claude Code 仅支持本地执行，容器化被明确拒绝。
-* DSH 没有官方容器镜像，容器化执行需自备镜像（参考 `docker/dsh.Dockerfile`）；Pi 同理（`docker/pi.Dockerfile`）。两者都不会自动构建镜像，也不会回退到普通 node 镜像——未配置 `runtime.image` 时拒绝启动。
-* Network `allowedHosts` / `blockedHosts` 与 Filesystem `allowedPaths` / `deniedPaths` 未做细粒度强制（仅支持整体开关与只读挂载：`enabled=false` → `--network none`，`readOnly` → 只读挂载）。agent 容器遵守这个整体开关。
+* Runtime 在本机执行；AgentFabric 不强制进程的 CPU / 内存、网络或文件系统隔离。Harness 自身的权限控制不受影响。
 * Agent Profiles 的 Web UI 入口未开放（API 与 CLI 可用）。
 * Workspace 的 Snapshot / Fork / Diff 等高级能力未提供。
 * **Secret 加密不做数据迁移**：升级前写入的明文 Secret 在读取时按 `secret-legacy-format` 明确报错，需要重新录入一次（值本身无法从旧记录恢复）。`secret.key` 必须随数据目录一起备份，丢失后已加密的值不可恢复。
 * 通知只在**终态**触发一次，没有「开始 / 进度 / 卡住」类事件，也没有按事件类型分别配置订阅。
 * **Kanban（v13）本期边界**：
-  * Agent 作为宿主机子进程（PTY 或 ACP stdio）直接运行（Direct）或在本机 git worktree 中运行，不经过 Docker 隔离运行时（Direct 在宿主执行；Worktree 用本机 git worktree）。
+  * Agent 作为宿主机子进程（PTY 或 ACP stdio）直接运行（Direct）或在本机 git worktree 中运行。
   * Worktree 只支持工作区根自身是 Git 仓库；worktree 不自动删除、不自动 commit；multi-git / google-repo / 普通目录只能用 Direct。
   * 同一个看板工作区允许多个 Direct 会话并行，没有单写者锁；并发改动由 agent 自行处理。
   * 第一期没有 diff / review / commit / PR、依赖链与 auto-review；Review 列只表示「agent 完成一轮」，不是代码审查。
@@ -981,7 +907,7 @@ npm run build                                    # 构建全部 workspace（含 
 
 测试脚本按 glob 收集 `src/*.test.ts`（core / runtimes / server），新增测试文件不需要改配置。
 
-core 测试覆盖 store / secret / mock run / cost / event bus / policy，容器生命周期策略与 keep-alive 租约，同 Harness Native Resume 与跨 Harness Handoff，Handoff 上下文选择、预算账目与渲染语义，能力声明与随执行后端收窄，以及看板重启恢复（`kanbanRecovery.test.ts`）。
+core 测试覆盖 store / secret / mock run / cost / event bus / policy，同 Harness Native Resume 与跨 Harness Handoff，Handoff 上下文选择、预算账目与渲染语义，Runtime 能力声明，以及看板重启恢复（`kanbanRecovery.test.ts`）。
 
 `packages/server/src/auth.test.ts` 覆盖本地 API 认证（Bearer / Cookie / 拒 query string / loopback CORS）、大小写变体的 API 路径同样要求认证、api-key reveal 确认、config 往返（脱敏 URL 与 header 掩码不被写回覆盖；掩码但无存储值 → 400 `config-invalid`；畸形 JSON → 400 `invalid-request`）与优雅停机。
 
@@ -995,13 +921,9 @@ npm run e2e          # 工作区 → 看板 → Task 执行，走查三者的连
 
 `scripts/e2e-workspace-board-task.mjs` 起一个临时端口的服务端与临时 `dataDir`，证明平台背后那条链真的通：一个目录成为工作区、工作区上的卡片启动一个 agent、这一轮落到 Run 与 Task、归档保留结果、删掉工作区不残留悬空记录。它只走 HTTP 面，不需要窗口。
 
-真实 Harness 集成测试（Pi/OpenCode × Local/Docker + 跨 Harness Handoff）默认 skip，使用真实 CLI、真实模型调用与真实容器：
+真实 Harness 集成测试（本地 Pi / OpenCode 与跨 Harness Handoff）默认跳过，使用真实 CLI 和模型调用：
 
 ```bash
 AGENTFABRIC_REAL_INTEGRATION=1 npm test -w @agentfabric/core
-# 可选：AGENTFABRIC_PI_IMAGE=<镜像>（否则自动从 docker/pi.Dockerfile 构建）
-#       AGENTFABRIC_REAL_DEEPSEEK_KEY / DEEPSEEK_API_KEY（Pi 模型调用）
-#       AGENTFABRIC_OPENCODE_AUTH_JSON（OpenCode 容器认证，缺省复用本机 auth.json）
+# 可选：AGENTFABRIC_REAL_DEEPSEEK_KEY / DEEPSEEK_API_KEY
 ```
-
-容器化 Pi / DSH 的镜像用 `bash scripts/build-harness-images.sh` 构建（`docker/pi.Dockerfile` / `docker/dsh.Dockerfile`，契约见 `docs/harness-image-contract.md`）。离线测试用 fake harness 覆盖同一条路径（`packages/core/src/v3.test.ts` 的 dsh 用例：无镜像拒绝 → 真进容器 → 跨容器销毁 Native Resume），不需要 Docker 与真实凭据。

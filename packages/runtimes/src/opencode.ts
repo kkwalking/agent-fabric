@@ -114,25 +114,6 @@ export function opencodeBin(): string {
   return process.env.AGENTFABRIC_OPENCODE_BIN ?? "opencode";
 }
 
-/** Container image override for containerized opencode (v3 §10, plan A). */
-export function opencodeImage(): string | undefined {
-  return process.env.AGENTFABRIC_OPENCODE_IMAGE;
-}
-
-/**
- * Where the OpenCode Dockerfile reference lives. The official image
- * (`ghcr.io/anomalyco/opencode`) is a minimal Alpine build carrying only
- * ripgrep, so it fails the Harness Execution Contract's python3 + curl
- * requirement; `docker/opencode.Dockerfile` derives from it and adds
- * exactly those two tools.
- */
-export const OPENCODE_IMAGE_CONTRACT_HINT =
-  "Containerized OpenCode requires an OpenCode Runtime Image (a container whose entrypoint is the opencode CLI " +
-  "with its state under /root/.local/share/opencode, plus python3 and curl for the agent's own commands). " +
-  "Configure `image` on the runtime or set AGENTFABRIC_OPENCODE_IMAGE. " +
-  "A reference Dockerfile is provided at docker/opencode.Dockerfile in the AgentFabric repository " +
-  "( Harness Execution Contract: docs/harness-image-contract.md ).";
-
 /**
  * OpenCode harness capabilities (spec v1 §17): it owns native sessions
  * and can resume them, streams events, and works inside a workspace.
@@ -149,23 +130,9 @@ export const opencodeCapabilities: Partial<RuntimeCapability> = {
 };
 
 /**
- * Containerized capabilities (v2 §11, v3 §16/§17): a runtime image whose
- * entrypoint is the `opencode` CLI plus the opaque native-state directory
- * ($XDG_DATA_HOME/opencode → /root/.local/share/opencode) mounted by the
- * execution backend make containerized runs capability-equivalent to local
- * ones — streaming stays structured and native sessions survive container
- * destruction. Without a configured image the effective-capability
- * computation narrows these to "cannot run" (v3 §10).
- */
-export const opencodeContainerizedCapabilities: Partial<RuntimeCapability> = {
-  ...opencodeCapabilities,
-};
-
-/**
  * Maps an opencode `run --format json` line to an AgentFabric standard
  * event (v3 §6). Native event types are converted here; unknown types
- * degrade to raw debug logs so nothing is lost — identical for local
- * and containerized execution (v3 §7).
+ * are preserved as raw debug logs so nothing is lost.
  */
 export function mapOpenCodeEvent(raw: string, runId: string, seq: () => number): RunEvent | null {
   let evt: OpenCodeEvent;
@@ -355,9 +322,6 @@ const OPENCODE_TOOLS = [
   "websearch",
 ] as const;
 
-/** Where the generated config is mounted inside a container. */
-const OPENCODE_CONFIG_CONTAINER_PATH = "/root/.agentfabric/opencode.json";
-
 /**
  * Provider compatibility (v4 §4): the generated opencode.json carries the
  * full AgentFabric provider definition — npm adapter, base URL, env-
@@ -453,9 +417,6 @@ function warnUnsupportedParameters(ctx: RuntimeContext): void {
  *   followed by one rule per tool in the allowlist;
  * - an `agentfabric` agent carrying the profile's system instructions
  *   whenever they are configured.
- *
- * Local runs point at the host file directly; containerized runs mount
- * it read-only and point at the container path.
  */
 async function prepareProviderConfig(ctx: RuntimeContext): Promise<boolean> {
   if (!ctx.provider) return false;
@@ -543,15 +504,10 @@ async function prepareProviderConfig(ctx: RuntimeContext): Promise<boolean> {
       permissions,
       agent,
       builtinPassthrough,
-      containerized: Boolean(ctx.runtime.containerized),
     })
   );
 
-  if (ctx.runtime.containerized) {
-    ctx.env.OPENCODE_CONFIG = OPENCODE_CONFIG_CONTAINER_PATH;
-  } else {
-    ctx.env.OPENCODE_CONFIG = hostPath;
-  }
+  ctx.env.OPENCODE_CONFIG = hostPath;
   await ctx.emit(
     "log",
     {
@@ -573,45 +529,16 @@ async function prepareProviderConfig(ctx: RuntimeContext): Promise<boolean> {
 }
 
 /**
- * OpenCode Runtime adapter.
- *
- * One execution loop for both backends (v2 §7–§9): the adapter builds
- * the `opencode run --format json` command and hands it to the
- * execution backend — a local process or a Docker container. Either
- * way, the JSONL stdout is parsed here with the same mapper, the native
- * session id is extracted from the envelope, and a stored native
- * session reference is resumed via `--session`.
- *
- * Containerized runs mount the runtime's opaque native-state directory
- * at OpenCode's data path ($XDG_DATA_HOME/opencode) so native sessions
- * survive container destruction (v2 §15). There is no default image: the
- * official one ships neither python3 nor curl, so a runtime names an
- * image built from docker/opencode.Dockerfile (v3 §10/§11/§12 — the
- * image is part of the Harness Execution Contract).
+ * Runs `opencode run --standalone --format json`, parses its JSONL output,
+ * and resumes the harness's native sessions with `--session`.
  */
 export const opencodeAdapter: AgentRuntimeAdapter = {
   kind: "opencode",
   name: "OpenCode",
   capabilities: opencodeCapabilities,
-  containerizedCapabilities: opencodeContainerizedCapabilities,
-  nativeStateMountPath: "/root/.local/share/opencode",
   providerCompatibility: opencodeProviderCompatibility,
-  // No defaultImage on purpose (v3 §10 plan A): the official image is a
-  // minimal Alpine build without python3/curl, so it fails the contract.
-  // A containerized runtime must name an image explicitly.
 
   async run(ctx: RuntimeContext): Promise<RuntimeResult> {
-    if (ctx.runtime.containerized) {
-      const image = ctx.runtime.image ?? opencodeImage();
-      if (!image) {
-        await ctx.emit(
-          "runtime.error",
-          { error: OPENCODE_IMAGE_CONTRACT_HINT, backend: "docker", source: "opencode" },
-          { level: "error" }
-        );
-        return { error: `Containerized OpenCode refused to start: ${OPENCODE_IMAGE_CONTRACT_HINT}` };
-      }
-    }
     // Provider configuration first: OPENCODE_CONFIG must exist before
     // opencode resolves -m <provider>/<model> (v4 §1).
     const useAgentfabricAgent = await prepareProviderConfig(ctx);
@@ -619,17 +546,11 @@ export const opencodeAdapter: AgentRuntimeAdapter = {
     // This run's instruction: the rendered handoff for continuity runs,
     // otherwise the task's original prompt (spec v1 §20 Inject Handoff).
     const prompt = ctx.run.inputInstruction ?? ctx.task.prompt;
-    const hostConfig = join(ctx.dataDir, "harness-state", ctx.runtime.id, "opencode.json");
     return runHarnessCommand(ctx, {
       bin: opencodeBin(),
       args: buildArgs(ctx, useAgentfabricAgent),
       prompt,
       source: "opencode",
-      image: ctx.runtime.image ?? opencodeImage(),
-      workspaceContainerPath: "/workspace",
-      extraMounts: ctx.runtime.containerized
-        ? [{ hostPath: hostConfig, containerPath: OPENCODE_CONFIG_CONTAINER_PATH }]
-        : undefined,
       mapLine: mapOpenCodeEvent,
       extractSessionRef: extractOpenCodeSessionRef,
       parseUsage: parseOpenCodeUsage,
@@ -641,6 +562,6 @@ export const opencodeAdapter: AgentRuntimeAdapter = {
   },
 
   describe() {
-    return { needsDocker: false, needsModel: false, cli: opencodeBin(), requiresImageWhenContainerized: true };
+    return { needsModel: false, cli: opencodeBin() };
   },
 };

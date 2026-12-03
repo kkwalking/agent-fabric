@@ -162,9 +162,8 @@ async function main(): Promise<{ restart: () => void }> {
     }, SHUTDOWN_TIMEOUT_MS);
 
     try {
-      // Stop the work first (harness processes, git/docker clients,
-      // containers — all synchronous), then stop accepting requests. The
-      // Run records stay non-terminal on purpose: the next start's
+      // Stop harness and git processes synchronously, then stop accepting
+      // requests. Run records stay non-terminal on purpose: the next start's
       // `recoverInterrupted()` reads their phase and reports the exact
       // next step, which a "cancelled" write would destroy.
       shutdown();

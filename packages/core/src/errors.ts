@@ -15,10 +15,12 @@
 export type ErrorCode =
   /* Workspace */
   | "workspace-create-failed"
+  | "workspace-unavailable"
   | "workspace-invalid"
   | "workspace-not-found"
   | "workspace-duplicate"
   /* Runtime */
+  | "runtime-unavailable"
   | "runtime-create-failed"
   | "runtime-start-failed"
   | "runtime-lost"
@@ -92,8 +94,10 @@ export type FailureStage = "workspace" | "runtime" | "agent";
 
 const STAGE_BY_CODE: Partial<Record<ErrorCode, FailureStage>> = {
   "workspace-create-failed": "workspace",
+  "workspace-unavailable": "workspace",
   "workspace-invalid": "workspace",
   "workspace-duplicate": "workspace",
+  "runtime-unavailable": "runtime",
   "runtime-create-failed": "runtime",
   "runtime-start-failed": "runtime",
   "runtime-lost": "runtime",

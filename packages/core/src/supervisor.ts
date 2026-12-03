@@ -136,6 +136,10 @@ export class ExecutionSupervisor {
     if (!task) throw new DomainError("task-not-found", `Task not found: ${taskId}`);
     if (this.isRunning(taskId)) throw new DomainError("task-busy", "This task still has a run in flight");
     if (!task.workspaceId) throw new DomainError("workspace-invalid", "This task has no workspace to run in");
+    if (!input.runtimeId) {
+      const previousRun = this.runService.forTask(taskId).at(-1);
+      if (previousRun) this.runService.assertRunExecutionAvailable(previousRun);
+    }
     const instruction = input.instruction?.trim() || task.prompt;
     const run = await this.runService.createRunForTask(task, {
       runtimeId: input.runtimeId ?? task.runtimeId,
