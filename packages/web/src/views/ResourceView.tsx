@@ -1,5 +1,5 @@
 import { ReactNode, useEffect, useRef, useState } from "react";
-import { isRetiredRuntime, runtimeIsolation, type Runtime } from "../../../core/src/types";
+import { isRetiredRuntime, type Runtime } from "../../../core/src/types";
 import { del, get, post, shortId } from "../api";
 import { StatusBadge, useAsync, ErrorBox, Field, Modal } from "../components";
 import { AddRuntimeDialog } from "../components/AddRuntimeDialog";
@@ -57,12 +57,13 @@ function fmtSaved(iso?: string): string {
   return new Date(at).toLocaleString(undefined, { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" });
 }
 
-function runtimeIsolationLabel(runtime: Runtime, t: Translate) {
-  const { status } = runtimeIsolation(runtime);
-  if (status === "unavailable" && !isRetiredRuntime(runtime) && runtime.executionBackend === "isolated") {
-    return `${t("resources.isolation.isolated")} · ${t("resources.isolation.unavailable")}`;
-  }
-  return t(`resources.isolation.${status}`);
+/**
+ * How a runtime executes. There is exactly one answer left — this machine's
+ * local harness — so the column exists only to say so; a retired record says
+ * it cannot run instead of implying a boundary it no longer has.
+ */
+function runtimeExecutionLabel(runtime: Runtime, t: Translate) {
+  return isRetiredRuntime(runtime) ? t("resources.execution.retired") : t("resources.execution.host");
 }
 
 const configs: Record<string, Config> = {
@@ -77,16 +78,14 @@ const configs: Record<string, Config> = {
       {
         key: "enabled",
         label: "resources.col.enabled",
-        render: (r) => runtimeIsolation(r).status === "unavailable" ? "—" : <StatusBadge status={r.enabled ? "running" : "cancelled"} />,
+        render: (r) => isRetiredRuntime(r) ? "—" : <StatusBadge status={r.enabled ? "running" : "cancelled"} />,
       },
-      { key: "executionBackend", label: "resources.col.isolation", render: runtimeIsolationLabel },
+      { key: "execution", label: "resources.col.execution", render: runtimeExecutionLabel },
     ],
     createFields: [],
     rowActions: (row, reload, t) => !isRetiredRuntime(row) && (
       <>
-        {runtimeIsolation(row).status !== "unavailable" && (
-          <button className="small" onClick={() => toggleRuntime(row, reload)}>{t(row.enabled ? "resources.a.disable" : "resources.a.enable")}</button>
-        )}
+        <button className="small" onClick={() => toggleRuntime(row, reload)}>{t(row.enabled ? "resources.a.disable" : "resources.a.enable")}</button>
         <button className="small danger" onClick={() => removeItem({ path: "/api/runtimes", id: row.id, name: row.name, reload, onError: reportActionError })}>{t("resources.a.delete")}</button>
       </>
     ),
@@ -100,9 +99,9 @@ const configs: Record<string, Config> = {
           <dt>{t("resources.col.description")}</dt><dd>{r.description ?? "—"}</dd>
           <dt>{t("resources.detail.credentials")}</dt>
           <dd>{r.credentialSource === "harness-native" ? t("resources.detail.harnessNative") : "AgentFabric"}</dd>
-          <dt>{t("resources.col.enabled")}</dt><dd>{runtimeIsolation(r).status === "unavailable" ? "—" : t(r.enabled ? "resources.yes" : "resources.no")}</dd>
-          <dt>{t("resources.col.isolation")}</dt>
-          <dd>{runtimeIsolationLabel(r, t)}{isRetiredRuntime(r) && ` · ${t("resources.isolation.retired")}`}</dd>
+          <dt>{t("resources.col.enabled")}</dt><dd>{isRetiredRuntime(r) ? "—" : t(r.enabled ? "resources.yes" : "resources.no")}</dd>
+          <dt>{t("resources.col.execution")}</dt>
+          <dd>{runtimeExecutionLabel(r, t)}</dd>
           <dt>{t("resources.detail.cwd")}</dt><dd>{r.cwd ?? "—"}</dd>
           <dt>{t("resources.detail.defaultModel")}</dt><dd>{r.defaultModelId ?? "—"}</dd>
           <dt>{t("resources.detail.contextWindow")}</dt><dd>{r.contextWindow ?? "—"}</dd>
@@ -112,9 +111,7 @@ const configs: Record<string, Config> = {
         </dl>
         {!isRetiredRuntime(r) && <div className="row">
           <span className="right">
-            {runtimeIsolation(r).status !== "unavailable" && (
-              <button className="small" onClick={() => toggleRuntime(r, reload)}>{t(r.enabled ? "resources.a.disable" : "resources.a.enable")}</button>
-            )}
+            <button className="small" onClick={() => toggleRuntime(r, reload)}>{t(r.enabled ? "resources.a.disable" : "resources.a.enable")}</button>
             <button className="small danger" onClick={() => { removeItem({ path: "/api/runtimes", id: r.id, name: r.name, reload, onError: reportActionError }); close(); }}>{t("resources.a.delete")}</button>
           </span>
         </div>}
@@ -211,13 +208,13 @@ async function toggleRuntime(row: any, reload: () => void) {
 /**
  * Lightweight harness runtime status (v6 §12, v7 §16): for each enabled
  * harness-native runtime, show CLI installed / authenticated / credential
- * source / execution backend — availability detection only. Sensitive
+ * source — availability detection only. Sensitive
  * credential material is never displayed or read.
  */
 function HarnessStatusCard() {
   const t = useT();
   const runtimes = useAsync<Runtime[]>(() => get("/api/runtimes"), []);
-  const active = (runtimes.data ?? []).filter((r) => r.enabled && runtimeIsolation(r).status !== "unavailable");
+  const active = (runtimes.data ?? []).filter((r) => r.enabled && !isRetiredRuntime(r));
   const harnesses = ["claude-code", "codex"].flatMap((kind) => {
     const runtime = active.find((r) => r.kind === kind);
     return runtime ? [runtime] : [];
@@ -256,7 +253,7 @@ function HarnessStatusRow({ runtime }: { runtime: Runtime }) {
             <td>{status ? (status.installed ? "✓" : "✗") : "…"}</td>
             <td>{status ? (status.loggedIn ? "✓" : "✗") : "…"}</td>
             <td>{t("resources.detail.harnessNative")}</td>
-            <td>{runtimeIsolationLabel(runtime, t)}</td>
+            <td>{runtimeExecutionLabel(runtime, t)}</td>
             <td className="muted">
               {status?.detail ?? (auth.error ? auth.error : t("resources.harness.checking"))}
               {status?.version ? ` · ${status.version}` : ""}

@@ -16,7 +16,6 @@ import type {
   AppConfig,
   Handoff,
   RuntimeSessionRef,
-  RuntimeNativeState,
   WorkspaceLock,
   KanbanCard,
   KanbanSession,
@@ -35,7 +34,6 @@ export type CollectionName =
   | "profiles"
   | "handoffs"
   | "runtimeSessions"
-  | "nativeStates"
   | "workspaceLocks"
   | "kanbanCards"
   | "kanbanSessions"
@@ -71,7 +69,6 @@ export interface Database {
   profiles: AgentProfile[];
   handoffs: Handoff[];
   runtimeSessions: RuntimeSessionRef[];
-  nativeStates: RuntimeNativeState[];
   workspaceLocks: WorkspaceLock[];
   kanbanCards: KanbanCard[];
   kanbanSessions: KanbanSession[];
@@ -97,7 +94,6 @@ export function emptyDatabase(): Database {
     profiles: [],
     handoffs: [],
     runtimeSessions: [],
-    nativeStates: [],
     workspaceLocks: [],
     kanbanCards: [],
     kanbanSessions: [],
@@ -144,9 +140,16 @@ export class Store {
          * eventShards index.
          */
         events?: unknown;
+        /**
+         * Container-era native-state records: dropped on load. The harness
+         * state directory they describe lived inside a container, so there is
+         * nothing here to attach to; the files themselves are never touched.
+         */
+        nativeStates?: unknown;
       };
       delete parsed.sessions;
       delete parsed.events;
+      delete parsed.nativeStates;
       this.db = { ...emptyDatabase(), ...parsed };
       if (!Array.isArray(this.db.providers)) this.db.providers = [];
       if (!Array.isArray(this.db.models)) this.db.models = [];
@@ -160,7 +163,6 @@ export class Store {
       if (!Array.isArray(this.db.profiles)) this.db.profiles = [];
       if (!Array.isArray(this.db.handoffs)) this.db.handoffs = [];
       if (!Array.isArray(this.db.runtimeSessions)) this.db.runtimeSessions = [];
-      if (!Array.isArray(this.db.nativeStates)) this.db.nativeStates = [];
       if (!Array.isArray(this.db.workspaceLocks)) this.db.workspaceLocks = [];
       if (!Array.isArray(this.db.kanbanCards)) this.db.kanbanCards = [];
       if (!Array.isArray(this.db.kanbanSessions)) this.db.kanbanSessions = [];

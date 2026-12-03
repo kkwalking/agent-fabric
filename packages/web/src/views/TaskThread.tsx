@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { runtimeIsolation, type Runtime } from "../../../core/src/types";
+import { isRetiredRuntime, type Runtime } from "../../../core/src/types";
 import { isSelectableRuntime } from "../harness";
 import { get, post, subscribeSSE, fmtCostShort, fmtDuration, fmtTime, fmtTokens, ApiError } from "../api";
 import { ErrorBox, Icon, Modal, StatusBadge, useAsync, AppLink } from "../components";
@@ -363,7 +363,7 @@ export function TaskThreadView({ taskId }: { taskId: string }) {
     (runtimeCatalog.data ?? []).map((r) => [r.id, r.kind])
   );
   const lastRuntime = runtimeCatalog.data?.find((r) => r.id === lastTurn?.run.runtimeId);
-  const lastRuntimeUnavailable = lastRuntime && runtimeIsolation(lastRuntime).status === "unavailable";
+  const lastRuntimeUnavailable = Boolean(lastRuntime && isRetiredRuntime(lastRuntime));
   const lastModelLabel = modelLabel(providerList, lastTurn?.run ?? {});
 
   // Confirmed handoff: generate the context summary as a standalone action —
@@ -441,7 +441,7 @@ export function TaskThreadView({ taskId }: { taskId: string }) {
                     <span className="thread-menu-key">{t("thread.runtimeLabel")}</span>
                     <span className="thread-menu-value">
                       <Icon name="box" size={13} /> {lastTurn?.run.runtimeName ?? "—"}
-                      {lastRuntimeUnavailable && ` · ${t("resources.isolation.unavailable")}`}
+                      {lastRuntimeUnavailable && ` · ${t("resources.runtimeUnavailable")}`}
                     </span>
                   </div>
                   <div className="thread-menu-row">
@@ -1158,11 +1158,11 @@ function CommandRow({ item, open, onToggle }: { item: CommandActivity; open: boo
       {open && (
         <div className="act-detail" onClick={(e) => e.stopPropagation()}>
           <div className="detail-title">
-            {t("thread.command")} {item.cwd ? `· ${item.cwd}` : ""} {item.backend ? `· ${item.backend}` : ""}
+            {t("thread.command")} {item.cwd ? `· ${item.cwd}` : ""}
           </div>
           <pre>{item.command}</pre>
           <div className="detail-title">
-            {t("thread.output")} {item.cwd ? `· ${item.cwd}` : ""} {item.backend ? `· ${item.backend}` : ""}
+            {t("thread.output")} {item.cwd ? `· ${item.cwd}` : ""}
           </div>
           <pre>{item.outputs.length ? item.outputs.join("\n") : t("thread.noOutput")}</pre>
         </div>

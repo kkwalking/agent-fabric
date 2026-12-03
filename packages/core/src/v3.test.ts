@@ -437,7 +437,6 @@ test("dsh resumes its host session with prior context (v3 §19)", async () => {
     const ref = h.runtimeSessions.list({ taskId: task.id })[0];
     assert.ok(ref);
     assert.match(ref.nativeSessionRef, /^session-/);
-    assert.equal(ref.executionBackend, "local");
     assert.ok(existsSync(join(fx.dshHome, "sessions")), "DSH persisted its session on the host");
     assert.ok((first.usage?.inputTokens ?? 0) > 0, "DSH usage was recorded");
 

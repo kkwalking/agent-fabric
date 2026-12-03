@@ -16,6 +16,7 @@
 import { accessSync, constants, existsSync, readdirSync, statSync } from "node:fs";
 import { basename, isAbsolute, resolve } from "node:path";
 import { DomainError } from "./errors.js";
+import { isRetiredRuntime } from "./types.js";
 import { newId, type Store } from "./store.js";
 import type {
   ID,
@@ -39,7 +40,6 @@ import type {
   TaskStageStates,
   Workspace,
 } from "./types.js";
-import { runtimeIsolation } from "./types.js";
 import {
   assertRuntimeExecutionAvailable,
   type RuntimeService,
@@ -182,7 +182,7 @@ export function detectKanbanWorkspaceType(rootPath: string): {
  */
 export function boardRoot(workspace: Workspace): string {
   if (workspace.type === "volume") {
-    throw new DomainError("workspace-unavailable", "Container volume workspaces are read-only history. Choose a local directory.");
+    throw new DomainError("workspace-unavailable", "This workspace is a retired container volume, kept as read-only history. Choose a local directory.");
   }
   if (!workspace.path) {
     throw new DomainError(
@@ -937,7 +937,6 @@ export class KanbanService {
       taskId: run.taskId,
       runId: run.id,
       workspaceId: run.workspaceId,
-      executionBackend: "local" as const,
       metadata: { board: true, sessionId: session.id, agentId: session.agentId },
     };
     if (existing) {
@@ -1028,7 +1027,7 @@ export class KanbanService {
 
   private runtimeForAgent(agentId: KanbanAgentKind): Runtime {
     const kind = RUNTIME_KIND_BY_AGENT[agentId];
-    const runtime = this.deps.runtimes.list().find((candidate) => candidate.kind === kind && runtimeIsolation(candidate).status === "host");
+    const runtime = this.deps.runtimes.list().find((candidate) => candidate.kind === kind && !isRetiredRuntime(candidate));
     if (!runtime) {
       throw new DomainError(
         "kanban-runtime-missing",

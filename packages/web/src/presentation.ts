@@ -4,9 +4,8 @@
  * Raw RunEvents are projected into readable Timeline Items:
  *   Raw Event → Presentation Projector → Timeline Item
  *
- * - Infrastructure events (run.*, runtime.session.*, native.state.*,
- *   workspace.*, container.*, usage.*, model.*, log, run.progress) are
- *   swallowed — the thread surfaces them as lightweight turn metadata
+ * - Infrastructure events (run.*, runtime.session.*, workspace.*, usage.*,
+ *   model.*, log, run.progress) are swallowed — the thread surfaces them as lightweight turn metadata
  *   instead (v5 §19).
  * - tool.started + tool.completed merge into ONE ToolActivity.
  * - shell.command + shell.output merge into ONE CommandActivity; the terminal
@@ -52,13 +51,11 @@ export interface CommandActivity {
   key: string;
   command: string;
   cwd?: string;
-  backend?: string;
   outputs: string[];
   /**
    * `running` until the harness says the command ended. A shell tool reports
-   * its result as a terminal `shell.output` carrying `status`; producers that
-   * only stream lines (the container launcher) leave it running until the run
-   * itself ends.
+   * its result as a terminal `shell.output` carrying `status`; a producer that
+   * only streams lines leaves it running until the run itself ends.
    */
   status: "running" | "done" | "error";
   /** The tool call that ran this command, when the harness names one. */
@@ -271,10 +268,10 @@ function eventText(data: Record<string, unknown> | undefined): string {
  * The verdict a finished command reports on its last `shell.output`.
  *
  * A harness that runs a shell tool emits that tool's result as one
- * `shell.output` carrying `status` (claude-code, codex, dsh); producers that
- * only stream lines (the container launcher) carry none, so their row stays
- * open until the run ends. Without this the projector had no close signal at
- * all and every command spun until the whole turn was over.
+ * `shell.output` carrying `status` (claude-code, codex, dsh); a producer that
+ * only streams lines carries none, so its row stays open until the run ends.
+ * Without this the projector had no close signal at all and every command
+ * spun until the whole turn was over.
  */
 function commandStatus(status: unknown): "done" | "error" | undefined {
   if (status === "completed") return "done";
@@ -421,7 +418,6 @@ export function projectTimeline(
           key: e.id ?? nextKey("cmd"),
           command: String(data.command ?? "(command)"),
           cwd: typeof data.cwd === "string" ? data.cwd : undefined,
-          backend: typeof data.backend === "string" ? data.backend : undefined,
           outputs: [],
           status: "running",
           ...(callId ? { toolCallId: callId } : {}),
@@ -433,7 +429,7 @@ export function projectTimeline(
 
       case "shell.output": {
         // `output` is the command's whole result (one event per shell tool);
-        // `line` is a single streamed line (the container launcher).
+        // `line` is a single streamed line.
         const text = typeof data.output === "string" ? data.output : eventText(data);
         const item = findCommand(data);
         if (item) {

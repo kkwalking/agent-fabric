@@ -6,7 +6,7 @@ import { emptyUsage, addUsage } from "./cost.js";
 import { DomainError, isDomainError } from "./errors.js";
 import { decryptSecretValue, encryptSecretValue, isEncryptedSecretValue } from "./secretCrypto.js";
 import { resolveSecretsForPurpose, type SecretPurpose } from "./secrets.js";
-import { isRetiredRuntime, runtimeIsolation } from "./types.js";
+import { isRetiredRuntime } from "./types.js";
 import type {
   ID,
   Provider,
@@ -23,7 +23,6 @@ import type {
   Usage,
   ModelUsage,
   ExecutionPolicy,
-  ResourceLimits,
   RuntimeSessionRef,
   Handoff,
   TaskExecution,
@@ -232,13 +231,9 @@ export interface NewRuntimeInput {
   capabilities?: Runtime["capabilities"];
   /** Explicit context window of the model this runtime runs (v9 §5). */
   contextWindow?: number;
-  resourceLimits?: ResourceLimits;
   env?: Record<string, string>;
   secretIds?: ID[];
-  networkPolicy?: Runtime["networkPolicy"];
-  filesystemPolicy?: Runtime["filesystemPolicy"];
   config?: Record<string, unknown>;
-  executionBackend?: Runtime["executionBackend"];
 }
 
 /**
@@ -264,26 +259,25 @@ export function defaultUsableInTask(kind: Runtime["kind"]): boolean {
   return kind === "docker" ? false : USABLE_IN_TASK_BY_KIND[kind] ?? false;
 }
 
-/** Refuse unavailable execution before an adapter can touch host state. */
+/** Refuse a retired (container-era) record before an adapter can touch host state. */
 export function assertRuntimeExecutionAvailable(runtime: Runtime): void {
-  const isolation = runtimeIsolation(runtime);
-  if (isolation.status === "unavailable") throw new DomainError("runtime-unavailable", isolation.reason);
+  if (isRetiredRuntime(runtime)) {
+    throw new DomainError(
+      "runtime-unavailable",
+      `Runtime "${runtime.name}" used retired container execution and cannot run on this machine. Choose a supported runtime to start a new session.`,
+    );
+  }
 }
 
 function assertRuntimeInput(input: Partial<NewRuntimeInput>): void {
   const fields = input as Record<string, unknown>;
   if (fields.kind === "docker" || fields.containerized === true) {
-    throw new DomainError("runtime-unavailable", "Docker runtime execution has been retired. Choose a supported runtime.");
+    throw new DomainError("runtime-unavailable", "Container runtime execution has been retired. Choose a supported runtime.");
   }
-  if (["containerized", "image", "command"].some((key) => Object.hasOwn(fields, key)) ||
-      ["mountPath", "nativeStateMountPath", "containerCommand"].some((key) => input.config && Object.hasOwn(input.config, key))) {
+  if (["containerized", "image", "command", "executionBackend", "networkPolicy", "filesystemPolicy", "resourceLimits"]
+    .some((key) => Object.hasOwn(fields, key)) ||
+    ["mountPath", "nativeStateMountPath", "containerCommand", "image"].some((key) => input.config && Object.hasOwn(input.config, key))) {
     throw new DomainError("config-invalid", "Container runtime configuration is no longer supported.");
-  }
-  if (input.executionBackend === "isolated") {
-    throw new DomainError("runtime-unavailable", "No supported runtime adapter provides isolated execution. Choose a supported runtime.");
-  }
-  if (Object.hasOwn(fields, "executionBackend") && input.executionBackend !== undefined && input.executionBackend !== "host") {
-    throw new DomainError("config-invalid", "Unsupported runtime execution backend.");
   }
   if (Object.hasOwn(fields, "kind") && !Object.hasOwn(USABLE_IN_TASK_BY_KIND, input.kind ?? "")) {
     throw new DomainError("config-invalid", "Unsupported runtime kind.");
@@ -298,7 +292,7 @@ export class RuntimeService {
   }
 
   enabled(): Runtime[] {
-    return this.list().filter((r) => r.enabled && runtimeIsolation(r).status !== "unavailable");
+    return this.list().filter((r) => r.enabled && !isRetiredRuntime(r));
   }
 
   get(id: ID): Runtime | undefined {
@@ -314,18 +308,14 @@ export class RuntimeService {
       kind: input.kind,
       description: input.description,
       cwd: input.cwd,
-      executionBackend: input.executionBackend,
       credentialSource: input.credentialSource,
       defaultModelId: input.defaultModelId,
       enabled: input.enabled ?? true,
       usableInTask: input.usableInTask ?? defaultUsableInTask(input.kind),
       capabilities: input.capabilities,
       contextWindow: input.contextWindow,
-      resourceLimits: input.resourceLimits,
       env: input.env,
       secretIds: input.secretIds,
-      networkPolicy: input.networkPolicy,
-      filesystemPolicy: input.filesystemPolicy,
       config: input.config,
       createdAt: now(),
       updatedAt: now(),
@@ -336,9 +326,6 @@ export class RuntimeService {
   async update(id: ID, patch: Partial<NewRuntimeInput>): Promise<Runtime | undefined> {
     this.assertNotRetired(id);
     assertRuntimeInput(patch);
-    // Do not turn an existing isolation requirement into host execution by editing the record.
-    const current = this.get(id);
-    if (current?.executionBackend === "isolated") assertRuntimeExecutionAvailable(current);
     return this.store.update<Runtime>("runtimes", id, { ...patch, updatedAt: now() });
   }
 
@@ -378,7 +365,10 @@ export interface NewWorkspaceInput {
 
 function assertNotVolume(type: unknown): void {
   if (type === "volume") {
-    throw new DomainError("workspace-unavailable", "Container volume workspaces are read-only history. Choose a local directory.");
+    throw new DomainError(
+      "workspace-unavailable",
+      "This workspace is a retired container volume, kept as read-only history. Choose a local directory.",
+    );
   }
 }
 
@@ -828,7 +818,6 @@ export interface NewProfileInput {
   secretIds?: ID[];
   policy?: ExecutionPolicy;
   systemInstructions?: string;
-  resourceLimits?: ResourceLimits;
   workspaceConfig?: AgentProfile["workspaceConfig"];
 }
 
@@ -856,7 +845,6 @@ export class ProfileService {
       secretIds: input.secretIds,
       policy: input.policy,
       systemInstructions: input.systemInstructions,
-      resourceLimits: input.resourceLimits,
       workspaceConfig: input.workspaceConfig,
       createdAt: now(),
       updatedAt: now(),
@@ -890,7 +878,6 @@ export interface NewTaskInput {
   env?: Record<string, string>;
   secretIds?: ID[];
   tools?: string[];
-  resourceLimits?: ResourceLimits;
   timeoutMs?: number;
   policy?: ExecutionPolicy;
   metadata?: Record<string, unknown>;
@@ -938,7 +925,6 @@ export class TaskService {
       env: input.env,
       secretIds: input.secretIds,
       tools: input.tools,
-      resourceLimits: input.resourceLimits,
       timeoutMs: input.timeoutMs,
       policy: input.policy,
       // Materialized once, here: the stored Task always carries the decision.
@@ -1022,8 +1008,6 @@ export interface NewRuntimeSessionInput {
   taskId?: ID;
   runId: ID;
   workspaceId?: ID;
-  /** Execution backend the session was created under. */
-  executionBackend?: "local";
   metadata?: Record<string, unknown>;
 }
 
@@ -1077,7 +1061,6 @@ export class RuntimeSessionService {
       taskId: input.taskId,
       runId: input.runId,
       workspaceId: input.workspaceId,
-      executionBackend: input.executionBackend,
       status: "active",
       metadata: input.metadata,
       createdAt: now(),
@@ -1248,7 +1231,7 @@ export async function seedDefaults(store: Store): Promise<void> {
   const existing = store.list<Runtime>("runtimes");
   const runtimeService = new RuntimeService(store);
   if (existing.length > 0) {
-    if (!existing.some((r) => runtimeIsolation(r).status === "host" && r.kind === "codex")) {
+    if (!existing.some((r) => !isRetiredRuntime(r) && r.kind === "codex")) {
       await runtimeService.create({
         name: "Codex (ChatGPT)",
         kind: "codex",
@@ -1258,7 +1241,7 @@ export async function seedDefaults(store: Store): Promise<void> {
         env: {},
       });
     }
-    if (!existing.some((r) => runtimeIsolation(r).status === "host" && r.kind === "claude-code")) {
+    if (!existing.some((r) => !isRetiredRuntime(r) && r.kind === "claude-code")) {
       await runtimeService.create({
         name: "Claude Code (Claude.ai)",
         kind: "claude-code",
@@ -1268,7 +1251,7 @@ export async function seedDefaults(store: Store): Promise<void> {
         env: {},
       });
     }
-    if (!existing.some((r) => runtimeIsolation(r).status === "host" && r.kind === "dsh")) {
+    if (!existing.some((r) => !isRetiredRuntime(r) && r.kind === "dsh")) {
       await runtimeService.create({
         name: "DSH (DeepSeek)",
         kind: "dsh",
@@ -1286,7 +1269,7 @@ export async function seedDefaults(store: Store): Promise<void> {
     // under the old per-record toggle would keep answering "no" forever with
     // nothing in the UI left to change it.
     for (const r of existing) {
-      if (runtimeIsolation(r).status === "unavailable") continue;
+      if (isRetiredRuntime(r)) continue;
       const usable = defaultUsableInTask(r.kind);
       if (r.usableInTask !== usable) {
         await runtimeService.update(r.id, { usableInTask: usable });

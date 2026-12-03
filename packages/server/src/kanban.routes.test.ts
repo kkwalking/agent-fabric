@@ -256,6 +256,23 @@ async function pollSession(
   throw new Error(`session did not reach the expected state; last=${JSON.stringify(last)}`);
 }
 
+/** Waits for a task's stored projection to satisfy `predicate`. */
+async function pollTask(
+  h: Harness,
+  taskId: string,
+  predicate: (task: Task) => boolean,
+  timeoutMs = 5_000
+): Promise<Task> {
+  const deadline = Date.now() + timeoutMs;
+  let last: Task | undefined;
+  while (Date.now() < deadline) {
+    last = await api<Task>(h, "GET", `/api/tasks/${taskId}`);
+    if (predicate(last)) return last;
+    await new Promise((resolve) => setTimeout(resolve, 100));
+  }
+  throw new Error(`task projection did not reach the expected state; last=${JSON.stringify(last?.execution)}`);
+}
+
 /** Waits for a card to reach `column` (one transition is several writes). */
 async function pollColumn(h: Harness, workspaceId: string, cardId: string, column: string): Promise<string> {
   const deadline = Date.now() + 5_000;
@@ -467,12 +484,8 @@ test("Claude Stop hook moves the card to Review; typing moves it back to In Prog
 
     const awaiting = await pollSession(h, card.id, (s) => s.status === "awaiting_review");
     assert.equal(awaiting.status, "awaiting_review");
-    const cards = await api<{ cards: Array<{ id: string; column: string }> }>(
-      h,
-      "GET",
-      `/api/kanban/workspaces/${project.id}/cards`
-    );
-    assert.equal(cards.cards.find((c) => c.id === card.id)?.column, "review");
+    // The column move is a second write of the same transition.
+    assert.equal(await pollColumn(h, project.id, card.id, "review"), "review");
 
     // The hook endpoint refuses a wrong/absent session token.
     const unauthorized = await fetch(`${h.baseUrl}/kanban-hooks/ingest`, {
@@ -539,13 +552,8 @@ test("a Claude permission/AskUserQuestion dialog parks the card in Review", asyn
 
     const waiting = await pollSession(h, card.id, (s) => s.status === "needs_attention");
     assert.equal(waiting.status, "needs_attention");
-    const cards = await api<{ cards: Array<{ id: string; column: string }> }>(
-      h,
-      "GET",
-      `/api/kanban/workspaces/${project.id}/cards`
-    );
     assert.equal(
-      cards.cards.find((c) => c.id === card.id)?.column,
+      await pollColumn(h, project.id, card.id, "review"),
       "review",
       "a pending question parks the card in Review: the next move is the user's"
     );
@@ -606,12 +614,10 @@ test("a clean exit (node-pty signal 0) moves the card to Review", async () => {
     await api(h, "POST", `/api/kanban/cards/${card.id}/start`, {});
     const settled = await pollSession(h, card.id, (s) => s.status === "awaiting_review");
     assert.equal(settled.status, "awaiting_review");
-    const { cards } = await api<{ cards: Array<{ id: string; column: string }> }>(
-      h,
-      "GET",
-      `/api/kanban/workspaces/${project.id}/cards`
-    );
-    assert.equal(cards.find((c) => c.id === card.id)?.column, "review");
+    // Session status and column are two writes of one transition: a single
+    // GET right after the status lands can still catch the old column.
+    const column = await pollColumn(h, project.id, card.id, "review");
+    assert.equal(column, "review");
   } finally {
     await h.cleanup();
   }
@@ -1198,7 +1204,10 @@ test("a failed board session writes the failure into its Run and Task", async ()
 
     await pollSession(h, card.id, (session) => session.status === "failed");
 
-    const task = await api<Task>(h, "GET", `/api/tasks/${taskId}`);
+    // The session status is written first; its Run and the Task projection
+    // follow in the same transition. Poll the Task so this asserts the whole
+    // projection instead of racing its second write.
+    const task = await pollTask(h, taskId, (t) => t.execution?.status === "failed");
     assert.equal(task.execution?.phase, "failed");
     assert.equal(task.execution?.status, "failed");
     assert.equal(task.execution?.failure?.stage, "agent");

@@ -218,7 +218,7 @@ export function mapClaudeEvent(
               type: "shell.command",
               level: "info",
               source: "claude-code",
-              data: { command: String(input.command ?? "(bash)"), backend: "local", source: "claude-code", toolCallId: id },
+              data: { command: String(input.command ?? "(bash)"), source: "claude-code", toolCallId: id },
             });
           } else if (FILE_WRITING_TOOLS.has(name) || FILE_CREATING_TOOLS.has(name)) {
             // File activity is emitted when the result lands (success
@@ -577,7 +577,6 @@ export const claudeCodeAdapter: AgentRuntimeAdapter = {
       needsModel: false,
       cli: claudeCodeBin(),
       credentialSource: "harness-native",
-      executionBackend: "local",
     };
   },
 };

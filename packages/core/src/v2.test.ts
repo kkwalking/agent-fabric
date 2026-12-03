@@ -13,15 +13,6 @@ import { freshHarness, makeFixtures, useBins, waitForRun } from "./testkit.js";
 
 test("legacy unified session data is dropped when the store loads (v2 §3)", async () => {
   const dir = mkdtempSync(join(tmpdir(), "af-v2-mig-"));
-  const nativeState = {
-    id: "ns_legacy",
-    runtimeId: "rt_legacy",
-    runtimeKind: "pi",
-    path: join(dir, "native-state"),
-    mountPath: "/root/.pi",
-    createdAt: "2026-01-01T00:00:00.000Z",
-    updatedAt: "2026-01-01T00:00:00.000Z",
-  };
   writeFileSync(
     join(dir, "db.json"),
     JSON.stringify({
@@ -34,7 +25,9 @@ test("legacy unified session data is dropped when the store loads (v2 §3)", asy
       profiles: [],
       handoffs: [],
       runtimeSessions: [],
-      nativeStates: [nativeState],
+      // A container-era native-state record an older build left on disk. It is
+      // no longer a collection this build knows; loading must not resurrect it.
+      nativeStates: [{ id: "ns_legacy", runtimeId: "rt_legacy", runtimeKind: "pi", path: join(dir, "native-state") }],
       sessions: [{ id: "ses_1", status: "active", runIds: ["run_1"] }],
       tasks: [{ id: "task_1", title: "t", prompt: "p", sessionId: "ses_1", createdAt: "" }],
       runs: [
@@ -58,7 +51,7 @@ test("legacy unified session data is dropped when the store loads (v2 §3)", asy
   assert.equal(snap.sessions, undefined, "the sessions collection is gone");
   assert.equal(snap.events, undefined, "legacy in-db event payloads are gone (events shard per run)");
   assert.ok(Array.isArray(snap.eventShards), "the eventShards index exists");
-  assert.deepEqual(store.get("nativeStates", nativeState.id), nativeState);
+  assert.equal(snap.nativeStates, undefined, "the native-state collection is gone from the loaded database");
   assert.equal(snap.tasks[0].sessionId, undefined, "tasks no longer carry a unified sessionId");
   assert.equal(snap.runs[0].sessionId, undefined, "runs no longer carry a unified sessionId");
 });
@@ -92,7 +85,6 @@ test("local opencode captures the native session through the shared parser (v2 �
     const ref = h.runtimeSessions.list({ taskId: task.id })[0];
     assert.ok(ref, "a native session reference is persisted");
     assert.ok(ref.nativeSessionRef.startsWith("ses_"), `opencode session ids are ses_-prefixed, got ${ref.nativeSessionRef}`);
-    assert.equal(ref.executionBackend, "local");
 
     const messages = (await h.runService.events(run.id)).filter((e) => e.type === "agent.message");
     assert.ok(messages.length >= 1, "structured opencode output must be parsed, not logged as shell output");

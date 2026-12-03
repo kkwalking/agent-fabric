@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { runtimeIsolation } from "../../../core/src/types";
+import { isRetiredRuntime } from "../../../core/src/types";
 import { get, post, fmtRelative, shortId } from "../api";
 import { ErrorBox, Icon, StatusBadge, useAsync, usePolling } from "../components";
 import { statusLabel, phaseLabel } from "../i18n";
@@ -46,7 +46,7 @@ export function TaskLifecycleView({ taskId }: { taskId: string }) {
   const d = detail.data;
   const execution = d.task.execution ?? {};
   const failure = execution.failure;
-  const runtimeUnavailable = d.runtime && runtimeIsolation(d.runtime).status === "unavailable";
+  const runtimeUnavailable = Boolean(d.runtime && isRetiredRuntime(d.runtime));
 
   const act = async (action: string, label: string) => {
     setBusy(label);
@@ -110,7 +110,7 @@ export function TaskLifecycleView({ taskId }: { taskId: string }) {
           <dt>{t("lifecycle.field.runtime")}</dt>
           <dd>
             {d.runtime ? `${d.runtime.name} (${d.runtime.kind})` : "-"}
-            {runtimeUnavailable && ` · ${t("resources.isolation.unavailable")}`}
+            {runtimeUnavailable && ` · ${t("resources.runtimeUnavailable")}`}
           </dd>
           <dt>{t("lifecycle.field.phase")}</dt>
           <dd>{phaseLabel(t, d.phase)}</dd>

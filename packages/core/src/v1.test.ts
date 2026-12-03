@@ -270,34 +270,45 @@ test("a retired volume workspace remains readable and cannot execute", async () 
   assert.equal(finished.status, "completed", finished.error);
 });
 
-for (const [marker, fields] of [
-  ["Docker backend", { executionBackend: "docker" }],
-  ["legacy native state", { nativeStateId: "ns_legacy" }],
-] as const) {
-  test(`a session with a ${marker} cannot resume on the host`, async () => {
-    const h = await freshHarness();
-    const host = await h.runtimes.create({ name: "Host harness", kind: "custom" });
-    const { taskId } = await startTaskOn(h, host.id);
-    assert.equal(h.runService.continueOptions(taskId, host.id).resumeAvailable, true);
-    const [hostRef] = h.runtimeSessions.list({ taskId });
-    await h.store.remove("runtimeSessions", hostRef.id);
-    const archived = await h.store.insert("runtimeSessions", { ...hostRef, nativeSessionRef: "legacy-session", ...fields });
-    assert.deepEqual(h.runtimeSessions.get(archived.id), archived);
-    assert.equal(h.runService.continueOptions(taskId, host.id).resumeAvailable, false);
-    await assert.rejects(
-      () => h.runService.continueTask(taskId, { prompt: "resume", runtimeId: host.id, mode: "resume" }),
-      { code: "runtime-unavailable" }
-    );
-
-    const handoff = await h.runService.continueTask(taskId, { prompt: "start fresh", runtimeId: host.id, mode: "handoff" });
-    assert.equal(handoff.continuity, "handoff");
-    assert.equal(handoff.run.runtimeSessionRefId, undefined);
-    const finished = await waitForRun(h.runService, handoff.run.id);
-    assert.equal(finished.status, "completed", finished.error);
-    assert.ok(finished.runtimeSessionRefId);
-    assert.notEqual(finished.runtimeSessionRefId, archived.id);
+test("a native session created under a retired container runtime cannot resume on the host", async () => {
+  const h = await freshHarness();
+  const host = await h.runtimes.create({ name: "Host harness", kind: "custom" });
+  const { taskId } = await startTaskOn(h, host.id);
+  assert.equal(h.runService.continueOptions(taskId, host.id).resumeAvailable, true);
+  // An archived runtime record and the session it produced, as an older build
+  // left them. Both are readable; neither may be resumed as local work.
+  const archivedRuntime = await h.store.insert("runtimes", {
+    id: "rt_archived_container",
+    name: "Archived container harness",
+    kind: "custom",
+    containerized: true,
+    enabled: true,
+    usableInTask: true,
+    createdAt: "2026-01-01T00:00:00.000Z",
+    updatedAt: "2026-01-01T00:00:00.000Z",
   });
-}
+  const [hostRef] = h.runtimeSessions.list({ taskId });
+  await h.store.remove("runtimeSessions", hostRef.id);
+  const archived = await h.store.insert("runtimeSessions", {
+    ...hostRef,
+    runtimeId: archivedRuntime.id,
+    nativeSessionRef: "legacy-session",
+  });
+  assert.deepEqual(h.runtimeSessions.get(archived.id), archived);
+  assert.equal(h.runService.continueOptions(taskId, host.id).resumeAvailable, false);
+  await assert.rejects(
+    () => h.runService.continueTask(taskId, { prompt: "resume", runtimeId: host.id, mode: "resume" }),
+    { code: "runtime-unavailable" }
+  );
+
+  const handoff = await h.runService.continueTask(taskId, { prompt: "start fresh", runtimeId: host.id, mode: "handoff" });
+  assert.equal(handoff.continuity, "handoff");
+  assert.equal(handoff.run.runtimeSessionRefId, undefined);
+  const finished = await waitForRun(h.runService, handoff.run.id);
+  assert.equal(finished.status, "completed", finished.error);
+  assert.ok(finished.runtimeSessionRefId);
+  assert.notEqual(finished.runtimeSessionRefId, archived.id);
+});
 
 test("importing a harness thread refuses a retired target runtime before reading it", async () => {
   const h = await freshHarness();
@@ -324,7 +335,7 @@ test("syncing an imported thread refuses a retired session before reading the th
   const { taskId } = await startTaskOn(h, h.runtimes.list().find((runtime) => runtime.kind === "mock")!.id);
   const [hostRef] = h.runtimeSessions.list({ taskId });
   await h.store.remove("runtimeSessions", hostRef.id);
-  await h.store.insert("runtimeSessions", { ...hostRef, nativeSessionRef: "legacy-thread", executionBackend: "docker" });
+  await h.store.insert("runtimeSessions", { ...hostRef, runtimeKind: "docker", nativeSessionRef: "legacy-thread" });
   await h.store.update<Task>("tasks", taskId, {
     metadata: { imported: true, importedFromHarness: "codex", importedThreadId: "legacy-thread" },
   });

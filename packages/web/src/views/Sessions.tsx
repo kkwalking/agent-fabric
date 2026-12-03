@@ -1,7 +1,7 @@
 import { useState } from "react";
 import { get, post, fmtRelative } from "../api";
 import { ErrorBox, Modal, useAsync } from "../components";
-import { runtimeIsolation, type Runtime } from "../../../core/src/types";
+import { isRetiredRuntime, type Runtime } from "../../../core/src/types";
 import { HARNESS_THREAD_LIMIT, HARNESS_THREAD_SOURCES, type HarnessThreadSourceMeta } from "../harness";
 import { useI18n } from "../i18n-react";
 import { navigate } from "../router";
@@ -61,7 +61,7 @@ export function SessionsView() {
   const workspaceId = workspaceList.some((w: any) => w.id === workspaceChoice) ? workspaceChoice : "";
 
   const active = HARNESS_THREAD_SOURCES.find((s) => s.kind === kind) ?? HARNESS_THREAD_SOURCES[0];
-  const enabledFor = (k: string) => runtimeList.some((r) => r.kind === k && r.enabled && runtimeIsolation(r).status !== "unavailable");
+  const enabledFor = (k: string) => runtimeList.some((r) => r.kind === k && r.enabled && !isRetiredRuntime(r));
   const labels = workspaceLabels(workspaceList, t("sessions.filter.workspaceFallback"));
 
   return (

@@ -98,61 +98,18 @@ export type RuntimeKind =
  */
 export type CredentialSource = "agentfabric" | "harness-native";
 
-export interface ResourceLimits {
-  cpu?: string;
-  memory?: string;
-  pids?: number;
-}
-
-export interface NetworkPolicy {
-  enabled: boolean;
-  allowedHosts?: string[];
-  blockedHosts?: string[];
-}
-
-export interface FilesystemPolicy {
-  readOnly?: boolean;
-  allowedPaths?: string[];
-  deniedPaths?: string[];
-}
-
-/** Declared runtime execution boundary, not a sandbox guarantee by itself. */
-export type RuntimeExecutionBackend = "isolated" | "host";
-
-export interface RuntimeIsolation {
-  sandboxed: boolean;
-  executionBackend: RuntimeExecutionBackend;
-  status: "host" | "isolated" | "unavailable";
-  reason: string;
-}
-
-/** Persisted discriminator only. Never run these records through a host adapter. */
-export function isRetiredRuntime(runtime: Pick<Runtime, "kind" | "containerized">): boolean {
-  return runtime.kind === "docker" || runtime.containerized === true;
-}
-
-export function runtimeIsolation(runtime: Pick<Runtime, "name" | "kind" | "containerized" | "executionBackend">): RuntimeIsolation {
-  const retired = isRetiredRuntime(runtime);
-  const executionBackend = retired ? "isolated" : runtime.executionBackend ?? "host";
-  if (retired) {
-    return {
-      sandboxed: false,
-      executionBackend,
-      status: "unavailable",
-      reason: `Runtime "${runtime.name}" used retired Docker execution. Choose a supported runtime to start a new session.`,
-    };
-  }
-  // The available execution adapters run on the host. A stored declaration
-  // of isolation alone must neither attest a boundary nor permit host execution.
-  if (executionBackend === "isolated") {
-    return {
-      sandboxed: false,
-      executionBackend,
-      status: "unavailable",
-      reason: `Runtime "${runtime.name}" requires isolated execution, but no supported adapter provides that boundary. Choose another runtime.`,
-    };
-  }
-  return { sandboxed: false, executionBackend, status: "host", reason: `Runtime "${runtime.name}" executes on the AgentFabric host` };
+/**
+ * Historical discriminator, never written by this build.
+ *
+ * A Runtime record from a build that could execute inside a container is kept
+ * on disk so old work stays readable, but it is not an execution target here:
+ * it must never be selected, edited into a local runtime, or run on the host.
+ * `executionBackend` is stored on the same old records; any value other than
+ * "host" marks the record as containerized. New records carry neither.
+ */
+export function isRetiredRuntime(runtime: { kind: string; containerized?: boolean; executionBackend?: string }): boolean {
+  if (runtime.kind === "docker" || runtime.containerized === true) return true;
+  return runtime.executionBackend !== undefined && runtime.executionBackend !== "host";
 }
 
 /**
@@ -184,13 +141,16 @@ export interface RuntimeCapability {
 export interface Runtime {
   id: ID;
   name: string;
-  /** The retired kind is kept only for loading historical records. */
+  /** A retired kind is only ever present on a historical record. */
   kind: RuntimeKind | "docker";
   description?: string;
   cwd?: string;
-  /** Historical discriminator, not accepted in new runtime configuration. */
+  /**
+   * Historical container markers, present only on retired records. Never
+   * written by this build and never read as permission to execute.
+   */
   readonly containerized?: boolean;
-  executionBackend?: RuntimeExecutionBackend;
+  readonly executionBackend?: string;
   /**
    * Credential source (v6 §2): `harness-native` runtimes authenticate with
    * their own logged-in account (e.g. Codex + ChatGPT) and therefore do
@@ -215,11 +175,8 @@ export interface Runtime {
    * configured model window. Never guessed from a model name, never fetched.
    */
   contextWindow?: number;
-  resourceLimits?: ResourceLimits;
   env?: Record<string, string>;
   secretIds?: string[];
-  networkPolicy?: NetworkPolicy;
-  filesystemPolicy?: FilesystemPolicy;
   config?: Record<string, unknown>;
   createdAt: string;
   updatedAt: string;
@@ -230,8 +187,10 @@ export interface Runtime {
 /* ------------------------------------------------------------------ */
 
 /**
- * How a `Workspace` directory is backed. A workspace is always a directory on
- * this machine; a repository is simply a directory that happens to hold one.
+ * A workspace is always a directory on this machine; a repository is simply
+ * a directory that happens to hold one. The historical value `"volume"`
+ * (a container volume) identifies a retired record: it stays readable, but it
+ * is never an execution target and is never mutated.
  */
 export type WorkspaceType = "local" | "volume";
 
@@ -247,10 +206,8 @@ export interface Workspace {
   id: ID;
   name: string;
   type: WorkspaceType;
-  /** Local directory, or a historical volume location that must not be used. */
+  /** Absolute directory on this machine. */
   path?: string;
-  /** Historical volume metadata only. */
-  readonly mountPath?: string;
   persistent: boolean;
   /**
    * Default runtime for tasks started in this workspace. The workspace is the
@@ -302,15 +259,17 @@ export interface WorkspaceLock {
 /* Execution Policy                                                   */
 /* ------------------------------------------------------------------ */
 
+/**
+ * What a run is allowed to do through its harness. Limits are the ones a
+ * local harness actually honors from the outside (budgets, tool/shell
+ * permissions); CPU, memory and network constraints belonged to the retired
+ * container backend and no longer exist.
+ */
 export interface ExecutionPolicy {
   maxDurationMs?: number;
   maxModelCalls?: number;
   maxTokens?: number;
   maxCost?: number;
-  cpu?: string;
-  memory?: string;
-  network?: NetworkPolicy;
-  filesystem?: FilesystemPolicy;
   shell?: "allow" | "deny" | "ask";
   toolPermissions?: string[];
   /** Auto-approve runtime permission prompts (opencode --auto). */
@@ -406,7 +365,6 @@ export interface Task {
   env?: Record<string, string>;
   secretIds?: string[];
   tools?: string[];
-  resourceLimits?: ResourceLimits;
   timeoutMs?: number;
   policy?: ExecutionPolicy;
   metadata?: Record<string, unknown>;
@@ -465,9 +423,6 @@ export interface Run {
   modelName?: string;
   providerId?: ID;
   workspaceId?: ID;
-  /** Historical execution metadata; not an executable handle. */
-  readonly containerId?: string;
-  readonly nativeStateId?: ID;
   /** The concrete instruction this Run executed (may include handoff context). */
   inputInstruction?: string;
   /**
@@ -517,27 +472,6 @@ export interface Run {
 }
 
 /* ------------------------------------------------------------------ */
-/* Runtime Native State (v2 §13–§14)                                   */
-/* ------------------------------------------------------------------ */
-
-/** Read-only metadata for retired container state; paths are never opened. */
-export interface RuntimeNativeState {
-  id: ID;
-  /** Runtime (harness instance) this state belongs to. */
-  runtimeId: ID;
-  runtimeKind: Runtime["kind"];
-  /** Host directory managed opaquely by AgentFabric. */
-  path: string;
-  /** Mount target inside the container (the harness's own state dir). */
-  mountPath: string;
-  /** Last run that attached this state. */
-  lastUsedRunId?: ID;
-  lastUsedAt?: string;
-  createdAt: string;
-  updatedAt: string;
-}
-
-/* ------------------------------------------------------------------ */
 /* Runtime Session Reference (spec v1 §3/§9, v2 §2/§6)                 */
 /* ------------------------------------------------------------------ */
 
@@ -565,9 +499,6 @@ export interface RuntimeSessionRef {
   taskId?: ID;
   runId: ID;
   workspaceId?: ID;
-  /** Legacy container references are readable but never locally resumable. */
-  readonly nativeStateId?: ID;
-  readonly executionBackend?: "local" | "docker";
   status: "active" | "expired";
   metadata?: Record<string, unknown>;
   createdAt: string;
@@ -887,8 +818,6 @@ export type EventType =
   | "workspace.attached"
   | "workspace.saved"
   | "workspace.prepared"
-  | "runtime.prepared"
-  | "runtime.destroyed"
   | "provisioning.prepared"
   | "provisioning.cleaned"
   | "task.recovered"
@@ -995,7 +924,6 @@ export interface AgentProfile {
   secretIds?: string[];
   policy?: ExecutionPolicy;
   systemInstructions?: string;
-  resourceLimits?: ResourceLimits;
   workspaceConfig?: {
     name?: string;
     type?: WorkspaceType;

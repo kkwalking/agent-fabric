@@ -150,7 +150,6 @@ test("scenario A: claude-code run needs no provider/model, captures the session 
     assert.equal(ref.runtimeKind, "claude-code");
     assert.match(ref.nativeSessionRef, /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/);
     assert.equal(ref.resumeSupported, true);
-    assert.equal(ref.executionBackend, "local");
 
     // §7: events were parsed from the stream-json protocol.
     const events = await h.runService.events(run.id);
@@ -528,7 +527,6 @@ test("scenario D: Pi hands off into a fresh Claude Code native session on the sa
     // migration (v7 §13).
     const claudeRefs = h.runtimeSessions.list({ taskId: first.task.id, runtimeKind: "claude-code" });
     assert.equal(claudeRefs.length, 1);
-    assert.equal(claudeRefs[0].executionBackend, "local");
     const invocation = claudeInvocations(fx)[0];
     assert.ok(!invocation.argv.includes("--resume"), "handoff starts a new session, never resumes Pi's");
   } finally {

@@ -1,5 +1,5 @@
 import type { RuntimeContext, RuntimeResult, RunEvent, Usage } from "@agentfabric/core";
-import { localExecutionBackend } from "./backend.js";
+import { spawnHarnessProcess } from "./backend.js";
 import { fireAndForget } from "./fireAndForget.js";
 
 /**
@@ -46,7 +46,6 @@ export interface HarnessExecutionOptions {
 }
 
 export async function runHarnessCommand(ctx: RuntimeContext, opts: HarnessExecutionOptions): Promise<RuntimeResult> {
-  const backend = localExecutionBackend;
   const cwd = ctx.workspacePath ?? ctx.runtime.cwd ?? process.cwd();
   const fullCommand = [opts.bin, ...opts.args, opts.prompt];
   // Display form masks the (possibly multi-line) instruction.
@@ -55,7 +54,6 @@ export async function runHarnessCommand(ctx: RuntimeContext, opts: HarnessExecut
   await ctx.emit("shell.command", {
     command: display,
     cwd,
-    backend: backend.type,
     source: opts.source,
     // Marks the launch command — the thread view surfaces it on the turn
     // header instead of as an activity row.
@@ -64,11 +62,11 @@ export async function runHarnessCommand(ctx: RuntimeContext, opts: HarnessExecut
 
   let proc;
   try {
-    proc = await backend.spawn(ctx, fullCommand, { cwd, env: ctx.env });
+    proc = await spawnHarnessProcess(ctx, fullCommand, { cwd, env: ctx.env });
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
-    await ctx.emit("runtime.error", { error: message, backend: backend.type, source: opts.source });
-    return { error: `${opts.source} execution backend failed: ${message}` };
+    await ctx.emit("runtime.error", { error: message, source: opts.source });
+    return { error: `Failed to start ${opts.source}: ${message}` };
   }
 
   let seq = 0;
@@ -128,7 +126,7 @@ export async function runHarnessCommand(ctx: RuntimeContext, opts: HarnessExecut
   await drained;
 
   if (exit.spawnError) {
-    return { error: `Failed to start ${opts.source} (${backend.type}): ${exit.spawnError.message}`, nativeSessionRef };
+    return { error: `Failed to start ${opts.source}: ${exit.spawnError.message}`, nativeSessionRef };
   }
   if (ctx.signal.aborted) {
     return { exitCode: exit.code ?? 1, error: `${opts.source} run aborted`, nativeSessionRef };

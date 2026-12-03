@@ -1,4 +1,4 @@
-import { runtimeIsolation } from "./types.js";
+import { isRetiredRuntime } from "./types.js";
 import type {
   Artifact,
   CredentialSource,
@@ -10,7 +10,6 @@ import type {
   LogLevel,
   Model,
   Provider,
-  ResourceLimits,
   Run,
   RunContinuity,
   Runtime,
@@ -62,12 +61,6 @@ export interface RuntimeContext {
    */
   policy?: ExecutionPolicy;
   /**
-   * Resolved resource limits (CPU/memory/pids) for this run (v4 §19) —
-   * same precedence as `policy`. Backends consume this instead of
-   * re-reading task/profile/runtime limits.
-   */
-  resourceLimits?: ResourceLimits;
-  /**
    * System instructions snapshotted from the agent profile (v4 §10).
    * Adapters must deliver these to the harness (native system-prompt flag
    * or equivalent) — never silently drop them.
@@ -116,51 +109,6 @@ export interface RuntimeContext {
     skillsHostDir?: string;
     mcpConfigHostPath?: string;
   };
-}
-
-/* ------------------------------------------------------------------ */
-/* Execution Backend (v2 §7/§8)                                        */
-/* ------------------------------------------------------------------ */
-
-export interface BackendSpawnOptions {
-  /** Working directory for a local spawn (host path). */
-  cwd?: string;
-  /** Environment variables for the process. */
-  env?: Record<string, string>;
-}
-
-/** How a backend process finished. */
-export interface BackendExit {
-  code: number | null;
-  /** Spawn failure (binary missing, permissions, …). */
-  spawnError?: Error;
-}
-
-/**
- * A harness command running on an execution backend. The backend is a
- * dumb carrier: it streams raw stdout/stderr lines and reports the exit
- * code. It must NOT flatten structured harness output into shell logs —
- * protocol parsing stays in the harness adapter (v2 §7).
- */
-export interface BackendProcess {
-  /** stdout as a line stream. */
-  stdout: AsyncIterable<string>;
-  /** stderr as a line stream. */
-  stderr: AsyncIterable<string>;
-  /** Resolves once the process finishes. */
-  exited: Promise<BackendExit>;
-  /** Best-effort termination of the process/command. */
-  kill(): void;
-}
-
-/**
- * The execution carrier under a harness adapter (v2 §7):
- *
- *   Harness Adapter → Execution Backend → host process
- */
-export interface ExecutionBackend {
-  readonly type: "local";
-  spawn(ctx: RuntimeContext, command: string[], opts?: BackendSpawnOptions): Promise<BackendProcess>;
 }
 
 export interface RuntimeResult {
@@ -282,7 +230,7 @@ export function effectiveCapabilities(
   adapter: AgentRuntimeAdapter | undefined,
   runtime?: Runtime
 ): RuntimeCapability {
-  if (runtime && runtimeIsolation(runtime).status === "unavailable") {
+  if (runtime && isRetiredRuntime(runtime)) {
     return { ...DEFAULT_ADAPTER_CAPABILITIES };
   }
   return { ...DEFAULT_ADAPTER_CAPABILITIES, ...adapter?.capabilities, ...runtime?.capabilities };

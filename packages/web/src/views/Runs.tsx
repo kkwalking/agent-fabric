@@ -148,10 +148,7 @@ export function RunsView() {
             <tbody>
               {pageRows.map((r: any) => {
                 const sessionRef = r.runtimeSessionRefId ? sessionById.get(r.runtimeSessionRefId) : undefined;
-                const resumeCmd =
-                  sessionRef && sessionRef.executionBackend !== "docker"
-                    ? NATIVE_RESUME_CMD[sessionRef.runtimeKind]
-                    : undefined;
+                const resumeCmd = sessionRef ? NATIVE_RESUME_CMD[sessionRef.runtimeKind] : undefined;
                 return (
                 <tr key={r.id}>
                   <td className="mono"><AppLink href={`/runs/${r.id}`}>{shortId(r.id)}</AppLink></td>
@@ -218,13 +215,6 @@ export function RunsView() {
 }
 
 /** "new" / "resume" / "handoff" → its label; anything else is shown as-is. */
-/** Container lifecycle mode: known modes are translated, anything else as-is. */
-function lifecycleLabel(t: ReturnType<typeof useI18n>["t"], mode: string): string {
-  if (mode === "ephemeral") return t("runs.lifecycle.ephemeral");
-  if (mode === "persistent") return t("runs.lifecycle.persistent");
-  return mode;
-}
-
 function continuityLabel(t: ReturnType<typeof useI18n>["t"], continuity: string): string {
   if (continuity === "new") return t("runs.continuity.new");
   if (continuity === "resume") return t("runs.continuity.resume");
@@ -235,7 +225,7 @@ function continuityLabel(t: ReturnType<typeof useI18n>["t"], continuity: string)
 /**
  * Run Inspector (v5 §12/§13): the advanced execution-detail, debugging
  * and audit page for a single Run — raw events, logs, artifacts, usage,
- * runtime session, native state, handoff and the full input instruction.
+ * runtime session, handoff and the full input instruction.
  * It is deliberately NOT the user's primary interaction surface.
  */
 export function RunDetailView({ runId }: { runId: string }) {
@@ -251,7 +241,6 @@ export function RunDetailView({ runId }: { runId: string }) {
   const [previousHandoff, setPreviousHandoff] = useState<any>(null);
   const [generatedHandoff, setGeneratedHandoff] = useState<any>(null);
   const [sessionRef, setSessionRef] = useState<any>(null);
-  const [nativeState, setNativeState] = useState<any>(null);
   // The artifact whose inline content is open in a dialog.
   const [previewArtifact, setPreviewArtifact] = useState<any | null>(null);
 
@@ -270,7 +259,7 @@ export function RunDetailView({ runId }: { runId: string }) {
     return unsub;
   }, [runId]);
 
-  // Continuity detail: handoffs, native session reference, native state.
+  // Continuity detail: handoffs and the native session reference.
   // Guarded against stale responses: switching runs quickly would otherwise
   // let the previous run's slower fetch resolve last and overwrite the newly
   // selected run's continuity data.
@@ -288,11 +277,10 @@ export function RunDetailView({ runId }: { runId: string }) {
     set(setPreviousHandoff, run?.previousHandoffId, "/api/handoffs");
     set(setGeneratedHandoff, run?.generatedHandoffId, "/api/handoffs");
     set(setSessionRef, run?.runtimeSessionRefId, "/api/runtime-sessions");
-    set(setNativeState, run?.nativeStateId, "/api/native-states");
     return () => {
       alive = false;
     };
-  }, [run?.previousHandoffId, run?.generatedHandoffId, run?.runtimeSessionRefId, run?.nativeStateId]);
+  }, [run?.previousHandoffId, run?.generatedHandoffId, run?.runtimeSessionRefId]);
 
   // Watch for a terminal status change while the run is live — only while the
   // window is visible: a run detail left open in the background does not need
@@ -397,9 +385,6 @@ export function RunDetailView({ runId }: { runId: string }) {
         <div className="stat"><div className="num">{run.runtimeName ?? "-"}</div><div className="lbl">{t("runs.stat.runtime")}</div></div>
         <div className="stat"><div className="num">{run.modelName ?? "-"}</div><div className="lbl">{t("runs.stat.model")}</div></div>
         <div className="stat"><div className="num">{continuity}</div><div className="lbl">{t("runs.stat.continuity")}</div></div>
-        {run.lifecycle?.mode && (
-          <div className="stat"><div className="num">{lifecycleLabel(t, run.lifecycle.mode)}</div><div className="lbl">{t("runs.stat.lifecycle")}</div></div>
-        )}
         <div className="stat"><div className="num">{fmtCost(run.cost)}</div><div className="lbl">{t("runs.stat.cost")}</div></div>
         <div className="stat"><div className="num">{(run.usage?.modelRequests ?? 0)}</div><div className="lbl">{t("runs.stat.modelCalls")}</div></div>
         <div className="stat"><div className="num">{(run.usage?.inputTokens ?? 0) + (run.usage?.outputTokens ?? 0)}</div><div className="lbl">{t("runs.stat.tokens")}</div></div>
@@ -417,7 +402,7 @@ export function RunDetailView({ runId }: { runId: string }) {
         <pre style={{ whiteSpace: "pre-wrap" }}>{run.inputInstruction ?? run.taskTitle}</pre>
       </details>
 
-      {(previousHandoff || generatedHandoff || sessionRef || nativeState || run.workspaceId) && (
+      {(previousHandoff || generatedHandoff || sessionRef || run.workspaceId) && (
         <div className="card">
           <div className="row" style={{ gap: 18, flexWrap: "wrap" }}>
             {run.workspaceId && (
@@ -436,7 +421,7 @@ export function RunDetailView({ runId }: { runId: string }) {
                   label={t("common.copy")}
                   text={sessionRef.nativeSessionRef}
                   title={
-                    sessionRef.executionBackend !== "docker" && NATIVE_RESUME_CMD[sessionRef.runtimeKind]
+                    NATIVE_RESUME_CMD[sessionRef.runtimeKind]
                       ? t("runs.copyNativeSession.resume", { cmd: NATIVE_RESUME_CMD[sessionRef.runtimeKind] })
                       : t("runs.copyNativeSession")
                   }
@@ -444,15 +429,9 @@ export function RunDetailView({ runId }: { runId: string }) {
                 <span className="muted">
                   ({sessionRef.runtimeKind}
                   {sessionRef.runtimeVersion ? ` ${sessionRef.runtimeVersion}` : ""}
-                  {sessionRef.executionBackend ? `, ${sessionRef.executionBackend}` : ""}
-                  {sessionRef.executionBackend === "docker"
-                    ? `, ${t("resources.isolation.unavailable")}`
-                    : sessionRef.resumeSupported ? `, ${t("runs.refs.runtimeMeta.resumable")}` : ""})
+                  {sessionRef.resumeSupported ? `, ${t("runs.refs.runtimeMeta.resumable")}` : ""})
                 </span>
               </span>
-            )}
-            {nativeState && (
-              <span>{t("runs.refs.nativeState", { id: shortId(nativeState.id), path: nativeState.mountPath })}</span>
             )}
           </div>
         </div>
@@ -576,7 +555,6 @@ export function RunDetailView({ runId }: { runId: string }) {
   ["runs.raw.ref", sessionRef.nativeSessionRef],
   ["runs.raw.runtimeVersion", sessionRef.runtimeVersion ?? "-"],
   ["runs.raw.resume", sessionRef.resumeSupported ? t("runs.raw.resume.yes") : t("runs.raw.resume.no")],
-  ["runs.raw.backend", sessionRef.executionBackend ?? "-"],
   ["runs.raw.createdBy", sessionRef.runId],
   ["runs.raw.status", sessionRef.status],
 ])}
@@ -584,23 +562,7 @@ export function RunDetailView({ runId }: { runId: string }) {
                 <p className="muted">{t("runs.continuity.sessionRef.note")}</p>
               </>
             )}
-            {nativeState && (
-              <>
-                <h2 style={{ marginTop: 14 }}>{t("runs.continuity.nativeState")}</h2>
-                <pre style={{ whiteSpace: "pre-wrap" }}>
-{rawLines(t, [
-  ["runs.raw.stateId", nativeState.id],
-  ["runs.raw.runtime", `${nativeState.runtimeKind} (${nativeState.runtimeId})`],
-  ["runs.raw.hostPath", nativeState.path],
-  ["runs.raw.mountedAt", nativeState.mountPath],
-  ["runs.raw.lastUsedBy", nativeState.lastUsedRunId ?? "-"],
-  ["runs.raw.lastUsedAt", nativeState.lastUsedAt ?? "-"],
-])}
-                </pre>
-                <p className="muted">{t("runs.continuity.nativeState.note")}</p>
-              </>
-            )}
-            {!previousHandoff && !generatedHandoff && !sessionRef && !nativeState && (
+            {!previousHandoff && !generatedHandoff && !sessionRef && (
               <div className="muted">{t("runs.continuity.empty")}</div>
             )}
           </div>

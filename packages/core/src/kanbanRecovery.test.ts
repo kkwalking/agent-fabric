@@ -16,10 +16,15 @@ import { KanbanService } from "./kanban.js";
 import { Store } from "./store.js";
 import type { KanbanCard, KanbanSession, Run, Task, Workspace } from "./types.js";
 
-/** Mirrors RunService.assertRunExecutionAvailable for a run without a RuntimeService. */
+/**
+ * Mirrors RunService.assertRunExecutionAvailable for an archived record with
+ * no RuntimeService to consult: the container markers an older build wrote are
+ * the whole signal, and they stay on disk exactly as stored.
+ */
 function assertRunExecutionAvailable(run: Run): void {
-  if (run.containerId || run.nativeStateId) {
-    throw new DomainError("runtime-unavailable", "This run used retired Docker execution. Start a new run with a supported runtime.");
+  const archived = run as Run & { containerId?: string; nativeStateId?: string; containerized?: boolean };
+  if (archived.containerId || archived.nativeStateId || archived.containerized === true) {
+    throw new DomainError("runtime-unavailable", "This run used a retired container. Start a new run with a supported runtime.");
   }
 }
 
@@ -135,21 +140,22 @@ test("restart interrupts a finished-but-unreviewed session without rewriting its
   }
 });
 
-test("a board resume refuses an archived Docker run before checking the cwd", async () => {
+test("a board resume refuses an archived container run before checking the cwd", async () => {
   const dir = mkdtempSync(join(tmpdir(), "af-recovery-"));
   try {
     const { store, kanban } = fixture(dir, true);
     const missingCwd = join(dir, "gone");
     seed(store, { sessionStatus: "awaiting_review", runStatus: "completed" });
     // The session's working directory no longer exists, and its run predates
-    // host execution — the refusal must name the run, not the folder.
+    // host execution (a container-era record) — the refusal must name the run,
+    // not the folder.
     await store.update<KanbanSession>("kanbanSessions", "run_1", { cwd: missingCwd });
     await store.update<Run>("runs", "run_1", { containerId: "ctr_retired", containerized: true } as Partial<Run>);
     const session = store.get<KanbanSession>("kanbanSessions", "run_1")!;
     assert.equal(existsSync(session.cwd), false);
     assert.throws(() => kanban.assertSessionExecutionAvailable(session), {
       code: "runtime-unavailable",
-      message: /retired Docker execution/,
+      message: /retired container/,
     });
   } finally {
     rmSync(dir, { recursive: true, force: true });

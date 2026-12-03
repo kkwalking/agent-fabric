@@ -237,7 +237,7 @@ function mapCodexItem(
         type: "shell.command",
         level: "info",
         source: "codex",
-        data: data({ command: item.command, backend: "local", source: "codex" }),
+        data: data({ command: item.command, source: "codex" }),
       };
     }
 
@@ -537,7 +537,6 @@ export const codexAdapter: AgentRuntimeAdapter = {
       needsModel: false,
       cli: codexBin(),
       credentialSource: "harness-native",
-      executionBackend: "local",
     };
   },
 };

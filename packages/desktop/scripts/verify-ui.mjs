@@ -197,7 +197,7 @@ const dataDir = mkdtempSync(join(tmpdir(), "af-verify-ui-"));
 function writeFixture(dir) {
   const now = new Date().toISOString();
   const workspace = (id, name, path, extra = {}) => ({
-    id, name, type: "local", path, mountPath: "/workspace",
+    id, name, type: "local", path,
     persistent: true, source: "create", status: "ready", ownership: "external",
     createdAt: now, updatedAt: now, ...extra,
   });
@@ -221,12 +221,11 @@ function writeFixture(dir) {
     runtimes: [
       runtime("rt_verify_docker", "Retired Docker fixture", "docker"),
       runtime("rt_verify_container", "Retired container fixture", "opencode", { containerized: true }),
-      runtime("rt_verify_isolated", "Declared isolation fixture", "custom", { executionBackend: "isolated" }),
       runtime("rt_verify", "verify", "codex", { credentialSource: "harness-native" }),
     ],
     sources: [],
     runs: [], eventShards: [], artifacts: [], handoffs: [],
-    runtimeSessions: [], nativeStates: [], kanbanSessions: [],
+    runtimeSessions: [], kanbanSessions: [],
     config: {},
     kanbanCards: [
       kanbanCard("card_verify_done", "verify done card", "trash"),
@@ -290,7 +289,6 @@ function writeFixture(dir) {
     taskTitle: "verify task two",
     runtimeId: "rt_verify_docker",
     runtimeName: "Retired Docker fixture",
-    lifecycle: { mode: "persistent" },
     inputInstruction: "verify task two",
   });
   // A failed execution, with the record an inspector shows: the harness error,
@@ -1602,8 +1600,8 @@ try {
     check(firstUse.nativeBrowse === false, "the workspace form has no separate browse button");
 
     // Adding the workspace must clear the gate, and the runtime pill must offer
-    // the host harnesses: the isolation gate that used to hide them is gone —
-    // a workspace is a directory, and any runtime may work on it.
+    // the local harnesses: a workspace is a directory, and any local runtime
+    // may work on it.
     const firstWorkspace = join(dataDir, "first-workspace");
     mkdirSync(firstWorkspace, { recursive: true });
     const createdViaRail = await evaluate(
@@ -1661,7 +1659,7 @@ try {
     );
     check(
       /Codex|Claude|DSH|Pi|OpenCode/i.test(afterWorkspace.pills ?? ""),
-      `host harnesses are selectable as runtimes — no isolation gate (${JSON.stringify((afterWorkspace.pills ?? "").slice(0, 80))})`
+      `local harnesses are selectable as runtimes (${JSON.stringify((afterWorkspace.pills ?? "").slice(0, 80))})`
     );
   }
 
@@ -2695,11 +2693,6 @@ try {
     const retiredRuntime = await evaluate(
       cdp,
       `(async () => {
-         const ids = ["rt_verify_docker", "rt_verify_container"];
-         const isolation = await Promise.all(ids.map(async (id) => {
-           const response = await fetch("/api/runtimes/" + id + "/isolation");
-           return response.ok ? (await response.json()).status : null;
-         }));
          const go = async (path) => {
            history.pushState({}, "", path);
            window.dispatchEvent(new PopStateEvent("popstate"));
@@ -2707,12 +2700,11 @@ try {
          };
          const row = (name) => [...document.querySelectorAll("main tbody tr")]
            .find((el) => el.textContent.includes(name));
-         const unavailable = /不可用|Unavailable/i;
-         const retired = ["Retired Docker fixture", "Retired container fixture"].map((name) => {
+         const retired = /已退役|Retired/i;
+         const retiredRows = ["Retired Docker fixture", "Retired container fixture"].map((name) => {
            const item = row(name);
-           return Boolean(item && unavailable.test(item.textContent) && !item.querySelector("button"));
+           return Boolean(item && retired.test(item.textContent) && !item.querySelector("button"));
          });
-         const declaredIsolation = /隔离|Isolated/i.test(row("Declared isolation fixture")?.textContent ?? "");
          const change = async (el, value) => {
            Object.getOwnPropertyDescriptor(Object.getPrototypeOf(el), "value").set.call(el, value);
            el.dispatchEvent(new Event(el.tagName === "SELECT" ? "change" : "input", { bubbles: true }));
@@ -2736,7 +2728,7 @@ try {
          const workspace = newComposer?.querySelector("select.pill:first-child");
          if (workspace) await change(workspace, "ws_verify_board");
          const newTask = await selectorState(newComposer, newComposer.querySelector("select.pill:nth-child(2)"));
-         const lifecyclePicker = [...newComposer.querySelectorAll("select")].some((el) => /容器|lifecycle/i.test(el.title));
+         const lifecyclePicker = [...newComposer.querySelectorAll("select")].some((el) => /容器|container|lifecycle/i.test(el.title));
          await go("/tasks/task_verify_2");
          const composer = document.querySelector(".thread-composer");
          const thread = await selectorState(composer, composer.querySelector("select.pill:first-child"));
@@ -2745,16 +2737,16 @@ try {
          const threadRuntime = document.querySelector(".thread-menu")?.textContent ?? "";
          await go("/runs/run_verify_long_b");
          const run = document.querySelector("main")?.textContent ?? "";
-         return { isolation, retired, declaredIsolation, newTask, lifecyclePicker, thread,
-           historicalThread: threadRuntime.includes("Retired Docker fixture") && unavailable.test(threadRuntime),
-           historicalRun: run.includes("Retired Docker fixture") && /常驻|persistent/i.test(run),
+         return { retiredRows, newTask, lifecyclePicker, thread,
+           historicalThread: threadRuntime.includes("Retired Docker fixture") && retired.test(threadRuntime),
+           historicalRun: run.includes("Retired Docker fixture"),
          };
        })()`
     );
     const legacyIds = ["rt_verify_docker", "rt_verify_container"];
     check(
-      retiredRuntime.isolation.every((status) => status === "unavailable") && retiredRuntime.retired.every(Boolean) && retiredRuntime.declaredIsolation,
-      "stored Docker runtimes are unavailable and read-only; other isolation declarations remain visible"
+      retiredRuntime.retiredRows.every(Boolean),
+      "stored container-era runtimes are read-only history and cannot be enabled"
     );
     check(
       !retiredRuntime.lifecyclePicker && [retiredRuntime.newTask, retiredRuntime.thread].every((state) =>

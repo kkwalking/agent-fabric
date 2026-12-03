@@ -139,7 +139,6 @@ test("scenario A: codex run needs no provider/model, captures the thread id and 
     assert.equal(ref.runtimeKind, "codex");
     assert.match(ref.nativeSessionRef, /^fake-thread-/);
     assert.equal(ref.resumeSupported, true);
-    assert.equal(ref.executionBackend, "local");
 
     // §5: events were parsed from the exec JSONL protocol.
     const events = await h.runService.events(run.id);

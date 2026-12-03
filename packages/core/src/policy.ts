@@ -1,25 +1,20 @@
 /**
  * Resolved run configuration (v4 §13–§19).
  *
- * A Run's effective limits may come from four places, which must merge in
+ * A Run's effective policy may come from three places, which must merge in
  * one place with one precedence:
  *
- *   runtime defaults  <  agent profile  <  task  <  run continuation override
+ *   agent profile  <  task  <  run continuation override
  *
  * The orchestrator computes a single `ResolvedRunConfig` before the run
  * starts; every execution layer (harness adapters, policy
  * budget enforcement) consumes *only* that resolved result — never the raw
- * task/profile/runtime fields, and never runtime-specific bypasses.
+ * task/profile fields, and never runtime-specific bypasses.
+ *
+ * There are no runtime defaults here: a Runtime is a harness on this machine,
+ * and CPU/memory/network bounds belonged to the retired container backend.
  */
-import type {
-  AgentProfile,
-  ExecutionPolicy,
-  FilesystemPolicy,
-  NetworkPolicy,
-  ResourceLimits,
-  Run,
-  Task,
-} from "./types.js";
+import type { AgentProfile, ExecutionPolicy, Run, Task } from "./types.js";
 
 /** Safety net when nothing configured a timeout (see orchestrator). */
 export const DEFAULT_RUN_TIMEOUT_MS = 30 * 60 * 1000;
@@ -36,15 +31,6 @@ function pick<T>(...values: Array<T | undefined>): T | undefined {
   return undefined;
 }
 
-function mergeNetwork(
-  run?: ExecutionPolicy,
-  task?: ExecutionPolicy,
-  profile?: ExecutionPolicy,
-  runtimeNetwork?: NetworkPolicy
-): NetworkPolicy | undefined {
-  return pick(run?.network, task?.network, profile?.network, runtimeNetwork);
-}
-
 /**
  * The final, unified execution policy for one Run (v4 §13). Produced once
  * by `resolveRunConfig`; all executors read this object only.
@@ -57,8 +43,6 @@ export interface ResolvedExecutionPolicy extends ExecutionPolicy {
 /** Fully resolved per-run configuration consumed by executors. */
 export interface ResolvedRunConfig {
   policy: ResolvedExecutionPolicy;
-  /** CPU / memory / pids limits from the resolved configuration. */
-  resourceLimits: ResourceLimits;
   /** Effective timeout (run > task > policy.maxDurationMs > default). */
   timeoutMs: number;
   /** System instructions from the agent profile (may be absent). */
@@ -72,12 +56,6 @@ export interface ResolveRunConfigInput {
   run: Pick<Run, "policy" | "timeoutMs" | "env" | "secretIds" | "tools" | "systemInstructions">;
   /** Live agent profile record when the task/run references one. */
   profile?: AgentProfile;
-  /** Runtime defaults (network/filesystem/resource limits). */
-  runtime?: {
-    networkPolicy?: NetworkPolicy;
-    filesystemPolicy?: FilesystemPolicy;
-    resourceLimits?: ResourceLimits;
-  };
   defaultTimeoutMs?: number;
 }
 
@@ -85,48 +63,28 @@ export interface ResolveRunConfigInput {
  * Computes the single resolved configuration for a Run (v4 §14).
  *
  * Precedence (low → high):
- * 1. runtime defaults — `runtime.networkPolicy/filesystemPolicy` become
- *    the policy's `network/filesystem` defaults; `runtime.resourceLimits`
- *    the default CPU/memory;
- * 2. agent profile — `profile.policy` and `profile.resourceLimits`;
- * 3. task — `task.policy`, `task.resourceLimits`, `task.timeoutMs`;
- * 4. run continuation override — `run.policy`, `run.timeoutMs`.
+ * 1. agent profile — `profile.policy`;
+ * 2. task — `task.policy`, `task.timeoutMs`;
+ * 3. run continuation override — `run.policy`, `run.timeoutMs`.
  *
  * Tools merge as a union (v4 §11): profile tools + task/run tools + any
  * policy toolPermissions form the effective allowlist.
  */
 export function resolveRunConfig(input: ResolveRunConfigInput): ResolvedRunConfig {
-  const { task, run, profile, runtime } = input;
+  const { task, run, profile } = input;
   const pRun = run.policy;
   const pTask = task.policy;
   const pProfile = profile?.policy;
-
-  const network = mergeNetwork(pRun, pTask, pProfile, runtime?.networkPolicy);
-  const filesystem = pick(pRun?.filesystem, pTask?.filesystem, pProfile?.filesystem, runtime?.filesystemPolicy);
 
   const policy: ResolvedExecutionPolicy = {
     maxDurationMs: pick(pRun?.maxDurationMs, pTask?.maxDurationMs, pProfile?.maxDurationMs),
     maxModelCalls: pick(pRun?.maxModelCalls, pTask?.maxModelCalls, pProfile?.maxModelCalls),
     maxTokens: pick(pRun?.maxTokens, pTask?.maxTokens, pProfile?.maxTokens),
     maxCost: pick(pRun?.maxCost, pTask?.maxCost, pProfile?.maxCost),
-    cpu: pick(pRun?.cpu, pTask?.cpu, pProfile?.cpu),
-    memory: pick(pRun?.memory, pTask?.memory, pProfile?.memory),
-    network,
-    filesystem,
     shell: pick(pRun?.shell, pTask?.shell, pProfile?.shell) ?? "allow",
     toolPermissions: pick(pRun?.toolPermissions, pTask?.toolPermissions, pProfile?.toolPermissions),
     autoApprove: pick(pRun?.autoApprove, pTask?.autoApprove, pProfile?.autoApprove),
   };
-
-  // Resource limits: policy cpu/memory win over explicit resourceLimit
-  // records; within records the higher-precedence source wins per field.
-  const resourceLimits: ResourceLimits = {
-    ...(runtime?.resourceLimits ?? {}),
-    ...(profile?.resourceLimits ?? {}),
-    ...(task.resourceLimits ?? {}),
-  };
-  if (policy.cpu !== undefined) resourceLimits.cpu = policy.cpu;
-  if (policy.memory !== undefined) resourceLimits.memory = policy.memory;
 
   const timeoutMs =
     run.timeoutMs ??
@@ -148,7 +106,6 @@ export function resolveRunConfig(input: ResolveRunConfigInput): ResolvedRunConfi
 
   const config: ResolvedRunConfig = {
     policy,
-    resourceLimits,
     timeoutMs,
     // The snapshot taken when the run was created wins (a profile edited
     // mid-flight must not silently change an already-submitted run).

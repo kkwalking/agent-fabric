@@ -24,7 +24,7 @@ import {
   RuntimeSessionService,
   seedDefaults,
   effectiveCapabilities,
-  runtimeIsolation,
+  isRetiredRuntime,
   renderHandoffBody,
   redactWebhookUrl,
   projectConfigProviders,
@@ -40,7 +40,6 @@ import {
   type Model,
   type NewTaskInput,
   type ContinueTaskInput,
-  type RuntimeNativeState,
   type Run,
   type Task,
   type WorkspaceLock,
@@ -185,7 +184,7 @@ function hasDockerConfig(config: AppConfig): boolean {
 
 function assertNoDockerConfig(config: AppConfig): void {
   if (hasDockerConfig(config)) {
-    throw new DomainError("config-invalid", "Docker execution is no longer supported; remove the docker configuration section");
+    throw new DomainError("config-invalid", "Container execution is no longer supported; remove the docker configuration section");
   }
 }
 
@@ -430,7 +429,7 @@ export async function createServer(options: ServerOptions): Promise<ServerHandle
   }
   const initialFile = await readConfigFile(configFile);
   if ((initialFile.parsed && hasDockerConfig(initialFile.parsed)) || hasDockerConfig(store.config())) {
-    console.warn("[agent-fabric] config-invalid: Docker execution is no longer supported; remove the docker configuration section");
+    console.warn("[agent-fabric] config-invalid: container execution is no longer supported; remove the docker configuration section");
   }
   /** The file content the running config was last synchronised with. */
   let appliedConfig = { revision: initialFile.revision, at: new Date().toISOString() };
@@ -653,7 +652,6 @@ export async function createServer(options: ServerOptions): Promise<ServerHandle
         agents: profiles.list().length,
         handoffs: handoffs.list().length,
         runtimeSessions: runtimeSessions.list().length,
-        nativeStates: store.list<RuntimeNativeState>("nativeStates").length,
       },
       usage: usage.summary(),
     });
@@ -785,7 +783,7 @@ export async function createServer(options: ServerOptions): Promise<ServerHandle
   // continue enforce the same rule server-side.
   app.get("/api/runtimes", (req, res) => {
     if (req.query.usableInTask === "true") {
-      return ok(res, runtimes.enabled().filter((r) => r.usableInTask && runtimeIsolation(r).status !== "unavailable"));
+      return ok(res, runtimes.enabled().filter((r) => r.usableInTask));
     }
     ok(res, runtimes.list());
   });
@@ -837,19 +835,12 @@ export async function createServer(options: ServerOptions): Promise<ServerHandle
     ok(res, effectiveCapabilities(registry.get(r.kind), r));
   });
 
-  // Report execution availability without probing the host or changing the record.
-  app.get("/api/runtimes/:id/isolation", (req, res) => {
-    const r = runtimes.get(req.params.id);
-    if (!r) return fail(res, new Error("Runtime not found"), 404);
-    ok(res, runtimeIsolation(r));
-  });
-
   // Provider compatibility (v4 §4): which parts of an AgentFabric
   // Provider configuration this harness can genuinely honor.
   app.get("/api/runtimes/:id/provider-compatibility", (req, res) => {
     const r = runtimes.get(req.params.id);
     if (!r) return fail(res, new Error("Runtime not found"), 404);
-    const adapter = runtimeIsolation(r).status === "unavailable" ? undefined : registry.get(r.kind);
+    const adapter = isRetiredRuntime(r) ? undefined : registry.get(r.kind);
     ok(res, adapter?.providerCompatibility ?? null);
   });
 
@@ -1417,19 +1408,6 @@ export async function createServer(options: ServerOptions): Promise<ServerHandle
       removed ? ok(res, { ok: true }) : fail(res, new Error("Runtime session not found"), 404);
     })
   );
-
-  /* ---------------- historical runtime native state records ---------------- */
-
-  // Inspection only. Return stored metadata, never open or remove its path.
-  app.get("/api/native-states", (req, res) => {
-    const runtimeId = typeof req.query.runtimeId === "string" ? req.query.runtimeId : undefined;
-    const states = store.list<RuntimeNativeState>("nativeStates");
-    ok(res, runtimeId ? states.filter((state) => state.runtimeId === runtimeId) : states);
-  });
-  app.get("/api/native-states/:id", (req, res) => {
-    const state = store.get<RuntimeNativeState>("nativeStates", req.params.id);
-    state ? ok(res, state) : fail(res, new Error("Native state not found"), 404);
-  });
 
   /* ---------------- artifacts ---------------- */
 

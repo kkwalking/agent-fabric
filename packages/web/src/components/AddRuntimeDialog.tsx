@@ -52,7 +52,6 @@ export function AddRuntimeDialog({
       await post("/api/runtimes", {
         name: name.trim(),
         kind,
-        executionBackend: "host",
         description: description.trim() || undefined,
       });
       onAdded();

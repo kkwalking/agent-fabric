@@ -84,7 +84,7 @@ export {
   readDshSession,
   dshSessionsRoot,
 } from "./dshThreads.js";
-export { localExecutionBackend } from "./backend.js";
+export { spawnHarnessProcess } from "./backend.js";
 export { runHarnessCommand } from "./harness.js";
 export { isTempDirPath } from "./tempDirs.js";
 

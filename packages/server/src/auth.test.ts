@@ -398,12 +398,11 @@ describe("workspace lock compatibility", () => {
   });
 });
 
-test("historical Docker metadata is readable but never executable or opened as a workspace", async (t) => {
-  const dataDir = mkdtempSync(join(tmpdir(), "af-retired-docker-"));
+test("historical container-era records stay readable but never execute or open a retired workspace", async (t) => {
+  const dataDir = mkdtempSync(join(tmpdir(), "af-retired-container-"));
   const volumePath = join(dataDir, "old-volume");
-  const nativePath = join(dataDir, "old-state");
   const staticDir = join(dataDir, "web");
-  for (const dir of [volumePath, nativePath, staticDir]) mkdirSync(dir);
+  for (const dir of [volumePath, staticDir]) mkdirSync(dir);
   writeFileSync(join(staticDir, "index.html"), "<title>App shell</title>");
   const at = "2026-01-01T00:00:00.000Z";
   const docker = {
@@ -413,14 +412,13 @@ test("historical Docker metadata is readable but never executable or opened as a
   const pi = { ...docker, id: "rt_old_pi", name: "Container Pi", kind: "pi" };
   const host = { id: "rt_host", kind: "pi", name: "Host Pi", enabled: true, usableInTask: true, createdAt: at, updatedAt: at };
   const volume = {
-    id: "ws_old", name: "Old volume", type: "volume", path: volumePath, mountPath: "/workspace",
+    id: "ws_old", name: "Old volume", type: "volume", path: volumePath,
     persistent: true, status: "ready", createdAt: at,
   };
   const task = { id: "task_old", title: "Old task", prompt: "Old prompt", runtimeId: docker.id, workspaceId: volume.id, createdAt: at };
-  const state = { id: "ns_old", runtimeId: docker.id, runtimeKind: "docker", path: nativePath, mountPath: "/state", createdAt: at, updatedAt: at };
   const run = {
     id: "run_old", taskId: task.id, taskTitle: task.title, status: "completed", runtimeId: docker.id, workspaceId: volume.id,
-    containerId: "old-container", nativeStateId: state.id, artifactIds: [], eventCount: 0, createdAt: at, updatedAt: at,
+    containerId: "old-container", artifactIds: [], eventCount: 0, createdAt: at, updatedAt: at,
   };
   const board = {
     id: "ws_board", name: "Local board", type: "local", path: dataDir,
@@ -437,7 +435,7 @@ test("historical Docker metadata is readable but never executable or opened as a
     interactiveTui: true, transport: "pty", startedAt: at,
   };
   writeFileSync(join(dataDir, "db.json"), JSON.stringify({
-    runtimes: [docker, pi, host], workspaces: [volume, board], tasks: [task], runs: [run], nativeStates: [state],
+    runtimes: [docker, pi, host], workspaces: [volume, board], tasks: [task], runs: [run],
     kanbanCards: [card], kanbanSessions: [session],
   }));
   const legacyConfig = JSON.stringify({ docker: { defaultImage: "old:latest" }, providers: [] });
@@ -445,7 +443,7 @@ test("historical Docker metadata is readable but never executable or opened as a
 
   const accesses: string[] = [];
   function track(operation: string, path: unknown): void {
-    if (typeof path === "string" && [volumePath, nativePath].some((dir) => path === dir || path.startsWith(`${dir}/`))) {
+    if (typeof path === "string" && [volumePath].some((dir) => path === dir || path.startsWith(`${dir}/`))) {
       accesses.push(`${operation}: ${path}`);
     }
   }
@@ -491,33 +489,20 @@ test("historical Docker metadata is readable but never executable or opened as a
     assert.deepEqual(await get(`/api/runtimes/${pi.id}`), pi);
     assert.deepEqual(await get(`/api/workspaces/${volume.id}`), volume);
     assert.deepEqual(await get(`/api/runs/${run.id}`), run);
-    assert.deepEqual(await get(`/api/native-states/${state.id}`), state);
-    assert.deepEqual(await get(`/api/native-states?runtimeId=${docker.id}`), [state]);
-    assert.deepEqual(await get(`/api/native-states?runtimeId=${host.id}`), []);
     const selectable = await get("/api/runtimes?usableInTask=true") as Array<{ id: string }>;
     assert.ok(selectable.some(({ id }) => id === host.id));
     for (const runtime of [docker, pi]) {
       assert.ok(selectable.every(({ id }) => id !== runtime.id));
-      const result = await get(`/api/runtimes/${runtime.id}/isolation`);
-      assert.equal(result.status, "unavailable");
-      assert.equal(result.executionBackend, "isolated");
-      assert.equal("containerized" in result, false);
       await rejects("POST", "/api/runs", "runtime-unavailable", { runtimeId: runtime.id, prompt: "Do not execute" });
       await rejects("PUT", `/api/runtimes/${runtime.id}`, "runtime-unavailable", { name: "Do not rewrite" });
-    }
-    assert.equal((await get(`/api/runtimes/${host.id}/isolation`)).status, "host");
-    for (const [method, path] of [
-      ["GET", "/api/docker/status"], ["GET", "/API/docker/status"],
-      ["GET", "/api/containers/kept"], ["DELETE", `/api/native-states/${state.id}`],
-    ]) {
-      assert.equal((await request(method, path)).status, 404, `${method} ${path}`);
+      await rejects("POST", `/api/runtimes/${runtime.id}/enable`, "runtime-unavailable");
     }
 
     for (const [input, code] of [
       [{ kind: "docker" }, "runtime-unavailable"],
       [{ kind: "pi", containerized: true }, "runtime-unavailable"],
-      [{ kind: "pi", executionBackend: "isolated" }, "runtime-unavailable"],
       [{ kind: "pi", containerized: false }, "config-invalid"],
+      [{ kind: "pi", executionBackend: "isolated" }, "config-invalid"],
       [{ kind: "pi", image: "old:latest" }, "config-invalid"],
       [{ kind: "pi", config: { containerCommand: ["pi"] } }, "config-invalid"],
     ] as const) {
@@ -542,8 +527,7 @@ test("historical Docker metadata is readable but never executable or opened as a
     const local = await request("POST", "/api/workspaces", { name: "New local directory", type: "local", path: join(dataDir, "new-local") });
     assert.equal(local.status, 201, "creating a local directory still works without probing legacy paths");
     assert.deepEqual(await get(`/api/workspaces/${volume.id}`), volume, "no workspace updates landed");
-    assert.deepEqual(await get(`/api/native-states/${state.id}`), state, "no state updates landed");
-    assert.deepEqual(accesses, [], "history endpoints and refused operations must not touch volume or native-state paths");
+    assert.deepEqual(accesses, [], "history endpoints and refused operations must not touch the retired volume path");
   } finally {
     t.mock.restoreAll();
     syncBuiltinESMExports();

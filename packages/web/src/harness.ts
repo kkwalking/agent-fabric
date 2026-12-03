@@ -1,7 +1,7 @@
-import { runtimeIsolation, type Runtime } from "../../core/src/types";
+import { isRetiredRuntime, type Runtime } from "../../core/src/types";
 
 export function isSelectableRuntime(runtime: Runtime): boolean {
-  return runtime.enabled && runtime.usableInTask && runtimeIsolation(runtime).status !== "unavailable";
+  return runtime.enabled && runtime.usableInTask && !isRetiredRuntime(runtime);
 }
 
 /**

@@ -203,7 +203,6 @@ function buildProgram(): Command {
     .argument("[name]", "runtime name or id")
     .addOption(new Option("--kind <kind>", "runtime kind (required for add)")
       .choices(["opencode", "pi", "codex", "claude-code", "dsh", "mock", "custom"]))
-    .option("--host", "declare host execution")
     .option("--description <text>", "description")
     .action(async (action: string, name: string | undefined, _opts: unknown, cmd: Command) => {
       const c = client(cmd);
@@ -223,14 +222,9 @@ function buildProgram(): Command {
         return;
       }
       if (action === "add") {
-        const { kind, host, description } = cmd.opts();
-        if (!name || !kind) throw new Error("usage: af runtimes add <name> --kind <kind> [--host] [--description <text>]");
-        const r = await c.post<unknown>("/api/runtimes", {
-          name,
-          kind,
-          executionBackend: host ? "host" : undefined,
-          description,
-        });
+        const { kind, description } = cmd.opts();
+        if (!name || !kind) throw new Error("usage: af runtimes add <name> --kind <kind> [--description <text>]");
+        const r = await c.post<unknown>("/api/runtimes", { name, kind, description });
         console.log(json(cmd) ? pretty(r) : `runtime created: ${(r as { id: string }).id}`);
         return;
       }
@@ -257,7 +251,6 @@ function buildProgram(): Command {
     .argument("<action>", "list | add | import | save | usage | remove")
     .argument("[name]", "workspace name or id")
     .option("--path <dir>", "local directory path")
-    .addOption(new Option("--type <type>", "workspace type").choices(["local"]).default("local"))
     .option("--run <id>", "run id to attribute a save to")
     .action(async (action: string, name: string | undefined, _opts: unknown, cmd: Command) => {
       const c = client(cmd);
@@ -277,11 +270,7 @@ function buildProgram(): Command {
       }
       if (action === "add") {
         if (!name) throw new Error("usage: af workspaces add <name> --path <dir>");
-        const w = await c.post<unknown>("/api/workspaces", {
-          name,
-          type: cmd.opts().type,
-          path: cmd.opts().path,
-        });
+        const w = await c.post<unknown>("/api/workspaces", { name, type: "local", path: cmd.opts().path });
         console.log(json(cmd) ? pretty(w) : `workspace created: ${(w as { id: string }).id}`);
         return;
       }
@@ -694,28 +683,6 @@ function buildProgram(): Command {
         return;
       }
       throw new Error(`unknown action: ${action}`);
-    });
-
-  /* ---------------- historical runtime native states ---------------- */
-
-  program
-    .command("native-states")
-    .description("inspect historical runtime native-state metadata")
-    .addArgument(new Argument("<action>", "operation").choices(["list"]))
-    .option("--runtime <id>", "filter by runtime id")
-    .action(async (_action: string, _opts: unknown, cmd: Command) => {
-      const c = client(cmd);
-      const qs = cmd.opts().runtime ? `?runtimeId=${cmd.opts().runtime}` : "";
-      const rows = await c.get<Record<string, unknown>[]>(`/api/native-states${qs}`);
-      if (json(cmd)) return console.log(pretty(rows));
-      console.log(table(rows.map((s) => ({
-        id: s.id,
-        runtime: s.runtimeId,
-        kind: s.runtimeKind,
-        mountPath: s.mountPath,
-        lastUsedRun: s.lastUsedRunId ?? "-",
-        path: s.path,
-      }))));
     });
 
   /* ---------------- artifacts ---------------- */

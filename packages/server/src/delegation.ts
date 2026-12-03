@@ -1,7 +1,7 @@
 import { createHash, timingSafeEqual } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
-import { DomainError, runtimeIsolation, type Run, type RunService, type RuntimeService, type TaskService, type WorkspaceService } from "@agentfabric/core";
+import { DomainError, isRetiredRuntime, type Run, type RunService, type RuntimeService, type TaskService, type WorkspaceService } from "@agentfabric/core";
 
 const kinds = ["codex", "claude-code", "pi"] as const;
 const active = new Set(["pending", "starting", "running"]);
@@ -103,7 +103,7 @@ export function delegationToolsFor(config: Delegation, { tasks, runs, runtimes, 
     workspaces.requireUsable(workspaceId);
     const selected = runtime(runtimeId);
     if (!selected) throw new ToolError("runtime-not-allowed", "Select an available runtime from list_workspaces.");
-    if (runtimeIsolation(selected).status === "unavailable") {
+    if (isRetiredRuntime(selected)) {
       throw new ToolError("runtime-unavailable", "Select an available runtime from list_workspaces.");
     }
     const key = digest(requestId);
@@ -155,7 +155,7 @@ export function delegationToolsFor(config: Delegation, { tasks, runs, runtimes, 
           }),
           runtimes: config.runtimeIds.flatMap((id) => {
             const r = runtime(id);
-            return r && runtimeIsolation(r).status !== "unavailable" ? [{ id, name: r.name, kind: r.kind }] : [];
+            return r && !isRetiredRuntime(r) ? [{ id, name: r.name, kind: r.kind }] : [];
           }),
         });
       }

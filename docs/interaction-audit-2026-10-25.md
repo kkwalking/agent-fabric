@@ -1,6 +1,6 @@
 # AgentFabric 交互逻辑审查报告
 
-> 历史文档：记录当时架构与验证结果，不代表当前实现。Project 层、Docker 运行时及其诊断接口已移除；当前行为见 [README：Docker 运行时已下线](../README.md#docker-运行时已下线)。
+> 历史文档：记录当时架构与验证结果，不代表当前实现。文中提到的 Project 层、容器化隔离 Runtime、Docker 诊断接口与容器卷均已从代码中移除；当前只有「本机目录 + 本地 Harness」一种执行形态，见 [README：执行形态](../README.md#执行形态本机目录--本地-harness)。
 
 **日期**：2026-10-25
 **范围**：Web 界面全部交互面（侧栏、任务线程、看板、设置等），以及打包后的 macOS App

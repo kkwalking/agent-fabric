@@ -2,7 +2,7 @@ import { Store, newId } from "./store.js";
 import { DomainError } from "./errors.js";
 import { SecretRedactor } from "./redaction.js";
 import { EventBus } from "./eventbus.js";
-import { isRetiredRuntime, runtimeIsolation } from "./types.js";
+import { isRetiredRuntime } from "./types.js";
 import {
   ArtifactService,
   ModelService,
@@ -130,7 +130,7 @@ function evaluateResumeCompatibility(
   if (retiredSession) {
     return {
       compatible: false,
-      reason: "This session used retired Docker execution and cannot be resumed locally. Use a handoff to start a new session.",
+      reason: "This session ran in a retired container and cannot be resumed on this machine. Use a handoff to start a new session.",
     };
   }
   // 5. Same workspace.
@@ -617,7 +617,7 @@ export class RunService {
     const forcedHandoff = input.mode === "handoff";
     if (input.mode === "resume" && ((previousRun && this.isRetiredRun(previousRun)) ||
         (resumable && this.isRetiredSession(resumable)))) {
-      throw new DomainError("runtime-unavailable", "This session used retired Docker execution. Use a handoff to start a new session.");
+      throw new DomainError("runtime-unavailable", "This session ran in a retired container. Use a handoff to start a new session.");
     }
     const resumePossible =
       sameHarness && Boolean(resumable && resumeGate?.compatible) && !forcedHandoff && !handoffArmed;
@@ -728,12 +728,13 @@ export class RunService {
     const sameHarness = previousRuntime && target && previousRuntime.kind === target.kind &&
       !isRetiredRuntime(previousRuntime) && !previousRetired;
     const handoffReady = Boolean(this.armedHandoff(taskId));
-    const isolation = target && runtimeIsolation(target);
-    const runtimeSelectionRequired = !runtimeId && (isolation?.status === "unavailable" || Boolean(previousRetired));
+    const targetRetired = target ? isRetiredRuntime(target) : false;
+    const runtimeSelectionRequired = !runtimeId && (targetRetired || Boolean(previousRetired));
     const workspace = workspaceId ? this.workspaceService().get(workspaceId) : undefined;
-    const unavailable = isolation?.status === "unavailable" ? isolation.reason
-      : runtimeSelectionRequired ? "The previous run used retired Docker execution. Choose a supported runtime."
-      : workspace?.type === "volume" ? "This task uses a retired volume workspace. Choose a local directory." : undefined;
+    const unavailable = targetRetired
+      ? `Runtime "${target?.name}" used retired container execution. Choose a supported runtime.`
+      : runtimeSelectionRequired ? "The previous run used a retired container. Choose a supported runtime."
+      : workspace?.type === "volume" ? "This task uses a retired container workspace. Choose a local directory." : undefined;
     const resumeAvailable = !unavailable && Boolean(sameHarness && resumable && resumeGate?.compatible) && !handoffReady;
     const suggestedMode: "resume" | "handoff" = resumeAvailable ? "resume" : "handoff";
 
@@ -813,23 +814,26 @@ export class RunService {
   private runtimeSessionService() {
     return new RuntimeSessionService(this.store);
   }
+  /**
+   * A native session created inside a retired container has no local process
+   * to resume. The container marker is kept on old records only; it marks the
+   * record as history, never as an executable handle.
+   */
   private isRetiredSession(ref: RuntimeSessionRef): boolean {
     const runtime = ref.runtimeId ? this.runtimeService().get(ref.runtimeId) : undefined;
-    const run = this.get(ref.runId);
-    return ref.runtimeKind === "docker" || ref.executionBackend === "docker" || Boolean(ref.nativeStateId ||
-      run?.containerId || run?.nativeStateId || (runtime && isRetiredRuntime(runtime)));
+    return ref.runtimeKind === "docker" || (runtime ? isRetiredRuntime(runtime) : false);
   }
 
   private isRetiredRun(run: Run): boolean {
     const runtime = run.runtimeId ? this.runtimeService().get(run.runtimeId) : undefined;
-    if (run.containerId || run.nativeStateId || (runtime && isRetiredRuntime(runtime))) return true;
+    if (runtime && isRetiredRuntime(runtime)) return true;
     const ref = run.runtimeSessionRefId ? this.runtimeSessionService().get(run.runtimeSessionRefId) : undefined;
     return ref ? this.isRetiredSession(ref) : false;
   }
 
   assertRunExecutionAvailable(run: Run): void {
     if (this.isRetiredRun(run)) {
-      throw new DomainError("runtime-unavailable", "This run used retired Docker execution. Start a new run with a supported runtime.");
+      throw new DomainError("runtime-unavailable", "This run used a retired container. Start a new run with a supported runtime.");
     }
     const runtime = run.runtimeId ? this.runtimeService().get(run.runtimeId) : undefined;
     if (runtime) assertRuntimeExecutionAvailable(runtime);
@@ -913,7 +917,7 @@ export class RunService {
     let workspaceId = input.workspaceId;
     if (!workspaceId && profile?.workspaceConfig) {
       if (profile.workspaceConfig.type === "volume") {
-        throw new DomainError("workspace-unavailable", "This profile uses a retired volume workspace. Choose a local directory.");
+        throw new DomainError("workspace-unavailable", "This profile uses a retired container workspace. Choose a local directory.");
       }
       const ws = await this.workspaceService().ensureExists({
         name: profile.workspaceConfig.name ?? `${profile.name} workspace`,
@@ -929,7 +933,6 @@ export class RunService {
       ...(input.env ?? {}),
     };
     const secretIds = [...new Set([...(input.secretIds ?? []), ...(profile?.secretIds ?? []), ...(runtime?.secretIds ?? [])])];
-    const resourceLimits = input.resourceLimits ?? profile?.resourceLimits ?? runtime?.resourceLimits;
     const policy = input.policy ?? profile?.policy;
     // Tool allowlist is the union of policy permissions, profile tools and
     // task tools (v4 §11) — runtime adapters enforce it uniformly.
@@ -946,7 +949,6 @@ export class RunService {
       env: mergedEnv,
       secretIds,
       tools,
-      resourceLimits,
       policy: mergedPolicy,
     };
   }
@@ -1019,7 +1021,7 @@ export class RunService {
     const runtime = id ? this.runtimeService().get(id) : undefined;
     const lastRun = runs.at(-1);
     if (!runtimeId && lastRun && this.isRetiredRun(lastRun)) {
-      throw new DomainError("runtime-unavailable", "The previous run used retired Docker execution. Choose a supported runtime.");
+      throw new DomainError("runtime-unavailable", "The previous run used a retired container. Choose a supported runtime.");
     }
     if (!runtime) {
       // An explicit choice that does not resolve is an error, not a hint:
@@ -1408,7 +1410,6 @@ export class RunService {
         taskId: task.id,
         runId,
         workspaceId,
-        executionBackend: "local",
         metadata: { imported: true, threadTitle: detail.title, cwd: detail.cwd },
       });
       runtimeSessionRefId = ref.id;
@@ -1421,7 +1422,6 @@ export class RunService {
         runtimeKind: ref.runtimeKind,
         imported: true,
         resumeSupported: ref.resumeSupported,
-        executionBackend: ref.executionBackend,
       });
     }
 
@@ -1481,7 +1481,7 @@ export class RunService {
       .list({ taskId })
       .find((r) => r.nativeSessionRef === threadId);
     if (threadRef && this.isRetiredSession(threadRef)) {
-      throw new DomainError("runtime-unavailable", "This session used retired Docker execution and cannot be synced locally.");
+      throw new DomainError("runtime-unavailable", "This session ran in a retired container and cannot be synced locally.");
     }
     const detail = await this.threadSource(kind).readThread(threadId);
     if (!detail.id) throw new Error(`Thread not found: ${threadId}`);
@@ -1566,7 +1566,6 @@ export class RunService {
       await this.emitImportEvent(run.id, "shell.command", {
         command: `${runtime.kind} (imported thread)`,
         cwd: detail.cwd,
-        backend: "local",
         harnessInvocation: true,
         imported: true,
       });
@@ -1604,7 +1603,7 @@ export class RunService {
         return item.text.trim() ? [{ type: "agent.thinking", data: { content: item.text }, level: "debug" }] : [];
       case "command":
         return [
-          { type: "shell.command", data: { command: item.command, backend: "local" } },
+          { type: "shell.command", data: { command: item.command } },
           {
             type: "shell.output",
             // The imported command already ran: its row must not stay open.
@@ -2049,11 +2048,6 @@ export class RunService {
       task,
       run,
       profile,
-      runtime: {
-        networkPolicy: runtime.networkPolicy,
-        filesystemPolicy: runtime.filesystemPolicy,
-        resourceLimits: runtime.resourceLimits,
-      },
       defaultTimeoutMs: DEFAULT_TIMEOUT_MS,
     });
 
@@ -2243,7 +2237,6 @@ export class RunService {
         taskId: ctx.task.id,
         runId: ctx.run.id,
         workspaceId: ctx.workspace?.id,
-        executionBackend: "local",
         metadata: result.nativeSessionMetadata,
       });
       await this.store.update<Run>("runs", ctx.run.id, { runtimeSessionRefId: ref.id, updatedAt: now() });
@@ -2253,7 +2246,6 @@ export class RunService {
         runtimeKind: ref.runtimeKind,
         previousRefId,
         resumeSupported: ref.resumeSupported,
-        executionBackend: ref.executionBackend,
       });
     }
 
@@ -2368,7 +2360,6 @@ export class RunService {
       secrets,
       env,
       policy: resolved.policy,
-      resourceLimits: resolved.resourceLimits,
       systemInstructions: resolved.systemInstructions,
       dataDir: store.dataDir,
       providerApiKey: opts.providerApiKey,

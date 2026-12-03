@@ -2,7 +2,7 @@
 
 > **Run any agent, on any model, in any environment.**
 
-AgentFabric 是一个开源 Agent Runtime Orchestration 平台。它不定义 Agent 应该如何思考，而是提供统一的基础设施来管理 **LLM Provider、Model、Agent Runtime、Workspace、Task、Run、RuntimeSessionRef、Runtime Native State、Artifacts 与 Observability**。
+AgentFabric 是一个开源 Agent Runtime Orchestration 平台。它不定义 Agent 应该如何思考，而是提供统一的基础设施来管理 **LLM Provider、Model、Agent Runtime、Workspace、Task、Run、RuntimeSessionRef、Artifacts 与 Observability**。
 
 用户可自由选择模型 Provider、Model 与 Agent Runtime，通过统一协议在本地进程中执行 Agent Task。
 
@@ -22,7 +22,7 @@ AgentFabric 是一个开源 Agent Runtime Orchestration 平台。它不定义 Ag
                         │  Provider · Model · Runtime     │
                         │      Workspace (directory)      │
                         │  Workspace · Task · Run         │
-                        │  RuntimeSessionRef · NativeState│
+                        │  RuntimeSessionRef              │
                         │  Event · Artifact · Secret      │
                         │  Profile · Usage/Cost · Proxy   │
                         │  Orchestrator (Run lifecycle)   │
@@ -61,10 +61,9 @@ AgentFabric 是一个开源 Agent Runtime Orchestration 平台。它不定义 Ag
 | Kanban | 四列看板（Backlog / In Progress / Review / Done）管理本地 Coding Agent CLI：**看板就是一个工作区**（目录，Git optional）、Card、PTY 终端会话 / DSH ACP 交互聊天、Direct / Worktree 执行、hooks 与 ACP turn 自动 Review、重启恢复；支持 Claude Code / Pi / OpenCode / DSH（ACP）。**卡片跑起来会产出一条真正的 Task**，所以侧边栏工作区任务树里能看到它 |
 | Runtime | OpenCode / Pi / Codex / Claude Code / DSH / Mock，统一 Adapter 协议，可扩展 |
 | Workspace | 本机目录 + 可选默认 Runtime / 默认 Model + 可选看板设置；durable，与 Run 关联。**唯一的一等实体**，任务、看板与侧边栏都读同一份记录。 |
-| Task | 指定 Workspace / Runtime / Model / Env / Secrets / 资源限制 / 超时 / Policy；软删除后保留 30 天可恢复，过期物理清理 |
+| Task | 指定 Workspace / Runtime / Model / Env / Secrets / 超时 / Policy；软删除后保留 30 天可恢复，过期物理清理 |
 | Run | Pending→Starting→Running→Completed/Failed/Cancelled/Timeout，phase（workspace/runtime/agent），查看/取消/重跑 |
 | Runtime Native Session | 只保存 Harness 原生 Session 的不透明引用（RuntimeSessionRef），同 Harness 走 Native Resume，跨 Harness 走 Handoff；不存在统一的 AgentFabric Session |
-| Runtime Native State | 本地 Harness 管理自己的私有会话状态，AgentFabric 只按原生引用请求恢复 |
 | Events & Logs | 统一标准事件，REST 查询 + SSE 实时流 |
 | Artifacts | Run 产物（报告 / 文本，由 harness 通过 `ctx.addArtifact` 写入），REST 查询与内容读取 |
 | Usage & Cost | Input/Output/Cached/Reasoning Token、请求数、时长、估算成本，按 Model/Provider/日期聚合；Web UI 以日历热力图展示活动（可按费用 / Token 切换指标，时间窗口可选 4 / 12 / 26 / 52 周，默认 26 周）；金额按实际精度显示，不足一美分时不留六位零（`$0`、`$0.012`） |
@@ -382,7 +381,7 @@ Task Thread 是主交互页面，用户消息（`run.userPrompt`，绝不是拼�
 
 ### Run Inspector（`/runs/:runId`）
 
-高级执行详情 / 调试 / 审计页面：Raw Events、Logs、Artifacts、Usage、Runtime Native Session、Native State、Handoff 与完整 `inputInstruction`。
+高级执行详情 / 调试 / 审计页面：Raw Events、Logs、Artifacts、Usage、Runtime Native Session、Handoff 与完整 `inputInstruction`。
 
 **三个「打开来就是为了看」的地方**：失败的 Run 在页面顶部用一张带左侧红条的错误卡片写明「本次运行为什么失败」以及原始的 stderr，旁边就是「看日志」「看事件」两个直接跳转；产物（Artifacts）每一行可以**打开**（弹出对话框显示内联内容）或**下载**（`GET /api/artifacts/:id/content`，带文件名），只有磁盘路径的产物直接显示路径；连续性（Continuity）里的 handoff 按**摘要 + checkpoint 的 `##` 小节**分块显示（每节内容逐字保留），原始 JSON 收在折叠区里——以前这三处分别是一个纯字符串、一张点不动的表和一个 JSON dump。
 
@@ -425,12 +424,14 @@ Runs 页每个产生过 native session 的 Run 在操作列提供 **copy session
 
 内置本地 Harness（`opencode`、`pi`、`codex`、`claude-code`、`dsh`）默认可用于任务；`mock` 是测试替身，`custom` 需要注册适配器。`usableInTask` 不能让不支持的执行方式变得可用。
 
-### Docker 运行时已下线
+### 执行形态：本机目录 + 本地 Harness
 
-* **新配置**：API 拒绝 `kind: "docker"`、`containerized: true` 和隔离执行声明（`runtime-unavailable`）；`image`、`command` 等容器专用字段也不再接受（`config-invalid`）。`af runtimes add` 需要显式指定受支持的 `--kind`；`--image`、`--command`、`--isolated` 和 `--containerized` 已移除，显式 `--host` 仍可用。`af run` 不再接受 `--lifecycle` 或 `--idle-timeout`，原有容器生命周期模式不再执行。Docker 设置页、`GET /api/docker/status`、`GET /api/containers/kept` 和 `af containers kept` 也已移除。
-* **历史记录**：存量 `kind: "docker"` 或 `containerized: true` 的 Runtime 仍可通过 `GET /api/runtimes` 或 `af runtimes list --json` 查看，但不会出现在任务可选列表中。`GET /api/runtimes/:id/isolation` 返回 `unavailable` 以及处理指引，尝试执行返回 `runtime-unavailable`。即使本机装有同种 Harness，也不会自动切到本地运行。
-* **旧数据**：旧 `type: "volume"` Workspace 和容器 Native State 只提供元数据查询；实际卷和状态文件原地保留，AgentFabric 不读取、不挂载、不删除，也不迁移。旧卷工作区不可执行（`workspace-unavailable`）。历史 Task / Run 仍可查看，但原容器会话不能在本机 Resume。需要继续工作时，请选择独立的受支持本地 Runtime 和本机工作区，启动新会话。
-* **范围**：下线的是 AgentFabric 自身的 Docker 执行后端，不限制用户在项目或本地 Harness 中自行使用 Docker。
+AgentFabric 只有一种执行形态：**Workspace 是本机上的一个目录，Run 在服务端所在机器启动本地 Harness 进程，进程的 cwd 就是这个目录。** 没有容器、没有隔离运行时、没有卷挂载，也没有容器层面的 CPU / 内存 / 网络限制——这些能力已全部从代码里移除，而不是保留成一条不可达的分支。
+
+* **执行边界**：只支持「本机」。任何声明容器化执行的新配置都会被拒绝：`kind: "docker"`、`containerized`、`executionBackend`、`image`、`command`、`resourceLimits`、`networkPolicy`、`filesystemPolicy` 以及 `config` 下的 `mountPath` / `nativeStateMountPath` / `containerCommand` 一律不被接受。`af runtimes add` 只接受受支持的 `--kind`，没有 `--host` / `--isolated` / `--image` / `--command`。`af run` 不接受 `--lifecycle` / `--idle-timeout`。
+* **历史记录**：容器时代留下的 Runtime 记录（`kind: "docker"`、`containerized: true` 或非 host 的 `executionBackend`）仍可通过 `GET /api/runtimes` / `af runtimes list --json` 查看，但**不会**出现在任务可选列表，也不能被启用、编辑或删除；尝试执行返回 `runtime-unavailable`。本机即使装有同种 Harness，也不会自动切到本地执行。
+* **旧数据**：旧 `type: "volume"` Workspace 可查看但不可执行（`workspace-unavailable`）；旧容器 Native State 记录在加载时被丢弃，磁盘上的文件原地保留，AgentFabric 不读取、不挂载、不删除、也不迁移。历史 Task / Run 仍可查看，但原容器会话不能在本机 Resume。继续工作请选择受支持的本地 Runtime 和本机工作区，以 Handoff 开新会话。
+* **范围**：移除的是 AgentFabric 自身的容器执行能力，不限制用户在项目或本地 Harness 中自行使用 Docker。
 
 ### Workspace
 
@@ -544,13 +545,13 @@ Task lifecycle
 
 ### Handoff 兼容
 
-Task 支持既有 Handoff / Native State / Resume：Workspace 表示**用户代码与 working tree state**，Native State 表示**Harness 私有 session state**，二者不混。本期实现没有改动 Handoff 的生成、投影与渲染路径。
+Task 支持既有 Handoff / Resume：Workspace 表示**用户代码与 working tree state**，Harness 私有 session state 由 Harness 自己保存，二者不混。本期实现没有改动 Handoff 的生成、投影与渲染路径。
 
 
 
-AgentFabric 只保存 Harness 原生 Session 的不透明引用（`RuntimeSessionRef`：Runtime 类型/版本、native ref、是否可 Resume、执行后端、metadata），不理解更不转换其内部结构。同 Harness 继续走 **Resume**，跨 Harness 继续走 **Handoff**。
+AgentFabric 只保存 Harness 原生 Session 的不透明引用（`RuntimeSessionRef`：Runtime 类型/版本、native ref、是否可 Resume、metadata），不理解更不转换其内部结构。同 Harness 继续走 **Resume**，跨 Harness 继续走 **Handoff**。
 
-* **Runtime Native State**：原生 Session、内部数据库等由本机 Harness 管理，与 Workspace 中的用户文件分开。AgentFabric 保存原生 Session 引用，不转换私有格式。
+* **Runtime Native Session**：原生 Session、内部数据库等由本机 Harness 管理，与 Workspace 中的用户文件分开。AgentFabric 保存原生 Session 引用，不转换私有格式。
 * **Resume**（同 Harness）：`continueTask` 在 Harness、Workspace、有效原生会话引用和本地恢复能力都匹配时，用该 Harness 的原生接口继续会话。不能原生恢复时不会自动降级；在支持的目标上启动新会话需要显式选择 Handoff。
 * **Continue 的默认目标 runtime**：显式指定 > **最近一次 run 的 runtime** > task 创建时的默认 > 第一个启用的 runtime。中途换过 Harness 的 task，不带目标的「继续」落在最近干活的 Harness 上。预览（`continue-options`）与实际决策（`pickTargetRuntime`）保持同一顺序。**只有隐式回退可以降级**（最近一次/创建时的 runtime 已被删除时才落到第一个启用的 runtime）；**显式指定的 runtime 解析不到时明确报错**（`runtime-create-failed`，502），绝不静默换一个 harness 执行——那会让「继续」跑在用户没有选择的 runtime 上。
 * **Resume vs Handoff 预览**：`GET /api/tasks/:id/continue-options` 让用户在执行前明确看到即将发生的是 Resume 还是 Handoff，不生成内容。
@@ -819,7 +820,6 @@ af tasks continue <task-id> "继续修剩下的两个测试" --mode auto --notes
 af tasks continue <task-id> "switch harness" --runtime <other-rt>   # 跨 Harness → Handoff
 af handoffs list [--task <id>] | show <id> | notes <id> "补充约束"
 af runtime-sessions [--task <id>]
-af native-states list [--runtime <rt-id>]  # 只读历史元数据
 
 # Runs / Artifacts / Usage / Config
 af runs list | show <run-id> --follow | logs <run-id> | cancel <run-id>
@@ -881,7 +881,7 @@ scripts/     e2e-workspace-board-task.mjs（工作区→看板→Task 执行走�
 
 * 成本为内置价格表的估算值；harness-native Runtime 只采用 CLI 自报成本，绝不按 API 定价估算套餐 Run 成本。
 * 持久化使用 JSON 文件，面向单机部署。
-* Runtime 在本机执行；AgentFabric 不强制进程的 CPU / 内存、网络或文件系统隔离。Harness 自身的权限控制不受影响。
+* Runtime 只在本机执行：AgentFabric 不提供也不强制 CPU / 内存 / 网络 / 文件系统隔离；Harness 自身的权限控制不受影响。
 * Agent Profiles 的 Web UI 入口未开放（API 与 CLI 可用）。
 * Workspace 的 Snapshot / Fork / Diff 等高级能力未提供。
 * **Secret 加密不做数据迁移**：升级前写入的明文 Secret 在读取时按 `secret-legacy-format` 明确报错，需要重新录入一次（值本身无法从旧记录恢复）。`secret.key` 必须随数据目录一起备份，丢失后已加密的值不可恢复。
