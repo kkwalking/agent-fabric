@@ -380,6 +380,20 @@ export interface Task {
   createdAt: string;
 }
 
+/** Durable MCP handle. The Fabric run is the source of execution status and results. */
+export interface McpDelegationTask {
+  id: ID;
+  owner: string;
+  args: { workspaceId: ID; runtimeId: ID; requestId: string; goal: string };
+  mode: "task" | "form";
+  confirmationId?: string;
+  requestRpcId?: string | number;
+  phase: "waiting" | "starting" | "started" | "declined" | "cancelled" | "finished";
+  failure?: { code: string; message: string };
+  createdAt: string;
+  updatedAt: string;
+}
+
 /* ------------------------------------------------------------------ */
 /* Run                                                                */
 /* ------------------------------------------------------------------ */

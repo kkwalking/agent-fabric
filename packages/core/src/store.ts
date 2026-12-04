@@ -19,6 +19,7 @@ import type {
   WorkspaceLock,
   KanbanCard,
   KanbanSession,
+  McpDelegationTask,
 } from "./types.js";
 
 export type CollectionName =
@@ -37,6 +38,7 @@ export type CollectionName =
   | "workspaceLocks"
   | "kanbanCards"
   | "kanbanSessions"
+  | "mcpDelegationTasks"
   | "config";
 
 /**
@@ -72,6 +74,7 @@ export interface Database {
   workspaceLocks: WorkspaceLock[];
   kanbanCards: KanbanCard[];
   kanbanSessions: KanbanSession[];
+  mcpDelegationTasks: McpDelegationTask[];
   config: AppConfig;
 }
 
@@ -97,6 +100,7 @@ export function emptyDatabase(): Database {
     workspaceLocks: [],
     kanbanCards: [],
     kanbanSessions: [],
+    mcpDelegationTasks: [],
     config: {},
   };
 }

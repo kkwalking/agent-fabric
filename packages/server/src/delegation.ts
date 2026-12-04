@@ -1,6 +1,6 @@
 import { createHash, timingSafeEqual } from "node:crypto";
 import { readFile } from "node:fs/promises";
-import { join } from "node:path";
+import { isAbsolute, join } from "node:path";
 import { DomainError, isRetiredRuntime, type Run, type RunService, type RuntimeService, type TaskService, type WorkspaceService } from "@agentfabric/core";
 
 const kinds = ["codex", "claude-code", "pi"] as const;
@@ -9,7 +9,8 @@ const digest = (text: string) => createHash("sha256").update(text).digest("hex")
 export const object = (value: unknown): value is Record<string, unknown> =>
   typeof value === "object" && value !== null && !Array.isArray(value);
 const identifier = /^[a-zA-Z0-9_-]{1,128}$/;
-type Delegation = { tokenSha256: string; workspaceIds: string[]; runtimeIds: string[] };
+export type Delegation = { tokenSha256: string; workspaceIds: string[]; runtimeIds: string[]; skillsDir?: string; fileUploads?: boolean };
+export type SubmitArgs = { workspaceId: string; runtimeId: string; requestId: string; goal: string };
 export type Services = {
   tasks: Pick<TaskService, "get" | "getLive">;
   runs: Pick<RunService, "get" | "submit" | "cancel" | "events">;
@@ -28,12 +29,19 @@ export async function loadDelegation(dataDir: string): Promise<Delegation | unde
   const ids = (value: unknown): value is string[] =>
     Array.isArray(value) && value.length > 0 && value.every((id) => typeof id === "string" && identifier.test(id))
       && new Set(value).size === value.length;
-  if (!object(config) || Object.keys(config).length !== 3 ||
+  if (!object(config) || Object.keys(config).some((key) => !["tokenSha256", "workspaceIds", "runtimeIds", "skillsDir", "fileUploads"].includes(key)) ||
     typeof config.tokenSha256 !== "string" || !/^[a-f0-9]{64}$/.test(config.tokenSha256) ||
     !ids(config.workspaceIds) || !ids(config.runtimeIds)) {
     throw new Error("mcp-delegation.json requires tokenSha256, workspaceIds and runtimeIds");
   }
-  return { tokenSha256: config.tokenSha256, workspaceIds: config.workspaceIds, runtimeIds: config.runtimeIds };
+  const { tokenSha256, workspaceIds, runtimeIds, skillsDir, fileUploads } = config;
+  if (skillsDir !== undefined && (typeof skillsDir !== "string" || !isAbsolute(skillsDir) || skillsDir.includes("\0"))) {
+    throw Object.assign(new Error("mcp-delegation.json skillsDir must be an absolute directory path"), { code: "mcp-skills-config-invalid" });
+  }
+  if (fileUploads !== undefined && typeof fileUploads !== "boolean") {
+    throw Object.assign(new Error("mcp-delegation.json fileUploads must be a boolean"), { code: "mcp-files-config-invalid" });
+  }
+  return { tokenSha256, workspaceIds, runtimeIds, skillsDir, fileUploads };
 }
 
 export function authorized(config: Delegation, header: string | undefined): boolean {
@@ -41,7 +49,7 @@ export function authorized(config: Delegation, header: string | undefined): bool
   return token !== undefined && timingSafeEqual(Buffer.from(digest(token), "hex"), Buffer.from(config.tokenSha256, "hex"));
 }
 
-class ToolError extends Error {
+export class ToolError extends Error {
   constructor(readonly code: string, message: string) { super(message); }
 }
 
@@ -74,11 +82,39 @@ function summary(run: Run) {
   return { taskId: run.taskId, runId: run.id, status: run.status, runtimeId: run.runtimeId, workspaceId: run.workspaceId };
 }
 
-function toolResult(data: object, isError = false) {
+export function toolResult<T extends object>(data: T, isError = false) {
   return { content: [{ type: "text", text: JSON.stringify(data) }], structuredContent: data, ...(isError ? { isError } : {}) };
 }
 
+export function toolFailure(error: unknown) {
+  // Internal diagnostics may contain paths or credentials.
+  if (error instanceof ToolError) return toolResult({ code: error.code, message: error.message }, true);
+  return toolResult({
+    code: error instanceof DomainError ? error.code : "delegation-failed",
+    message: "Agent Fabric could not complete this operation. Check the task and configuration in Fabric.",
+  }, true);
+}
+
+function toolArgs(name: ToolName, inputs: unknown): Record<string, string> {
+  const keys: readonly string[] = definitions[name].keys;
+  const args = inputs === undefined ? {} : inputs;
+  if (!object(args) || Object.keys(args).length !== keys.length || keys.some((key) =>
+    !Object.hasOwn(args, key) || typeof args[key] !== "string" ||
+    (key === "goal" ? !(args[key] as string).trim() || (args[key] as string).includes("\0") || (args[key] as string).length > 12000 : !identifier.test(args[key] as string)),
+  )) throw new ToolError("invalid-arguments", `Expected only: ${keys.join(", ") || "no arguments"}.`);
+  return args as Record<string, string>;
+}
+
+const delegationKey = (requestId: string, confirmationTaskId?: string) =>
+  digest(confirmationTaskId === undefined ? requestId : `mcp-confirmation:${confirmationTaskId}`);
+const submissionFingerprint = ({ workspaceId, runtimeId, goal }: SubmitArgs) => digest(JSON.stringify([workspaceId, runtimeId, goal]));
+export const runIdForMcpTask = (requestId: string, confirmationTaskId?: string) =>
+  `run_mcp_${delegationKey(requestId, confirmationTaskId)}`;
+export const delegationOwner = (config: Delegation) => digest(config.tokenSha256);
+export const runIsActive = (run: Run) => active.has(run.status);
+
 export function delegationToolsFor(config: Delegation, { tasks, runs, runtimes, workspaces }: Services) {
+  const owner = delegationOwner(config);
   const pending = new Map<string, Promise<Run>>();
   function workspace(id: string) {
     return config.workspaceIds.includes(id) ? workspaces.get(id) : undefined;
@@ -87,18 +123,20 @@ export function delegationToolsFor(config: Delegation, { tasks, runs, runtimes, 
     const r = config.runtimeIds.includes(id) ? runtimes.get(id) : undefined;
     return r?.enabled && r.usableInTask && kinds.some((kind) => kind === r.kind) ? r : undefined;
   }
-  function delegatedRun(runId: string): Run {
+  function delegatedRun(runId: string, expected?: SubmitArgs): Run {
     const run = runs.get(runId);
     const task = run && tasks.getLive(run.taskId);
     if (!run || !task || task.metadata?.delegationRunId !== run.id ||
+      (expected && task.metadata.delegationFingerprint !== submissionFingerprint(expected)) ||
+      (task.metadata.delegationOwner !== undefined && task.metadata.delegationOwner !== owner) ||
       !run.workspaceId || !workspace(run.workspaceId) || !run.runtimeId || !config.runtimeIds.includes(run.runtimeId)) {
       throw new ToolError("run-not-found", "No accessible delegated run has that ID.");
     }
     return run;
   }
 
-  async function submit(args: Record<string, string>): Promise<Run> {
-    const { workspaceId, runtimeId, requestId, goal } = args;
+  function prepare(inputs: unknown): SubmitArgs {
+    const { workspaceId, runtimeId, requestId, goal } = toolArgs("submit_task", inputs);
     if (!workspace(workspaceId)) throw new ToolError("workspace-not-allowed", "Select an authorized workspace from list_workspaces.");
     workspaces.requireUsable(workspaceId);
     const selected = runtime(runtimeId);
@@ -106,10 +144,16 @@ export function delegationToolsFor(config: Delegation, { tasks, runs, runtimes, 
     if (isRetiredRuntime(selected)) {
       throw new ToolError("runtime-unavailable", "Select an available runtime from list_workspaces.");
     }
-    const key = digest(requestId);
+    return { workspaceId, runtimeId, requestId, goal };
+  }
+
+  async function submit(inputs: unknown, confirmationTaskId?: string, bindOwner = false): Promise<Run> {
+    const args = prepare(inputs);
+    const { workspaceId, runtimeId, requestId, goal } = args;
+    const key = delegationKey(requestId, confirmationTaskId);
     const taskId = `task_mcp_${key}`;
     const runId = `run_mcp_${key}`;
-    const fingerprint = digest(JSON.stringify([workspaceId, runtimeId, goal]));
+    const fingerprint = submissionFingerprint(args);
     // Concurrent retries wait for the one submitter; on restart, the Task and
     // Run records bind the idempotency key to its first accepted request.
     const inflight = pending.get(taskId);
@@ -128,7 +172,8 @@ export function delegationToolsFor(config: Delegation, { tasks, runs, runtimes, 
       // prefix so a caller cannot supply a flag or a Pi @file argument.
       id: taskId, workspaceId, runtimeId, title: goal.trim().slice(0, 80),
       prompt: `Complete this delegated task:\n\n${goal}`,
-      metadata: { source: "mcp-delegation", delegationRunId: runId, delegationFingerprint: fingerprint },
+      metadata: { source: "mcp-delegation", delegationRunId: runId, delegationFingerprint: fingerprint,
+        ...(bindOwner ? { delegationOwner: owner } : {}) },
     }, { runId }).then(({ run }) => run);
     pending.set(taskId, submission);
     try {
@@ -138,15 +183,10 @@ export function delegationToolsFor(config: Delegation, { tasks, runs, runtimes, 
     }
   }
 
-  return async (name: ToolName, inputs: unknown) => {
+  async function call(name: ToolName, inputs: unknown) {
     try {
-      const keys: readonly string[] = definitions[name].keys;
-      const args = inputs === undefined ? {} : inputs;
-      if (!object(args) || Object.keys(args).length !== keys.length || keys.some((key) =>
-        !Object.hasOwn(args, key) || typeof args[key] !== "string" ||
-        (key === "goal" ? !(args[key] as string).trim() || (args[key] as string).includes("\0") || (args[key] as string).length > 12000 : !identifier.test(args[key] as string)),
-      )) throw new ToolError("invalid-arguments", `Expected only: ${keys.join(", ") || "no arguments"}.`);
-      const strings = args as Record<string, string>;
+      if (name === "submit_task") return toolResult(summary(await submit(inputs)));
+      const strings = toolArgs(name, inputs);
       if (name === "list_workspaces") {
         return toolResult({
           workspaces: config.workspaceIds.flatMap((id) => {
@@ -159,7 +199,6 @@ export function delegationToolsFor(config: Delegation, { tasks, runs, runtimes, 
           }),
         });
       }
-      if (name === "submit_task") return toolResult(summary(await submit(strings)));
       const run = delegatedRun(strings.runId);
       if (name === "cancel_task") {
         const requested = active.has(run.status);
@@ -177,13 +216,8 @@ export function delegationToolsFor(config: Delegation, { tasks, runs, runtimes, 
         ...(answer === undefined ? {} : { answer: answer.slice(0, 24000), answerTruncated: answer.length > 24000 }),
       });
     } catch (error) {
-      // Internal diagnostics may contain paths or credentials. Keep them off
-      // the delegation wire; callers can inspect restricted details in Fabric.
-      if (error instanceof ToolError) return toolResult({ code: error.code, message: error.message }, true);
-      return toolResult({
-        code: error instanceof DomainError ? error.code : "delegation-failed",
-        message: "Agent Fabric could not complete this operation. Check the task and configuration in Fabric.",
-      }, true);
+      return toolFailure(error);
     }
-  };
+  }
+  return { call, prepare, submit, delegatedRun };
 }

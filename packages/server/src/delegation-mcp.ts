@@ -1,6 +1,9 @@
-import { createHash } from "node:crypto";
+import type { Store } from "@agentfabric/core";
 import express, { type ErrorRequestHandler, type Express } from "express";
-import { authorized, delegationTools, delegationToolsFor, isTool, object, type loadDelegation, type Services } from "./delegation.js";
+import { authorized, delegationTools, delegationToolsFor, isTool, object, type Delegation, type Services } from "./delegation.js";
+import { loadCustomSkills, publishedSkill } from "./delegation-skills.js";
+import { confirmedTool, delegationTasksFor, formCapability, missingCapability, RpcFault, taskCapability, tasksExtension, type RpcId } from "./delegation-tasks.js";
+import { attachmentTool, delegationFilesFor, filesExtension, matchUploadPath, uploadCapability } from "./delegation-files.js";
 
 const modern = "2026-07-28";
 const legacy = ["2025-11-25", "2025-06-18", "2025-03-26"];
@@ -11,7 +14,6 @@ const instructions = "Delegate explicitly requested coding work to an approved A
 const baseCapabilities = { tools: {}, resources: {} };
 const cache = { ttlMs: 300000, cacheScope: "private" };
 const skillFrontmatter = { name: "delegate-to-fabric", description: "Delegate coding tasks to approved Agent Fabric workspaces and runtimes and retrieve their results." };
-const skillUri = "skill://delegate-to-fabric/SKILL.md";
 const skillText = `---
 name: ${skillFrontmatter.name}
 description: ${skillFrontmatter.description}
@@ -26,18 +28,9 @@ description: ${skillFrontmatter.description}
 
 Do not pass credentials in the goal. This workflow starts a new run; it does not move or resume another harness's session.
 `;
-const resource = { uri: skillUri, name: "SKILL.md", mimeType: "text/markdown" };
-const skill = {
-  uri: skillUri,
-  frontmatter: skillFrontmatter,
-  resources: [{
-    uri: skillUri,
-    digest: "sha256:" + createHash("sha256").update(skillText).digest("hex"),
-    size: Buffer.byteLength(skillText),
-  }],
-};
-
-type RpcId = number | string;
+const builtIn = publishedSkill(skillFrontmatter, skillText, Buffer.from(skillText), true);
+export const loadDelegationSkills = (directory?: string) => loadCustomSkills(directory, skillFrontmatter.name);
+const taskMethods = new Set(["tasks/get", "tasks/update", "tasks/cancel"]);
 const rpcError = (id: RpcId | undefined, code: number, message: string, data?: unknown) =>
   ({ jsonrpc: "2.0", id, error: { code, message, data } });
 const loopback = new Set(["127.0.0.1", "::1", "::ffff:127.0.0.1"]);
@@ -49,13 +42,16 @@ function headerName(value: string | undefined): string | undefined {
 }
 
 /** JSON-only Streamable HTTP. Legacy clients use a stateless initialize exchange. */
-export function registerDelegationMcp(app: Express, config: Awaited<ReturnType<typeof loadDelegation>>, services: Services): void {
+export function registerDelegationMcp(app: Express, config: Delegation | undefined, services: Services, store: Store,
+  customSkills: Awaited<ReturnType<typeof loadDelegationSkills>>) {
   const router = express.Router();
+  const files = config?.fileUploads ? delegationFilesFor(config, services.workspaces) : undefined;
   // Register before the web app's CORS, cookie auth and SPA fallback.
   app.use("/mcp", router);
   router.use((req, res, next) => {
     res.set("Cache-Control", "no-store");
-    if (!config || req.path !== "/") { res.sendStatus(404); return; }
+    const uploadId = files && matchUploadPath(req.path);
+    if (!config || (req.path !== "/" && !uploadId)) { res.sendStatus(404); return; }
     // CLI-to-CLI integration only. Don't trust forwarded host/IP headers,
     // browser Origins, browser cookies, or Agent Fabric's admin token.
     if (req.headers.origin !== undefined || !loopback.has(req.socket.remoteAddress ?? "") || !localHost.test(req.get("host") ?? "")) {
@@ -64,6 +60,11 @@ export function registerDelegationMcp(app: Express, config: Awaited<ReturnType<t
     if (!authorized(config, req.get("authorization"))) {
       res.set("WWW-Authenticate", "Bearer").sendStatus(401); return;
     }
+    if (uploadId && files) {
+      if (req.method !== "PUT") { res.set("Allow", "PUT").sendStatus(405); return; }
+      files.put(uploadId, req, res);
+      return;
+    }
     if (req.method !== "POST") { res.set("Allow", "POST").sendStatus(405); return; }
     if (!req.is("application/json")) { res.sendStatus(415); return; }
     if (!req.accepts("application/json") || !req.accepts("text/event-stream")) { res.sendStatus(406); return; }
@@ -71,7 +72,10 @@ export function registerDelegationMcp(app: Express, config: Awaited<ReturnType<t
   });
   if (!config) return;
 
-  const callTool = delegationToolsFor(config, services);
+  const delegation = delegationToolsFor(config, services);
+  const tasks = delegationTasksFor(config, store, delegation);
+  const skills = new Map([builtIn, ...customSkills].map((entry) => [entry.skill.uri, entry]));
+  const findSkill = (uri: unknown) => typeof uri === "string" ? skills.get(uri) : undefined;
   const parseBodyError: ErrorRequestHandler = (error, _req, res, next) => {
     if (error.type === "entity.parse.failed") res.status(400).json(rpcError(undefined, -32700, "Parse error"));
     else if (error.type === "entity.too.large") res.sendStatus(413);
@@ -100,8 +104,8 @@ export function registerDelegationMcp(app: Express, config: Awaited<ReturnType<t
       const rpcId = id as RpcId;
       const error = (code: number, msg: string, status = 200, data?: unknown) => res.status(status).json(rpcError(rpcId, code, msg, data));
       if (isModern) {
-        const nameRequired = method === "tools/call" || method === "resources/read" || method === "prompts/get";
-        const expectedName = method === "resources/read" ? params.uri : params.name;
+        const nameRequired = method === "tools/call" || method === "resources/read" || method === "prompts/get" || taskMethods.has(method);
+        const expectedName = taskMethods.has(method) ? params.taskId : method === "resources/read" ? params.uri : params.name;
         if (typeof declaredVersion !== "string" || versionHeader !== declaredVersion ||
           req.get("mcp-method") !== method || (nameRequired && (typeof expectedName !== "string" || headerName(req.get("mcp-name")) !== expectedName))) {
           error(-32020, "Missing or mismatched MCP metadata headers", 400); return;
@@ -118,38 +122,82 @@ export function registerDelegationMcp(app: Express, config: Awaited<ReturnType<t
         error(-32602, "Unsupported MCP-Protocol-Version", 400); return;
       }
 
+      const caps = meta[prefix + "clientCapabilities"];
+      const extensions = isModern && object(caps) && object(caps.extensions) ? caps.extensions : {};
+      const tasksCap = object(extensions[tasksExtension]);
+      const elicitation = isModern && object(caps) ? caps.elicitation : undefined;
+      const formCap = object(elicitation) && (Object.keys(elicitation).length === 0 || object(elicitation.form));
+      const fileSettings = extensions[filesExtension];
+      const uploadCap = object(fileSettings) && fileSettings.revision === undefined && object(fileSettings.upload);
       const result = (data: object) => res.json({ jsonrpc: "2.0", id: rpcId, result: { ...(isModern ? { resultType: "complete" } : {}), ...data } });
-      switch (method) {
-        case "server/discover":
-          result({ ...cache, supportedVersions: versions, serverInfo, instructions,
-            capabilities: { ...baseCapabilities, extensions: { [prefix + "skills"]: {} } } });
-          return;
-        case "initialize":
-          if (isModern) break;
-          if (typeof params.protocolVersion !== "string") { error(-32602, "Expected protocolVersion"); return; }
-          result({ protocolVersion: legacy.includes(params.protocolVersion) ? params.protocolVersion : legacy[0],
-            serverInfo, capabilities: baseCapabilities, instructions });
-          return;
-        case "ping": result({}); return;
-        case "tools/list": result({ ...(isModern ? cache : {}), tools: delegationTools }); return;
-        case "tools/call":
-          if (!isTool(params.name)) { error(-32602, "Unknown Agent Fabric tool"); return; }
-          result(await callTool(params.name, params.arguments)); return;
-        case "resources/list": result({ ...(isModern ? cache : {}), resources: [resource] }); return;
-        case "resources/templates/list": result({ ...(isModern ? cache : {}), resourceTemplates: [] }); return;
-        case "resources/read":
-          if (params.uri !== skillUri) { error(-32602, "Unknown skill resource URI"); return; }
-          result({ ...(isModern ? cache : {}), contents: [{ uri: skillUri, mimeType: resource.mimeType, text: skillText }] });
-          return;
-        case "skills/list":
-          if (!isModern) break;
-          result({ ...cache, skills: [skill] }); return;
-        case "skills/get":
-          if (!isModern) break;
-          if (params.uri !== skillUri) { error(-32602, "Unknown skill URI"); return; }
-          result({ ...cache, skill }); return;
+      try {
+        switch (method) {
+          case "server/discover":
+            result({ ...cache, supportedVersions: versions, serverInfo, instructions,
+              capabilities: { ...baseCapabilities, extensions: { [prefix + "skills"]: {}, [tasksExtension]: {},
+                ...(files ? { [filesExtension]: uploadCapability } : {}) } } });
+            return;
+          case "initialize":
+            if (isModern) break;
+            if (typeof params.protocolVersion !== "string") { error(-32602, "Expected protocolVersion"); return; }
+            result({ protocolVersion: legacy.includes(params.protocolVersion) ? params.protocolVersion : legacy[0],
+              serverInfo, capabilities: baseCapabilities, instructions });
+            return;
+          case "ping": result({}); return;
+          case "tools/list":
+            result({ ...(isModern ? { ...cache, ttlMs: 0 } : {}), tools: [...delegationTools,
+              ...(formCap ? [confirmedTool] : []), ...(files && uploadCap ? [attachmentTool] : [])] });
+            return;
+          case "tools/call":
+            if (isModern && params.name === confirmedTool.name) {
+              if (!formCap) throw missingCapability(formCapability);
+              result(await tasks.call(params, rpcId, true, tasksCap)); return;
+            }
+            if (isModern && files && params.name === attachmentTool.name) {
+              result(files.call(params, rpcId, uploadCap)); return;
+            }
+            if (!isTool(params.name)) { error(-32602, "Unknown Agent Fabric tool"); return; }
+            if (isModern && (params.requestState !== undefined || params.inputResponses !== undefined)) {
+              error(-32602, "This tool has no outstanding input request"); return;
+            }
+            result(params.name === "submit_task" && tasksCap
+              ? await tasks.call(params, rpcId, false, true)
+              : await delegation.call(params.name, params.arguments));
+            return;
+          case "tasks/get":
+          case "tasks/update":
+          case "tasks/cancel":
+            if (!isModern) break;
+            if (!tasksCap) throw missingCapability(taskCapability);
+            result(await tasks.handle(method, params, formCap)); return;
+          case "resources/list":
+            result({ ...(isModern ? cache : {}), resources: [...skills.values()].map((entry) => entry.resource) }); return;
+          case "resources/templates/list": result({ ...(isModern ? cache : {}), resourceTemplates: [] }); return;
+          case "resources/read": {
+            const entry = findSkill(params.uri);
+            if (!entry) { error(-32602, "Unknown skill resource URI"); return; }
+            result({ ...(isModern ? cache : {}), contents: [entry.content] }); return;
+          }
+          case "skills/list":
+            if (!isModern) break;
+            if (params.cursor !== undefined) { error(-32602, "Unknown Skills cursor"); return; }
+            result({ ...cache, skills: [...skills.values()].map((entry) => entry.skill) }); return;
+          case "skills/get": {
+            if (!isModern) break;
+            const entry = findSkill(params.uri);
+            if (!entry) { error(-32602, "Unknown skill URI"); return; }
+            result({ ...cache, skill: entry.skill }); return;
+          }
+        }
+        error(-32601, "Method not found", isModern ? 404 : 200);
+      } catch (failure) {
+        if (failure instanceof RpcFault) error(failure.code, failure.message, 200, failure.data);
+        else {
+          console.error("[agent-fabric] MCP request failed", { method });
+          error(-32603, "Agent Fabric could not complete this MCP request");
+        }
       }
-      error(-32601, "Method not found", isModern ? 404 : 200);
     })().catch(next);
   });
+  return files;
 }

@@ -46,7 +46,7 @@ import {
   KanbanService,
 } from "@agentfabric/core";
 import { authorized as delegationAuthorized, loadDelegation } from "./delegation.js";
-import { registerDelegationMcp } from "./delegation-mcp.js";
+import { loadDelegationSkills, registerDelegationMcp } from "./delegation-mcp.js";
 import { loadOrCreateToken, requireToken, TOKEN_COOKIE } from "./auth.js";
 import {
   CONFIG_SCHEMA,
@@ -365,6 +365,7 @@ export async function createServer(options: ServerOptions): Promise<ServerHandle
   if (delegation && delegationAuthorized(delegation, `Bearer ${token}`)) {
     throw new Error("mcp-delegation.json must use a separate credential from Agent Fabric's API token");
   }
+  const delegationSkills = await loadDelegationSkills(delegation?.skillsDir);
   // Route this server's log lines to the caller as well as the console: the
   // desktop app runs the server in its own process and needs the lines without
   // scraping its stdout. The callback runs *after* the line reached the
@@ -572,7 +573,7 @@ export async function createServer(options: ServerOptions): Promise<ServerHandle
   purgeTimer.unref();
 
   const app = express();
-  registerDelegationMcp(app, delegation, { tasks, runs, runtimes, workspaces });
+  const mcpFiles = registerDelegationMcp(app, delegation, { tasks, runs, runtimes, workspaces }, store, delegationSkills);
   app.use(cors(corsOptions));
   app.use(express.json({ limit: "10mb" }));
 
@@ -602,6 +603,14 @@ export async function createServer(options: ServerOptions): Promise<ServerHandle
     // same reason as the isApiPath test below.
     if (req.method === "GET" && req.path.toLowerCase() === "/api/settings/schema") return next();
     auth(req, res, next);
+  });
+
+  if (mcpFiles) app.get("/api/mcp-attachments/:id", (req, res) => {
+    res.set("Cache-Control", "no-store");
+    const bytes = mcpFiles.read(req.params.id);
+    if (!bytes) { res.sendStatus(404); return; }
+    res.set({ "X-Content-Type-Options": "nosniff", "Content-Disposition": 'attachment; filename="attachment.bin"' });
+    res.type("application/octet-stream").send(bytes);
   });
 
   /* ---------------- board (v13) ---------------- */
@@ -1882,6 +1891,7 @@ export async function createServer(options: ServerOptions): Promise<ServerHandle
     stopped = true;
     closeRemote?.();
     clearInterval(purgeTimer);
+    mcpFiles?.close();
     if (onLog) console.log = consoleLog;
     // Board PTYs are host processes too; kill them before anything else can
     // return early. Their records stay non-terminal and the next boot marks
