@@ -3,6 +3,7 @@ import { createServer, type ServerResponse } from "node:http";
 import { WebSocket, WebSocketServer } from "ws";
 import { failure, equalHash, keyPattern, MAX_PENDING, MAX_REPLY, MAX_REQUEST, record, VERSION } from "./wire.js";
 import { html, script } from "./ui.js";
+import { desktopRelay } from "./device-relay.js";
 
 export function createRemoteRelay(options: { publicOrigin: string; hostKeySha256: string; deadlineMs?: number }) {
   const origin = new URL(options.publicOrigin);
@@ -10,6 +11,7 @@ export function createRemoteRelay(options: { publicOrigin: string; hostKeySha256
       !(origin.protocol === "https:" || (origin.protocol === "http:" && ["localhost", "127.0.0.1", "[::1]"].includes(origin.hostname)))) {
     throw new Error("Provide an HTTPS origin and a SHA-256 host key; HTTP is loopback-only.");
   }
+  const desktop = desktopRelay(options.hostKeySha256);
   const sockets = new WebSocketServer({ noServer: true, maxPayload: MAX_REPLY, perMessageDeflate: false });
   let host: WebSocket | undefined;
   let alive = false;
@@ -100,6 +102,7 @@ export function createRemoteRelay(options: { publicOrigin: string; hostKeySha256
   server.headersTimeout = 10_000;
   server.maxConnections = 100;
   server.on("upgrade", (req, socket, head) => {
+    if (desktop.upgrade(req, socket, head)) return;
     const key = /^Bearer ([a-f0-9]{64})$/.exec(req.headers.authorization ?? "")?.[1];
     if (req.url !== "/host" || !equalHash(options.hostKeySha256, key) || req.headers.origin !== undefined) {
       socket.end("HTTP/1.1 401 Unauthorized\r\nConnection: close\r\nContent-Length: 0\r\n\r\n");
@@ -136,6 +139,6 @@ export function createRemoteRelay(options: { publicOrigin: string; hostKeySha256
   const refill = setInterval(() => { budget = Math.min(240, budget + 24); }, 1000);
   pulse.unref();
   refill.unref();
-  server.on("close", () => { clearInterval(pulse); clearInterval(refill); sockets.close(); });
-  return { server, disconnectHost: () => host?.terminate() };
+  server.on("close", () => { clearInterval(pulse); clearInterval(refill); desktop.close(); sockets.close(); });
+  return { server, disconnectHost: () => { host?.terminate(); desktop.disconnect(); } };
 }

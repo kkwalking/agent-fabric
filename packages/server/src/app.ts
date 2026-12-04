@@ -60,6 +60,8 @@ import {
   type SettingsFileInfo,
   type SettingsHistoryEntry,
 } from "./settings.js";
+import { connectDesktopHost } from "./remote/device-host.js";
+export { openDesktopProxy, pairDesktop, parseDesktopInvite } from "./remote/device-client.js";
 import { makeRemoteGateway } from "./remote/gateway.js";
 import { killDescendants } from "./shutdown.js";
 import { KanbanSessionRuntime } from "./kanban/sessions.js";
@@ -1885,11 +1887,13 @@ export async function createServer(options: ServerOptions): Promise<ServerHandle
 
   const remote = await makeRemoteGateway(options.dataDir, { tasks, runs, runtimes, workspaces });
   const closeRemote = remote?.connect();
+  let stopDesktop: (() => void) | undefined;
   let stopped = false;
   const shutdown = (): void => {
     if (stopped) return;
     stopped = true;
     closeRemote?.();
+    stopDesktop?.();
     clearInterval(purgeTimer);
     mcpFiles?.close();
     if (onLog) console.log = consoleLog;
@@ -1921,6 +1925,14 @@ export async function createServer(options: ServerOptions): Promise<ServerHandle
         resolve();
       });
     });
+    try {
+      const address = server.address();
+      if (address && typeof address !== "string") stopDesktop = await connectDesktopHost(options.dataDir, address.port);
+    } catch (error) {
+      server.close();
+      shutdown();
+      throw error;
+    }
     return { app, shutdown, upgrade, server };
   }
 

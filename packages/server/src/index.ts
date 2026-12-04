@@ -1,3 +1,4 @@
+import { connectDesktopHost } from "./remote/device-host.js";
 import { existsSync } from "node:fs";
 import { readFile, rm, writeFile } from "node:fs/promises";
 import { createServer as createHttpServer } from "node:http";
@@ -126,6 +127,7 @@ async function main(): Promise<{ restart: () => void }> {
   // kanban terminal websocket share the same port and auth token (v13 §5.1).
   const server = createHttpServer(app);
   server.on("upgrade", upgrade);
+  const stopDesktop = await connectDesktopHost(dataDir, port, host);
   server.listen(port, host, () => {
     console.log(`[agent-fabric] API server listening on http://${host}:${port}`);
     console.log(`[agent-fabric] Data directory: ${dataDir}`);
@@ -166,6 +168,7 @@ async function main(): Promise<{ restart: () => void }> {
       // requests. Run records stay non-terminal on purpose: the next start's
       // `recoverInterrupted()` reads their phase and reports the exact
       // next step, which a "cancelled" write would destroy.
+      stopDesktop?.();
       shutdown();
       server.close(() => {
         clearTimeout(watchdog);

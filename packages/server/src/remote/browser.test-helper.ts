@@ -6,8 +6,14 @@ import { once } from "node:events";
 import { setTimeout as delay } from "node:timers/promises";
 import { WebSocket } from "ws";
 
-/** Optional smoke test for the standalone Web console, not Fabric's desktop app. */
-export async function verifyRemoteBrowser(chromium: string, profile: string, url: string, invite: string) {
+type BrowserSession = {
+  send: (method: string, params?: Record<string, unknown>) => Promise<any>;
+  run: (expression: string) => Promise<any>;
+  until: <T>(read: () => Promise<T>, good: (value: T) => boolean) => Promise<T>;
+  step: (value: string) => void;
+};
+
+export async function withTestChromium(chromium: string, profile: string, verify: (session: BrowserSession) => Promise<void>) {
   const chrome = spawn(chromium, ["--headless", "--disable-dev-shm-usage", "--remote-debugging-port=0",
     // The test runner is already isolated; invocation is explicit and never shipped with the relay.
     ...(process.env.FABRIC_TEST_CHROMIUM_NO_SANDBOX === "1" ? ["--no-sandbox"] : []),
@@ -57,23 +63,30 @@ export async function verifyRemoteBrowser(chromium: string, profile: string, url
       assert.equal(response.exceptionDetails, undefined, JSON.stringify(response.exceptionDetails));
       return response.result.value;
     };
-    await send("Emulation.setDeviceMetricsOverride", { width: 390, height: 844, deviceScaleFactor: 2, mobile: true });
-    detail = 'navigating';
-    await send("Page.navigate", { url });
-    await until(() => run("document.getElementById('invite') !== null && document.readyState === 'complete'"), Boolean);
-    detail = 'pairing';
-    await run(`document.getElementById('invite').value=${JSON.stringify(invite)}; document.getElementById('pair').requestSubmit()`);
-    await until(() => run("!document.getElementById('console').hidden && document.getElementById('workspace').options.length > 0"), Boolean);
-    detail = 'starting a run';
-    await run("document.getElementById('prompt').value='Browser smoke test'; document.getElementById('start').requestSubmit()");
-    await until(() => run("document.getElementById('status').textContent === 'completed' && document.getElementById('output').textContent.includes('assistant:')"), Boolean);
-    assert.equal(await run("document.documentElement.scrollWidth <= innerWidth"), true, "console must fit a mobile viewport");
-    detail = 'reloading a completed run';
-    await send("Page.reload");
-    await until(() => run("document.getElementById('console')?.hidden === false && document.getElementById('output').textContent.includes('assistant:')"), Boolean);
+    await verify({ send, run, until, step: (value) => { detail = value; } });
   } finally {
     ws?.terminate();
     chrome.kill("SIGTERM");
     await exited;
   }
+}
+
+/** Optional smoke test for the standalone Web console. */
+export async function verifyRemoteBrowser(chromium: string, profile: string, url: string, invite: string) {
+  await withTestChromium(chromium, profile, async ({ send, run, until, step }) => {
+    await send("Emulation.setDeviceMetricsOverride", { width: 390, height: 844, deviceScaleFactor: 2, mobile: true });
+    step('navigating');
+    await send("Page.navigate", { url });
+    await until(() => run("document.getElementById('invite') !== null && document.readyState === 'complete'"), Boolean);
+    step('pairing');
+    await run(`document.getElementById('invite').value=${JSON.stringify(invite)}; document.getElementById('pair').requestSubmit()`);
+    await until(() => run("!document.getElementById('console').hidden && document.getElementById('workspace').options.length > 0"), Boolean);
+    step('starting a run');
+    await run("document.getElementById('prompt').value='Browser smoke test'; document.getElementById('start').requestSubmit()");
+    await until(() => run("document.getElementById('status').textContent === 'completed' && document.getElementById('output').textContent.includes('assistant:')"), Boolean);
+    assert.equal(await run("document.documentElement.scrollWidth <= innerWidth"), true, "console must fit a mobile viewport");
+    step('reloading a completed run');
+    await send("Page.reload");
+    await until(() => run("document.getElementById('console')?.hidden === false && document.getElementById('output').textContent.includes('assistant:')"), Boolean);
+  });
 }

@@ -14,6 +14,7 @@
 | **继续做，不必从头解释** | 同一 Agent 在支持时可以续跑原会话。换 Agent 时，可用交接摘要传递已完成的工作、重要上下文和下一步，新的 Agent 会开启自己的会话。 |
 | **接管已在终端开始的工作** | 从受支持的本地 Agent 中发现并导入已有会话，在 Fabric 里接着查看或继续。 |
 | **查看进度、结果和用量** | 查阅任务的历史运行、输出、日志与可用产物，也可以停止或重试。用量和估算费用取决于运行时提供的数据。 |
+| **在桌面端操作另一台电脑** | 配对后，在 MacBook 的 Agent Fabric 里打开 Mac mini 的工作台，照常选工作区、发任务、用看板终端或聊天。Agent、代码和会话都留在主机。不需要 Tailscale。 |
 | **离开电脑也能跟进** | 配好自建 Relay 后，可以在手机浏览器里启动、查看和停止主机上的 Codex、Claude Code 或 Pi 任务；支持时也可继续原会话。代码与执行留在主机上。 |
 | **让其他 Agent 帮你派单** | 外部 Agent 可以通过 MCP 交给 Fabric 一个新任务，再回来查询结果。也可以发布自定义 Skills，供支持的客户端按需读取。 |
 
@@ -25,9 +26,9 @@
 | --- | --- |
 | 一般任务 | Codex、Claude Code、Pi、OpenCode、DeepSeek Harness（DSH） |
 | 交互看板 | Claude Code、Pi、OpenCode、DeepSeek Harness（DSH） |
-| 远程控制台 / MCP 派单 | Codex、Claude Code、Pi |
+| 手机浏览器控制台 / MCP 派单 | Codex、Claude Code、Pi |
 
-Agent 在你的机器上运行，登录和额度仍由各自的工具管理。不同 Agent 支持的模型、原生续跑和会话导入能力不完全相同。
+桌面远程工作台使用主机已配置的 Agent，和主机打开本地工作台时可用的能力一致。Agent 在你的机器上运行，登录和额度仍由各自的工具管理。不同 Agent 支持的模型、原生续跑和会话导入能力不完全相同。
 
 ## 快速开始
 
@@ -43,6 +44,7 @@ npm start
 
 ## 使用指南
 
+- [桌面远程工作台：配对另一台电脑](docs/desktop-remote.md)。使用自建 Relay，无需 VPN。
 - [远程访问：部署自建 Relay 并配对手机浏览器](docs/remote-access.md)。默认关闭，只连接你信任的自建中继。
 - [MCP 派单：让外部 Agent 提交新任务](docs/mcp-delegation.md)。实验功能，默认关闭，仅供受信任的本机客户端使用。
 - [技术参考：架构、CLI、API、打包与测试](docs/technical-reference.md)。

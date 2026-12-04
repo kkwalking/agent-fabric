@@ -7,3 +7,6 @@
 !packages/server/src/remote/ui.ts
 !packages/server/src/remote/relay.ts
 !packages/server/src/remote/main.ts
+
+!packages/server/src/remote/device-relay.ts
+!packages/server/src/remote/device-wire.ts

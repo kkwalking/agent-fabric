@@ -1,5 +1,9 @@
 # Fabric Remote Access v1
 
+This guide is for the limited browser console. For a paired macOS app with the
+full host workbench, see [Desktop Remote Workbench](desktop-remote.md). The two
+features have separate host configuration and device credentials.
+
 Remote Access is **off by default**. It lets one paired browser send requests to one
 Agent Fabric host through a **self-hosted, trusted relay**. Fabric initiates the
 outbound WebSocket; do not expose Fabric's normal UI, admin API, token, or MCP

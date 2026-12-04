@@ -23,6 +23,7 @@
  */
 const { mkdirSync, writeFileSync } = require("node:fs");
 const { join } = require("node:path");
+const { remoteWindows } = require("./remote-window.js");
 const { app, BrowserWindow, dialog, ipcMain, Menu, screen, shell } = require("electron");
 
 // Chromium switches tuned for a long-lived local app rather than a browser
@@ -79,6 +80,7 @@ const dataDir = process.env.AGENTFABRIC_DATA_DIR ?? join(app.getPath("home"), ".
 
 /** One window at a time: a second launch focuses the running one. */
 let mainWindow = null;
+const remote = remoteWindows({ load: () => require(backendEntry), localWindow: () => mainWindow, refreshMenu: buildMenu });
 
 /** The running in-process server, so a configuration restart can replace it. */
 let backend = null;
@@ -164,6 +166,7 @@ function buildMenu() {
         { role: "togglefullscreen" },
       ],
     },
+    { label: "设备 / Devices", submenu: remote.menu() },
     { role: "windowMenu" },
   ];
   Menu.setApplicationMenu(Menu.buildFromTemplate(template));
@@ -345,6 +348,7 @@ if (!app.requestSingleInstanceLock()) {
   // Synchronous on purpose: it has to finish before the process ends.
   app.on("before-quit", () => {
     quitting = true;
+    remote.close();
     try {
       backend?.server.shutdown();
     } catch (err) {
