@@ -60,6 +60,7 @@ import {
   type SettingsFileInfo,
   type SettingsHistoryEntry,
 } from "./settings.js";
+import { makeRemoteGateway } from "./remote/gateway.js";
 import { killDescendants } from "./shutdown.js";
 import { KanbanSessionRuntime } from "./kanban/sessions.js";
 import { registerKanbanRoutes } from "./kanban/routes.js";
@@ -1873,10 +1874,13 @@ export async function createServer(options: ServerOptions): Promise<ServerHandle
   const inFlightTaskIds = () => tasks.list({ deleted: false }).filter((t) => supervisor.isRunning(t.id)).map((t) => t.id);
   const inFlightRunIds = () => runs.list().filter((r) => runs.isExecuting(r.id)).map((r) => r.id);
 
+  const remote = await makeRemoteGateway(options.dataDir, { tasks, runs, runtimes, workspaces });
+  const closeRemote = remote?.connect();
   let stopped = false;
   const shutdown = (): void => {
     if (stopped) return;
     stopped = true;
+    closeRemote?.();
     clearInterval(purgeTimer);
     if (onLog) console.log = consoleLog;
     // Board PTYs are host processes too; kill them before anything else can
