@@ -1,0 +1,9 @@
+**
+!packages/
+!packages/server/
+!packages/server/src/
+!packages/server/src/remote/
+!packages/server/src/remote/wire.ts
+!packages/server/src/remote/ui.ts
+!packages/server/src/remote/relay.ts
+!packages/server/src/remote/main.ts

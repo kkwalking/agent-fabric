@@ -390,6 +390,11 @@ test("continue on the same harness without a resumable session falls back to han
   const refs = h.runtimeSessions.list({ taskId });
   await h.runtimeSessions.expire(refs[0].id);
 
+  await assert.rejects(
+    h.runService.continueTask(taskId, { prompt: "remote continuation", mode: "resume" }, { requireNativeResume: true }),
+    { code: "resume-unavailable" }
+  );
+  assert.equal(h.runService.forTask(taskId).length, 1);
   const result = await h.runService.continueTask(taskId, { prompt: "continue after restart" });
   assert.equal(result.continuity, "handoff");
   assert.ok(result.handoff);

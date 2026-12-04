@@ -570,7 +570,7 @@ export class RunService {
   async continueTask(
     taskId: string,
     input: ContinueTaskInput,
-    options?: { signal?: AbortSignal }
+    options?: { signal?: AbortSignal; requireNativeResume?: boolean; nativeRunId?: ID }
   ): Promise<ContinueResult> {
     const task = this.taskService().get(taskId);
     if (!task) throw new Error(`Task not found: ${taskId}`);
@@ -640,7 +640,7 @@ export class RunService {
         timeoutMs: input.timeoutMs,
         policy: mergedPolicy,
         systemInstructions: profile?.systemInstructions,
-      });
+      }, undefined, options?.nativeRunId);
       void this.executeContained(run.id);
       return {
         task,
@@ -651,6 +651,10 @@ export class RunService {
           `Resume: ${target.name} (${target.kind}) supports native session resume; ` +
           `continuing its native session ${ref.nativeSessionRef}. No handoff was created.`,
       };
+    }
+
+    if (options?.requireNativeResume) {
+      throw new DomainError("resume-unavailable", "This operation requires a compatible native session; no handoff was started.");
     }
 
     /* ---------------- Handoff: semantic work handoff, new native session ---------------- */

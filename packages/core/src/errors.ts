@@ -21,6 +21,7 @@ export type ErrorCode =
   | "workspace-duplicate"
   /* Runtime */
   | "runtime-unavailable"
+  | "resume-unavailable"
   | "runtime-create-failed"
   | "runtime-start-failed"
   | "runtime-lost"
@@ -98,6 +99,7 @@ const STAGE_BY_CODE: Partial<Record<ErrorCode, FailureStage>> = {
   "workspace-invalid": "workspace",
   "workspace-duplicate": "workspace",
   "runtime-unavailable": "runtime",
+  "resume-unavailable": "runtime",
   "runtime-create-failed": "runtime",
   "runtime-start-failed": "runtime",
   "runtime-lost": "runtime",

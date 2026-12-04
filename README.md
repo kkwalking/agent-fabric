@@ -927,3 +927,9 @@ npm run e2e          # 工作区 → 看板 → Task 执行，走查三者的连
 AGENTFABRIC_REAL_INTEGRATION=1 npm test -w @agentfabric/core
 # 可选：AGENTFABRIC_REAL_DEEPSEEK_KEY / DEEPSEEK_API_KEY
 ```
+
+## 远程控制台（Remote Access v1）
+
+可选的自建 Relay 让手机或另一台电脑操作一台 Fabric 主机上的任务。主机主动连出，不需要公开原有管理 Web UI、REST 或 MCP；工作区、harness 和执行仍在主机上。首版支持单浏览器配对，按工作区和 runtime 白名单启动 Codex、Claude Code、Pi，查看输出、停止运行，或在适配器支持时继续同一个原生会话。
+
+这是**自建且可信的中继**，没有端到端加密；远程 PTY、Kanban ACP 审批、多用户分享和跨 harness 接力不在此版本。启用方式、Docker 部署、凭证撤销与断线语义见 [Remote Access 指南](docs/remote-access.md)。
