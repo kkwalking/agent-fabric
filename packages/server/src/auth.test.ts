@@ -5,6 +5,7 @@
  * over `node:http`/`fetch` — no supertest, no new dependency. Every server
  * owns a temporary data directory; `~/.fabric` is never touched.
  */
+import { makeFixtures, useBins } from "@agentfabric/core/testkit";
 import { test, describe, before, after } from "node:test";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
@@ -417,9 +418,9 @@ test("historical container-era records stay readable but never execute or open a
     id: "ws_old", name: "Old volume", type: "volume", path: volumePath,
     persistent: true, status: "ready", createdAt: at,
   };
-  const task = { id: "task_old", title: "Old task", prompt: "Old prompt", runtimeId: docker.id, workspaceId: volume.id, createdAt: at };
+  const task = { id: "task_old", title: "Old task", prompt: "Old prompt", harness: docker.id, workspaceId: volume.id, createdAt: at };
   const run = {
-    id: "run_old", taskId: task.id, taskTitle: task.title, status: "completed", runtimeId: docker.id, workspaceId: volume.id,
+    id: "run_old", taskId: task.id, taskTitle: task.title, status: "completed", harness: docker.id, workspaceId: volume.id,
     containerId: "old-container", artifactIds: [], eventCount: 0, createdAt: at, updatedAt: at,
   };
   const board = {
@@ -487,33 +488,18 @@ test("historical container-era records stay readable but never execute or open a
     };
 
     assert.equal(readFileSync(join(dataDir, "config.json"), "utf8"), legacyConfig, "boot leaves old config on disk");
-    assert.deepEqual(await get(`/api/runtimes/${docker.id}`), docker);
-    assert.deepEqual(await get(`/api/runtimes/${pi.id}`), pi);
+    assert.equal((await request("GET", "/api/runtimes")).status, 410);
+    assert.equal((await request("POST", "/api/runtimes", { name: "Do not write" })).status, 410);
     assert.deepEqual(await get(`/api/workspaces/${volume.id}`), volume);
     assert.deepEqual(await get(`/api/runs/${run.id}`), run);
     assert.equal((await request("GET", "/api/native-states")).status, 404);
     assert.equal((await request("GET", `/api/native-states/${nativeStates[0].id}`)).status, 404);
     assert.equal(Object.hasOwn((await get("/api/dashboard")).counts, "nativeStates"), false);
-    const selectable = await get("/api/runtimes?usableInTask=true") as Array<{ id: string }>;
-    assert.ok(selectable.some(({ id }) => id === host.id));
-    for (const runtime of [docker, pi]) {
-      assert.ok(selectable.every(({ id }) => id !== runtime.id));
-      await rejects("POST", "/api/runs", "runtime-unavailable", { runtimeId: runtime.id, prompt: "Do not execute" });
-      await rejects("PUT", `/api/runtimes/${runtime.id}`, "runtime-unavailable", { name: "Do not rewrite" });
-      await rejects("POST", `/api/runtimes/${runtime.id}/enable`, "runtime-unavailable");
-    }
-
-    for (const [input, code] of [
-      [{ kind: "docker" }, "runtime-unavailable"],
-      [{ kind: "pi", containerized: true }, "runtime-unavailable"],
-      [{ kind: "pi", containerized: false }, "config-invalid"],
-      [{ kind: "pi", executionBackend: "isolated" }, "config-invalid"],
-      [{ kind: "pi", image: "old:latest" }, "config-invalid"],
-      [{ kind: "pi", config: { containerCommand: ["pi"] } }, "config-invalid"],
-    ] as const) {
-      await rejects("POST", "/api/runtimes", code, { name: "Not supported", ...input });
-    }
-    await rejects("PUT", `/api/runtimes/${host.id}`, "config-invalid", { image: "old:latest" });
+    const selectable = await get("/api/harnesses") as Array<{ id: string }>;
+    assert.ok(selectable.some(({ id }) => id === "pi"));
+    assert.ok(selectable.every(({ id }) => !id.startsWith("rt_")));
+    await rejects("POST", "/api/runs", "config-invalid", { runtimeId: pi.id, prompt: "Do not execute" });
+    await rejects("POST", "/api/runs", "runtime-unavailable", { harness: pi.id, prompt: "Do not execute" });
     const create = { name: "New volume", type: "volume", path: volumePath };
     await rejects("POST", "/api/workspaces", "workspace-unavailable", create);
     await rejects("POST", "/api/workspaces/import", "workspace-unavailable", create);
@@ -523,8 +509,8 @@ test("historical container-era records stay readable but never execute or open a
     await rejects("POST", `/api/workspaces/${volume.id}/save`, "workspace-unavailable");
     await rejects("GET", `/api/harness/pi/threads?workspaceId=${volume.id}`, "workspace-unavailable");
     await rejects("POST", "/api/harness/pi/threads/import", "workspace-unavailable", { workspaceId: volume.id, threadId: "old" });
-    await rejects("POST", "/api/runs", "workspace-unavailable", { runtimeId: host.id, workspaceId: volume.id, prompt: "Do not execute" });
-    const oldOptions = { runtimeId: host.id, prompt: "Do not execute", lifecycle: { mode: "keep-alive" } };
+    await rejects("POST", "/api/runs", "workspace-unavailable", { harness: host.id, workspaceId: volume.id, prompt: "Do not execute" });
+    const oldOptions = { harness: host.id, prompt: "Do not execute", lifecycle: { mode: "keep-alive" } };
     await rejects("POST", "/api/runs", "config-invalid", oldOptions);
     await rejects("POST", `/api/tasks/${task.id}/continue`, "config-invalid", oldOptions);
     await rejects("POST", `/api/tasks/${task.id}/retry-run`, "config-invalid", oldOptions);
@@ -643,6 +629,8 @@ describe("shutdown teardown", () => {
   test("stops an in-flight run without recording it as a user cancellation", async () => {
     const dataDir = mkdtempSync(join(tmpdir(), "af-shutdown-run-"));
     let server: Server | undefined;
+    const fx = makeFixtures();
+    const restore = useBins(fx, { PI_CODING_AGENT_DIR: join(fx.dir, "pi"), FAKE_PI_SLEEP_MS: "20000" });
     try {
       const handle = await createServer({ dataDir });
       server = await new Promise<Server>((resolve) => {
@@ -652,18 +640,11 @@ describe("shutdown teardown", () => {
       const token = readFileSync(tokenPath(dataDir), "utf8").trim();
       const headers = { ...bearer(token), "Content-Type": "application/json" };
 
-      // A mock runtime that runs long enough to still be executing.
-      const created = await fetch(`${base}/api/runtimes`, {
-        method: "POST",
-        headers,
-        body: JSON.stringify({ name: "Slow Mock", kind: "mock", enabled: true, usableInTask: true, config: { modelCalls: 60, delayMs: 700 } }),
-      });
-      const runtime = (await created.json()) as { id: string };
       const submitted = (await (
         await fetch(`${base}/api/runs`, {
           method: "POST",
           headers,
-          body: JSON.stringify({ runtimeId: runtime.id, prompt: "long running work" }),
+          body: JSON.stringify({ harness: "pi", prompt: "long running work" }),
         })
       ).json()) as { run: { id: string } };
       const runId = submitted.run.id;
@@ -688,6 +669,8 @@ describe("shutdown teardown", () => {
       assert.equal(after.status, "running");
       assert.equal(after.error, undefined);
     } finally {
+      restore();
+      rmSync(fx.dir, { recursive: true, force: true });
       await new Promise<void>((resolve) => (server ? server.close(() => resolve()) : resolve()));
       rmSync(dataDir, { recursive: true, force: true });
     }

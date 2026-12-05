@@ -794,7 +794,7 @@ test("T21 — a declared runtime capability records the window source", async ()
     const codex = h.store.list<Runtime>("runtimes").find((r) => r.kind === "codex")!;
     await h.runtimes.update(codex.id, { contextWindow: 1_000_000 });
 
-    const first = await h.runService.submit({ prompt: "step one", runtimeId: oc.id });
+    const first = await h.runService.submit({ prompt: "step one", harness: oc.id });
     await waitForRun(h.runService, first.run.id);
     const handoff = await h.runService.generateHandoff(first.task.id, codex.id);
     const budget = handoff.content.contextBundle!.budget;

@@ -22,7 +22,6 @@ const load = <T extends Record<string, unknown>, K extends keyof T>(
 ): React.LazyExoticComponent<React.ComponentType<any>> =>
   lazy(async () => ({ default: (await importer())[name] as React.ComponentType<any> }));
 
-const ResourceView = load(() => import("./views/ResourceView"), "ResourceView");
 const RunsView = load(() => import("./views/Runs"), "RunsView");
 const RunDetailView = load(() => import("./views/Runs"), "RunDetailView");
 const TasksView = load(() => import("./views/Tasks"), "TasksView");
@@ -51,7 +50,6 @@ const VIEW_IMPORTERS: Array<() => Promise<unknown>> = [
   () => import("./views/NewTask"),
   () => import("./views/Runs"),
   () => import("./views/Llm"),
-  () => import("./views/ResourceView"),
   () => import("./views/Sessions"),
   () => import("./views/Handoffs"),
   () => import("./views/Usage"),
@@ -554,10 +552,8 @@ export function App() {
         {route.view === "task-lifecycle" && route.id && <TaskLifecycleView key={route.id} taskId={route.id} />}
         {route.view === "runs" && <RunsView />}
         {route.view === "run" && route.id && <RunDetailView key={route.id} runId={route.id} />}
-        {route.view === "runtimes" && <ResourceView kind="runtimes" />}
         {route.view === "sessions" && <SessionsView />}
         {/* AGENT_UI_HIDDEN: 与上面侧边栏的 Agents 导航一起恢复。 */}
-        {/* {route.view === "agents" && <ResourceView kind="agents" />} */}
         {route.view === "kanban" && <KanbanView />}
         {route.view === "handoffs" && <HandoffsView />}
         {route.view === "handoff" && route.id && <HandoffDetailView key={route.id} handoffId={route.id} />}

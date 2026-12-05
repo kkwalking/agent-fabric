@@ -1,3 +1,4 @@
+import { RuntimeService, seedDefaults } from "./runtimeFixtures.js";
 /**
  * Tests for the v1 spec (v1.md): workspaces, harness-native session resume, and handoffs.
  */
@@ -11,11 +12,9 @@ import { EventBus } from "./eventbus.js";
 import { RuntimeRegistry } from "./runtime.js";
 import { RunService } from "./orchestrator.js";
 import {
-  RuntimeService,
   SecretService,
   WorkspaceService,
   RuntimeSessionService,
-  seedDefaults,
 } from "./services.js";
 import { HandoffService } from "./handoff.js";
 import { buildAssistedHandoffContent, renderHandoffPrompt } from "./handoff.js";
@@ -82,7 +81,7 @@ async function freshHarness(): Promise<Harness> {
   for (const r of runtimes.list()) {
     if (!r.usableInTask) await runtimes.update(r.id, { usableInTask: true });
   }
-  const runService = new RunService(store, bus, registry, testCompletionFactory);
+  const runService = new RunService(store, bus, registry, testCompletionFactory, {}, new RuntimeService(store));
   return {
     store,
     runService,
@@ -122,7 +121,7 @@ test("workspace save records durability and outlives its task", async () => {
   const mockRuntime = h.runtimes.list().find((r) => r.kind === "mock")!;
   const { task, run } = await h.runService.submit({
     prompt: "workspace durability test",
-    runtimeId: mockRuntime.id,
+    harness: mockRuntime.id,
     workspaceId: ws.id,
   });
   const finished = await waitForRun(h.runService, run.id);
@@ -200,11 +199,11 @@ test("saving a workspace whose directory vanished marks it missing", async () =>
 /* Resume: same harness, native session (spec v1 §3/§4/§20)            */
 /* ------------------------------------------------------------------ */
 
-async function startTaskOn(h: Harness, runtimeId: string, workspaceId?: string): Promise<{ taskId: string; firstRun: Run }> {
+async function startTaskOn(h: Harness, harness: string, workspaceId?: string): Promise<{ taskId: string; firstRun: Run }> {
   const { task, run } = await h.runService.submit({
     prompt: "implement the payment refund feature",
     title: "Payment Refund",
-    runtimeId,
+    harness,
     workspaceId,
   });
   await waitForRun(h.runService, run.id);
@@ -229,15 +228,15 @@ test("retired runtime records remain readable and cannot execute", async () => {
     const archived = await h.store.insert("runtimes", { ...host, ...input, id });
     assert.deepEqual(h.runtimes.get(id), archived);
     assert.ok(!h.runtimes.enabled().some((runtime) => runtime.id === id));
-    await assert.rejects(() => h.runService.submit({ prompt: "new work", runtimeId: id }), { code: "runtime-unavailable" });
-    await h.workspaces.update(ws.id, { runtimeId: id });
+    await assert.rejects(() => h.runService.submit({ prompt: "new work", harness: id }), { code: "runtime-unavailable" });
+    await h.workspaces.update(ws.id, { harness: id });
     await assert.rejects(() => h.runService.submit({ prompt: "workspace default", workspaceId: ws.id }), { code: "runtime-unavailable" });
 
-    await h.store.update<Run>("runs", firstRun.id, { runtimeId: id });
+    await h.store.update<Run>("runs", firstRun.id, { harness: id });
     await assert.rejects(() => h.runService.continueTask(taskId, { prompt: "continue" }), { code: "runtime-unavailable" });
   }
 
-  const handoff = await h.runService.continueTask(taskId, { prompt: "continue on the host", runtimeId: host.id, mode: "handoff" });
+  const handoff = await h.runService.continueTask(taskId, { prompt: "continue on the host", harness: host.id, mode: "handoff" });
   assert.equal(handoff.continuity, "handoff");
   assert.equal(handoff.handoff?.fromRunId, firstRun.id);
   assert.equal(handoff.run.workspaceId, ws.id);
@@ -253,7 +252,7 @@ test("a retired volume workspace remains readable and cannot execute", async () 
   const volume = await h.store.insert("workspaces", { ...local, id: "ws_volume", type: "volume" });
   assert.deepEqual(h.workspaces.get(volume.id), volume);
   await assert.rejects(
-    () => h.runService.submit({ prompt: "new work", runtimeId: host.id, workspaceId: volume.id }),
+    () => h.runService.submit({ prompt: "new work", harness: host.id, workspaceId: volume.id }),
     { code: "workspace-unavailable" }
   );
 
@@ -291,17 +290,17 @@ test("a native session created under a retired container runtime cannot resume o
   await h.store.remove("runtimeSessions", hostRef.id);
   const archived = await h.store.insert("runtimeSessions", {
     ...hostRef,
-    runtimeId: archivedRuntime.id,
+    harness: archivedRuntime.id,
     nativeSessionRef: "legacy-session",
   });
   assert.deepEqual(h.runtimeSessions.get(archived.id), archived);
   assert.equal(h.runService.continueOptions(taskId, host.id).resumeAvailable, false);
   await assert.rejects(
-    () => h.runService.continueTask(taskId, { prompt: "resume", runtimeId: host.id, mode: "resume" }),
+    () => h.runService.continueTask(taskId, { prompt: "resume", harness: host.id, mode: "resume" }),
     { code: "runtime-unavailable" }
   );
 
-  const handoff = await h.runService.continueTask(taskId, { prompt: "start fresh", runtimeId: host.id, mode: "handoff" });
+  const handoff = await h.runService.continueTask(taskId, { prompt: "start fresh", harness: host.id, mode: "handoff" });
   assert.equal(handoff.continuity, "handoff");
   assert.equal(handoff.run.runtimeSessionRefId, undefined);
   const finished = await waitForRun(h.runService, handoff.run.id);
@@ -322,7 +321,7 @@ test("importing a harness thread refuses a retired target runtime before reading
   const runs = h.store.list("runs").length;
   const workspaces = h.workspaces.list().length;
   await assert.rejects(
-    () => h.runService.importHarnessThread({ runtimeKind: "pi", threadId: "never-read", workspaceId: ws.id, targetRuntimeId: archived.id }),
+    () => h.runService.importHarnessThread({ runtimeKind: "pi", threadId: "never-read", workspaceId: ws.id, targetHarness: archived.id }),
     { code: "runtime-unavailable" }
   );
   assert.equal(h.store.list("tasks").length, tasks, "no task was created");
@@ -408,9 +407,9 @@ test("an untouched continue targets the latest run's runtime, not the task's ori
   // The task starts on the mock runtime (its default), then one turn runs on
   // a different runtime via an explicit composer-style switch.
   const { taskId } = await startTaskOn(h, mockRuntime.id);
-  const switched = await h.runService.continueTask(taskId, { prompt: "run here instead", runtimeId: second.id });
+  const switched = await h.runService.continueTask(taskId, { prompt: "run here instead", harness: second.id });
   await waitForRun(h.runService, switched.run.id);
-  assert.equal(h.runService.get(switched.run.id)!.runtimeId, second.id);
+  assert.equal(h.runService.get(switched.run.id)!.harness, second.id);
 
   // Coming back with a plain message (no explicit runtime) must aim at the
   // runtime the work just happened on — e.g. resuming the session a cancel
@@ -572,7 +571,7 @@ test("switching harness performs a handoff, not a session migration", async () =
 
   const result = await h.runService.continueTask(taskId, {
     prompt: "continue with two failing tests",
-    runtimeId: customRuntime.id,
+    harness: customRuntime.id,
     userNotes: "切换到 Custom，继续修剩下的两个测试，不要修改现有 API。",
   });
   assert.equal(result.continuity, "handoff");
@@ -610,7 +609,7 @@ test("switching harness performs a handoff, not a session migration", async () =
   // ...and switching back to pi-like harness produces a second handoff
   // from execution records (AgentFabric-assisted, since the custom
   // harness cannot generate handoffs).
-  const back = await h.runService.continueTask(taskId, { prompt: "switch back", runtimeId: mockRuntime.id, mode: "handoff" });
+  const back = await h.runService.continueTask(taskId, { prompt: "switch back", harness: mockRuntime.id, mode: "handoff" });
   assert.equal(back.continuity, "handoff");
   assert.equal(back.handoff!.source, "agentfabric");
   assert.equal(back.handoff!.fromRuntimeKind, "custom");
@@ -651,7 +650,7 @@ test("rendered handoff prompt instructs a new session explicitly", async () => {
   const mockRuntime = h.runtimes.list().find((r) => r.kind === "mock")!;
   const customRuntime = await h.runtimes.create({ name: "Custom B", kind: "custom", usableInTask: true });
   const { taskId } = await startTaskOn(h, mockRuntime.id);
-  const result = await h.runService.continueTask(taskId, { prompt: "go", runtimeId: customRuntime.id });
+  const result = await h.runService.continueTask(taskId, { prompt: "go", harness: customRuntime.id });
   const prompt = renderHandoffPrompt(result.handoff!, "go");
   assert.match(prompt, /NO shared session/);
   assert.match(prompt, /# Your instruction/, "must end with the new instruction");
@@ -711,7 +710,7 @@ test("a preamble refusal settles the run as failed instead of crashing the proce
   try {
     const { run } = await h.runService.submit({
       prompt: "uses a git-scoped secret by mistake",
-      runtimeId: mockRuntime.id,
+      harness: mockRuntime.id,
       secretIds: [gitScoped.id],
     });
     const settled = await waitForRun(h.runService, run.id);
@@ -731,12 +730,12 @@ test("continuation without any previous run still records an originating handoff
   const customRuntime = await h.runtimes.create({ name: "Custom B", kind: "custom", usableInTask: true });
   // Create the task via the public API, wait for its run to settle, then
   // remove the runs to simulate a task that has no execution history.
-  const { task } = await h.runService.submit({ prompt: "fresh", runtimeId: mockRuntime.id });
+  const { task } = await h.runService.submit({ prompt: "fresh", harness: mockRuntime.id });
   const initialRuns = h.runService.forTask(task.id);
   for (const r of initialRuns) await waitForRun(h.runService, r.id);
   for (const r of initialRuns) await h.store.remove("runs", r.id);
 
-  const result = await h.runService.continueTask(task.id, { prompt: "start over", runtimeId: customRuntime.id });
+  const result = await h.runService.continueTask(task.id, { prompt: "start over", harness: customRuntime.id });
   assert.equal(result.continuity, "handoff");
   assert.equal(result.handoff!.fromRunId, "none");
   assert.match(result.handoff!.content.notesForNextAgent!, /No previous run exists/);

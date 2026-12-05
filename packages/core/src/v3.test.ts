@@ -223,7 +223,7 @@ test("pi local run persists a native session, resumes it, and records real usage
     /* ---- Run #1: fresh session in normal mode ---- */
     const { task, run } = await h.runService.submit({
       prompt: "remember the secret word BANANA-7",
-      runtimeId: runtime.id,
+      harness: runtime.id,
       workspaceId: ws.id,
     });
     const first = await waitForRun(h.runService, run.id);
@@ -285,7 +285,7 @@ test("opencode local run persists a native session, resumes it, and records real
 
     const { task, run } = await h.runService.submit({
       prompt: "remember the code word MANGO-3",
-      runtimeId: runtime.id,
+      harness: runtime.id,
       workspaceId: ws.id,
     });
     const first = await waitForRun(h.runService, run.id);
@@ -328,7 +328,7 @@ test("opencode local run persists a native session, resumes it, and records real
 /* §3: resume correctness follows real harness state                   */
 /* ------------------------------------------------------------------ */
 
-async function piHostHarness(fx: ReturnType<typeof makeFixtures>): Promise<{ h: Harness; runtimeId: string; wsId: string; agentDir: string }> {
+async function piHostHarness(fx: ReturnType<typeof makeFixtures>): Promise<{ h: Harness; harness: string; wsId: string; agentDir: string }> {
   const h = await freshHarness();
   const ws = await h.workspaces.create({ name: "pi-ws", type: "local", path: mkdtempSync(join(tmpdir(), "af-ws-")) });
   const agentDir = join(fx.dir, "pi-agent");
@@ -337,17 +337,17 @@ async function piHostHarness(fx: ReturnType<typeof makeFixtures>): Promise<{ h: 
     kind: "pi",
     env: { PI_CODING_AGENT_DIR: agentDir, FAKE_HARNESS_DUMP: join(fx.dir, "pi.jsonl") },
   });
-  return { h, runtimeId: runtime.id, wsId: ws.id, agentDir };
+  return { h, harness: runtime.id, wsId: ws.id, agentDir };
 }
 
 test("pi resume fails when the host session file is missing — success cannot be faked (v3 §3)", async () => {
   const fx = makeFixtures();
   const restore = useBins(fx);
   try {
-    const { h, runtimeId, wsId, agentDir } = await piHostHarness(fx);
+    const { h, harness, wsId, agentDir } = await piHostHarness(fx);
     const { task, run } = await h.runService.submit({
       prompt: "start the work",
-      runtimeId,
+      harness,
       workspaceId: wsId,
     });
     const first = await waitForRun(h.runService, run.id);
@@ -378,8 +378,8 @@ test("a different workspace never auto-resumes the old native session (v3 §14/�
   const fx = makeFixtures();
   const restore = useBins(fx);
   try {
-    const { h, runtimeId, wsId } = await piHostHarness(fx);
-    const { task, run } = await h.runService.submit({ prompt: "work in workspace A", runtimeId, workspaceId: wsId });
+    const { h, harness, wsId } = await piHostHarness(fx);
+    const { task, run } = await h.runService.submit({ prompt: "work in workspace A", harness, workspaceId: wsId });
     const first = await waitForRun(h.runService, run.id);
     assert.equal(first.status, "completed", first.error);
 
@@ -390,7 +390,7 @@ test("a different workspace never auto-resumes the old native session (v3 §14/�
 
     // A handoff is an explicit action — the harness switch cannot generate
     // one implicitly, so the client prepares it for the target first.
-    await h.runService.generateHandoff(task.id, runtimeId);
+    await h.runService.generateHandoff(task.id, harness);
     const switched = await h.runService.continueTask(task.id, {
       prompt: "continue in workspace B",
       workspaceId: wsB.id,
@@ -431,7 +431,7 @@ test("dsh resumes its host session with prior context (v3 §19)", async () => {
     mkdirSync(join(fx.dshHome, "profiles", "headless"), { recursive: true });
     writeFileSync(join(fx.dshHome, ".credentials.yaml"), "version: 1\nrefs: {}\nrecords: {}\n");
 
-    const { task, run } = await h.runService.submit({ prompt: "Remember NEBULA-5", runtimeId: runtime.id, workspaceId: ws.id });
+    const { task, run } = await h.runService.submit({ prompt: "Remember NEBULA-5", harness: runtime.id, workspaceId: ws.id });
     const first = await waitForRun(h.runService, run.id);
     assert.equal(first.status, "completed", first.error);
     const ref = h.runtimeSessions.list({ taskId: task.id })[0];

@@ -194,53 +194,14 @@ function buildProgram(): Command {
       throw new Error(`unknown action: ${action}`);
     });
 
-  /* ---------------- runtimes ---------------- */
-
-  program
-    .command("runtimes")
-    .description("manage agent runtimes")
-    .argument("<action>", "list | add | enable | disable | remove")
-    .argument("[name]", "runtime name or id")
-    .addOption(new Option("--kind <kind>", "runtime kind (required for add)")
-      .choices(["opencode", "pi", "codex", "claude-code", "dsh", "mock", "custom"]))
-    .option("--description <text>", "description")
-    .action(async (action: string, name: string | undefined, _opts: unknown, cmd: Command) => {
-      const c = client(cmd);
-      if (action === "list") {
-        const rows = await c.get<Record<string, unknown>[]>("/api/runtimes");
-        if (json(cmd)) return console.log(pretty(rows));
-        console.log(
-          table(
-            rows.map((r) => ({
-              id: r.id,
-              name: r.name,
-              kind: r.kind,
-              enabled: r.enabled,
-            }))
-          )
-        );
-        return;
-      }
-      if (action === "add") {
-        const { kind, description } = cmd.opts();
-        if (!name || !kind) throw new Error("usage: af runtimes add <name> --kind <kind> [--description <text>]");
-        const r = await c.post<unknown>("/api/runtimes", { name, kind, description });
-        console.log(json(cmd) ? pretty(r) : `runtime created: ${(r as { id: string }).id}`);
-        return;
-      }
-      if (action === "enable" || action === "disable") {
-        if (!name) throw new Error(`usage: af runtimes ${action} <id>`);
-        const r = await c.post<unknown>(`/api/runtimes/${name}/${action}`);
-        console.log(json(cmd) ? pretty(r) : `runtime ${action}d: ${name}`);
-        return;
-      }
-      if (action === "remove") {
-        if (!name) throw new Error("usage: af runtimes remove <id>");
-        const r = await c.delete<unknown>(`/api/runtimes/${name}`);
-        console.log(json(cmd) ? pretty(r) : "runtime removed");
-        return;
-      }
-      throw new Error(`unknown action: ${action}`);
+  program.command("harnesses")
+    .description("list Harnesses on the execution host or inspect their models")
+    .argument("[kind]", "show exact model IDs for this Harness")
+    .action(async (kind: string | undefined, _opts: unknown, cmd: Command) => {
+      const rows = await client(cmd).get<Record<string, unknown>[]>(
+        kind ? `/api/harnesses/${encodeURIComponent(kind)}/models` : "/api/harnesses"
+      );
+      console.log(json(cmd) ? pretty(rows) : table(rows));
     });
 
   /* ---------------- workspaces ---------------- */
@@ -343,7 +304,7 @@ function buildProgram(): Command {
     .description("manage reusable agent profiles")
     .argument("<action>", "list | add | remove")
     .argument("[name]", "agent name or id")
-    .option("--runtime <id>", "runtime id")
+    .option("--harness <kind>", "runtime id")
     .option("--model <id>", "model id or alias")
     .option("--system-prompt <text>", "system instructions")
     .option("--tool <tool>", "tool allowlist (repeatable)", collect, [] as string[])
@@ -354,16 +315,16 @@ function buildProgram(): Command {
       if (action === "list") {
         const rows = await c.get<Record<string, unknown>[]>("/api/agents");
         if (json(cmd)) return console.log(pretty(rows));
-        console.log(table(rows.map((a) => ({ id: a.id, name: a.name, runtime: a.runtimeId ?? "-", model: a.modelId ?? "-", description: a.description ?? "" }))));
+        console.log(table(rows.map((a) => ({ id: a.id, name: a.name, runtime: a.harness ?? "-", model: a.modelId ?? "-", description: a.description ?? "" }))));
         return;
       }
       if (action === "add") {
-        if (!name) throw new Error("usage: af agents add <name> [--runtime] [--model]");
+        if (!name) throw new Error("usage: af agents add <name> [--harness] [--model]");
         const tools = (cmd.opts().tool ?? []) as string[];
         const a = await c.post<unknown>("/api/agents", {
           name,
-          runtimeId: cmd.opts().runtime,
-          modelId: cmd.opts().model,
+          harness: cmd.opts().harness,
+          harnessModel: cmd.opts().model,
           systemInstructions: cmd.opts().systemPrompt,
           tools: tools.length ? tools : undefined,
           policy: {
@@ -390,7 +351,7 @@ function buildProgram(): Command {
     .description('submit a task and execute it (use "-" to read prompt from stdin)')
     .argument("[prompt]", "task prompt")
     .option("--title <text>", "task title")
-    .option("--runtime <id>", "runtime id")
+    .option("--harness <kind>", "runtime id")
     .option("--model <id>", "model id or alias")
     .option("--workspace <id>", "workspace id")
     .option("--profile <id>", "agent profile id")
@@ -406,7 +367,7 @@ function buildProgram(): Command {
       if (text === "-") {
         text = readFileSync(0, "utf8").trim();
       }
-      if (!text) throw new Error('usage: af run "<prompt>" [--runtime] [--model] [--from-repo] [--follow]');
+      if (!text) throw new Error('usage: af run "<prompt>" [--harness] [--model] [--from-repo] [--follow]');
 
       let workspaceId = opts.workspace;
       if (opts.fromRepo) {
@@ -423,8 +384,8 @@ function buildProgram(): Command {
       const result = await c.post<{ task: { id: string }; run: Record<string, unknown> }>("/api/runs", {
         prompt: text,
         title: opts.title,
-        runtimeId: opts.runtime,
-        modelId: opts.model,
+        harness: opts.harness,
+        harnessModel: opts.model,
         workspaceId,
         profileId: opts.profile,
         tools: (opts.tool as string[] | undefined)?.length ? opts.tool : undefined,
@@ -446,7 +407,7 @@ function buildProgram(): Command {
     .argument("<action>", "list | show | continue | options | detail | cancel | retry-run")
     .argument("[id]", "task id")
     .argument("[prompt]", "prompt (for continue / retry-run)")
-    .option("--runtime <id>", "target runtime id (for continue)")
+    .option("--harness <kind>", "target runtime id (for continue)")
     .option("--model <id>", "model id (for continue)")
     .option("--mode <mode>", "resume | handoff | auto (default auto)")
     .option("--notes <text>", "user notes folded into the handoff")
@@ -516,12 +477,12 @@ function buildProgram(): Command {
         return;
       }
       if (action === "continue") {
-        if (!prompt) throw new Error('usage: af tasks continue <id> "<prompt>" [--runtime] [--mode] [--notes]');
+        if (!prompt) throw new Error('usage: af tasks continue <id> "<prompt>" [--harness] [--mode] [--notes]');
         const opts = cmd.opts();
         const result = await c.post<Record<string, unknown>>(`/api/tasks/${id}/continue`, {
           prompt,
-          runtimeId: opts.runtime,
-          modelId: opts.model,
+          harness: opts.harness,
+          harnessModel: opts.model,
           mode: opts.mode,
           userNotes: opts.notes,
           allowDegradedHandoff: Boolean(opts.allowDegraded),
@@ -733,7 +694,7 @@ function buildProgram(): Command {
 /* ---------------- helpers ---------------- */
 
 function taskRow(t: Record<string, unknown>): Record<string, unknown> {
-  return { id: t.id, title: t.title, runtime: t.runtimeId ?? "-", workspace: t.workspaceId ?? "-", createdAt: t.createdAt };
+  return { id: t.id, title: t.title, runtime: t.harness ?? "-", workspace: t.workspaceId ?? "-", createdAt: t.createdAt };
 }
 
 async function followRun(c: ApiClient, runId: string, rawJson: boolean): Promise<void> {

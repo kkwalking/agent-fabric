@@ -35,7 +35,7 @@ function form(row: McpDelegationTask) {
       method: "elicitation/create",
       params: {
         mode: "form",
-        message: `Start a local Agent Fabric run in workspace ${row.args.workspaceId} with runtime ${row.args.runtimeId}?\n\nGoal: ${row.args.goal}`,
+        message: `Start a local Agent Fabric run in workspace ${row.args.workspaceId} with Harness ${row.args.harness}${row.args.harnessModel ? ` and model ${row.args.harnessModel}` : ""}?\n\nGoal: ${row.args.goal}`,
         requestedSchema: {
           type: "object", properties: { confirmed: { type: "boolean", title: "Start this run" } }, required: ["confirmed"],
         },
@@ -86,7 +86,7 @@ export function delegationTasksFor(config: Delegation, store: Store, delegation:
   function find(id: string, mode: McpDelegationTask["mode"]) {
     const row = store.get<McpDelegationTask>(collection, id);
     if (!row || row.mode !== mode || row.owner !== owner || !config.workspaceIds.includes(row.args.workspaceId) ||
-      !config.runtimeIds.includes(row.args.runtimeId)) throw invalid("No accessible MCP task or confirmation has that ID");
+      !config.harnesses.includes(row.args.harness)) throw invalid("No accessible MCP task or confirmation has that ID");
     return row;
   }
   async function transition(row: McpDelegationTask, phase: McpDelegationTask["phase"], failure?: McpDelegationTask["failure"]) {

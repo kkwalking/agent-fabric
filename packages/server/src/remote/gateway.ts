@@ -1,22 +1,22 @@
 import { link, mkdir, open, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { randomUUID } from "node:crypto";
-import { DomainError, isRetiredRuntime, type Run, type RunService, type RuntimeService, type TaskService, type WorkspaceService } from "@agentfabric/core";
+import { DomainError, isRetiredRuntime, validateNativeModel, type Run, type RunService, type HarnessCatalog, type TaskService, type WorkspaceService } from "@agentfabric/core";
 import { connectRemoteHost, relayEndpoint } from "./link.js";
 import { digest, equalHash, failure, idPattern, keyPattern, record, type Reply } from "./wire.js";
 
 type Services = {
   tasks: Pick<TaskService, "getLive" | "list">;
   runs: Pick<RunService, "get" | "forTask" | "submit" | "continueTask" | "continueOptions" | "cancel" | "events">;
-  runtimes: Pick<RuntimeService, "get">;
+  runtimes: Pick<HarnessCatalog, "get" | "validateLaunch">;
   workspaces: Pick<WorkspaceService, "get" | "requireUsable">;
 };
-type Config = { relayUrl: string; relayKey: string; pairingSha256: string; pairingExpiresAt: string; workspaceIds: string[]; runtimeIds: string[] };
+type Config = { relayUrl: string; relayKey: string; pairingSha256: string; pairingExpiresAt: string; workspaceIds: string[]; harnesses: string[] };
 const kinds = new Set(["codex", "claude-code", "pi"]);
 const active = new Set(["pending", "starting", "running"]);
 const ok = (data: unknown): Reply => ({ ok: true, data });
 const missing = () => failure("not-found", "No accessible task or run has that ID.");
-const brief = (run: Run) => ({ id: run.id, taskId: run.taskId, runtimeId: run.runtimeId, status: run.status, createdAt: run.createdAt });
+const brief = (run: Run) => ({ id: run.id, taskId: run.taskId, harness: run.harness, status: run.status, createdAt: run.createdAt });
 
 async function readOptional(file: string): Promise<string | undefined> {
   return readFile(file, "utf8").catch((error: NodeJS.ErrnoException) => {
@@ -34,11 +34,11 @@ async function configAt(dataDir: string): Promise<Config | undefined> {
       typeof value.relayUrl !== "string" || typeof value.relayKey !== "string" || !keyPattern.test(value.relayKey) ||
       typeof value.pairingSha256 !== "string" || !keyPattern.test(value.pairingSha256) ||
       typeof value.pairingExpiresAt !== "string" || !Number.isFinite(Date.parse(value.pairingExpiresAt)) ||
-      !ids(value.workspaceIds) || !ids(value.runtimeIds)) {
-    throw new Error("Invalid remote-access.json: expected relayUrl, relayKey, pairingSha256, pairingExpiresAt, workspaceIds and runtimeIds");
+      !ids(value.workspaceIds) || !ids(value.harnesses) || !value.harnesses.every(h => kinds.has(h))) {
+    throw new Error("Invalid remote-access.json: expected relayUrl, relayKey, pairingSha256, pairingExpiresAt, workspaceIds and harnesses");
   }
   return { relayUrl: relayEndpoint(value.relayUrl), relayKey: value.relayKey, pairingSha256: value.pairingSha256,
-    pairingExpiresAt: value.pairingExpiresAt, workspaceIds: value.workspaceIds, runtimeIds: value.runtimeIds };
+    pairingExpiresAt: value.pairingExpiresAt, workspaceIds: value.workspaceIds, harnesses: value.harnesses };
 }
 async function publish(file: string, value: unknown) {
   const temp = `${file}.${randomUUID()}.tmp`;
@@ -102,10 +102,10 @@ export async function makeRemoteGateway(dataDir: string, services: Services) {
       const workspace = (id: unknown) => typeof id === "string" && scope.workspaceIds.includes(id) &&
         workspaces.get(id)?.type === "local" ? workspaces.get(id) : undefined;
       const runtime = (id: unknown) => {
-        const r = typeof id === "string" && scope.runtimeIds.includes(id) ? runtimes.get(id) : undefined;
+        const r = typeof id === "string" && scope.harnesses.includes(id) ? runtimes.get(id) : undefined;
         return r?.enabled && r.usableInTask && kinds.has(r.kind) && !isRetiredRuntime(r) ? r : undefined;
       };
-      const allowedRun = (r: Run) => Boolean(workspace(r.workspaceId) && runtime(r.runtimeId));
+      const allowedRun = (r: Run) => Boolean(workspace(r.workspaceId) && runtime(r.harness));
       const taskFor = (id: unknown) => {
         if (typeof id !== "string" || !idPattern.test(id)) return undefined;
         const task = tasks.getLive(id);
@@ -120,7 +120,7 @@ export async function makeRemoteGateway(dataDir: string, services: Services) {
         return ok({ workspaces: scope.workspaceIds.flatMap((id) => {
           const w = workspace(id);
           return w ? [{ id, name: w.name.slice(0, 120) }] : [];
-        }), runtimes: scope.runtimeIds.flatMap((id) => {
+        }), harnesses: scope.harnesses.flatMap((id) => {
           const r = runtime(id);
           return r ? [{ id, name: r.name.slice(0, 120), kind: r.kind }] : [];
         }), tasks: tasks.list().filter((task) => taskFor(task.id) && runs.forTask(task.id).some(allowedRun))
@@ -134,7 +134,7 @@ export async function makeRemoteGateway(dataDir: string, services: Services) {
         if (!visible.length) return missing();
         const latest = all.at(-1);
         const canContinue = Boolean(latest && allowedRun(latest) && !all.some((r) => active.has(r.status)) &&
-          runs.continueOptions(task.id, latest.runtimeId).resumeAvailable);
+          runs.continueOptions(task.id, latest.harness).resumeAvailable);
         return ok({ title: task.title.slice(0, 120), runs: visible.slice(-50).map(brief), canContinue });
       }
       if (input.op === "events" && keys(["runId", "after"])) {
@@ -160,16 +160,17 @@ export async function makeRemoteGateway(dataDir: string, services: Services) {
 
       const op = input.op;
       if (op !== "start" && op !== "continue") return bad();
-      if (!keys(op === "start" ? ["workspaceId", "runtimeId", "prompt", "requestId"] : ["taskId", "prompt", "requestId"])) return bad();
+      if (!keys(op === "start" ? ["workspaceId", "harness", "prompt", "requestId", ...(Object.hasOwn(args, "harnessModel") ? ["harnessModel"] : [])] : ["taskId", "prompt", "requestId"])) return bad();
+      const harnessModel = validateNativeModel(args.harnessModel);
       const prompt = promptFor(args.prompt);
       if (!prompt || typeof args.requestId !== "string" || !idPattern.test(args.requestId)) return bad();
       const ws = op === "start" ? workspace(args.workspaceId) : undefined;
-      const rt = op === "start" ? runtime(args.runtimeId) : undefined;
-      if (op === "start" && (!ws || !rt)) return failure("scope-denied", "Select a listed workspace and runtime.");
+      const rt = op === "start" ? runtime(args.harness) : undefined;
+      if (op === "start" && (!ws || !rt)) return failure("scope-denied", "Select a listed workspace and Harness.");
       const task = op === "continue" ? taskFor(args.taskId) : undefined;
       if (op === "continue" && !task) return missing();
       const requestKey = digest(JSON.stringify([scope.pairingSha256, args.requestId]));
-      const fingerprint = digest(JSON.stringify([op, ws?.id, rt?.id, task?.id, prompt]));
+      const fingerprint = digest(JSON.stringify([op, ws?.id, rt?.id, task?.id, prompt, harnessModel]));
       const runId = `run_remote_${requestKey}`;
       const file = join(dir, `request-${requestKey}.json`);
       const previous = async () => {
@@ -189,15 +190,16 @@ export async function makeRemoteGateway(dataDir: string, services: Services) {
         const all = task ? runs.forTask(task.id) : [];
         const latest = all.at(-1);
         if (task && (!latest || !allowedRun(latest) || all.some((r) => active.has(r.status)) ||
-            !runs.continueOptions(task.id, latest.runtimeId).resumeAvailable)) {
+            !runs.continueOptions(task.id, latest.harness).resumeAvailable)) {
           return failure("resume-unavailable", "The task is active or can't resume with its current harness. Use the local UI for handoff.");
         }
         if (ws) workspaces.requireUsable(ws.id);
+        if (rt) await runtimes.validateLaunch?.(rt.kind, harnessModel);
         if (!await claim(file, { fingerprint })) return previous();
         const safePrompt = `User instruction for this Fabric task:\n\n${prompt}`;
         const { run } = task && latest
-          ? await runs.continueTask(task.id, { prompt: safePrompt, mode: "resume", runtimeId: latest.runtimeId }, { requireNativeResume: true, nativeRunId: runId })
-          : await runs.submit({ id: `task_remote_${requestKey}`, workspaceId: ws!.id, runtimeId: rt!.id, title: prompt.slice(0, 80), prompt: safePrompt }, { runId });
+          ? await runs.continueTask(task.id, { prompt: safePrompt, mode: "resume", harness: latest.harness }, { requireNativeResume: true, nativeRunId: runId })
+          : await runs.submit({ id: `task_remote_${requestKey}`, workspaceId: ws!.id, harness: rt!.id, harnessModel, title: prompt.slice(0, 80), prompt: safePrompt }, { runId });
         await publish(file, { fingerprint, complete: true });
         return ok(brief(run));
       } finally { lockedTasks.delete(lockKey); }

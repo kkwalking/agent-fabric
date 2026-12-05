@@ -494,6 +494,7 @@ function buildArgs(ctx: RuntimeContext): string[] {
         ? "acceptEdits"
         : "bypassPermissions";
   args.push("--permission-mode", mode);
+  if (ctx.run.harnessModel) args.push("--model", ctx.run.harnessModel);
 
   // Policy narrowing (v4 §11/§13): deny rules survive every permission
   // mode; an explicit tool allowlist is honored when configured.

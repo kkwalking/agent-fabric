@@ -123,7 +123,7 @@ test("scenario A: codex run needs no provider/model, captures the thread id and 
     assert.ok(h.store.list("models").length > 0, "seeded models exist");
     const { task, run } = await h.runService.submit({
       prompt: "fix the flaky test",
-      runtimeId: codex.id,
+      harness: codex.id,
       workspaceId: (await h.workspaces.create({ name: "ws-a", type: "local", path: join(fx.dir, "ws-a") })).id,
     });
     const finished = await waitForRun(h.runService, run.id);
@@ -178,7 +178,7 @@ test("quota exhaustion is classified as usage-limit, then hands off to Pi (v6 §
     h = await freshHarness({ completionFactory: offlineCompletion });
     const codex = runtimeOf(h, "codex");
     const ws = await h.workspaces.create({ name: "ws-c", type: "local", path: join(fx.dir, "ws-c") });
-    const { task, run } = await h.runService.submit({ prompt: "keep working", runtimeId: codex.id, workspaceId: ws.id });
+    const { task, run } = await h.runService.submit({ prompt: "keep working", harness: codex.id, workspaceId: ws.id });
     const finished = await waitForRun(h.runService, run.id);
     assert.equal(finished.status, "failed");
     assert.equal(finished.errorKind, "usage-limit", `error was: ${finished.error}`);
@@ -189,7 +189,7 @@ test("quota exhaustion is classified as usage-limit, then hands off to Pi (v6 §
 
     // The workspace stays and the thread is readable — switch to Pi.
     const pi = runtimeOf(h, "pi");
-    const cont = await h.runService.continueTask(task.id, { prompt: "continue on pi" , runtimeId: pi.id, mode: "handoff", allowDegradedHandoff: true });
+    const cont = await h.runService.continueTask(task.id, { prompt: "continue on pi" , harness: pi.id, mode: "handoff", allowDegradedHandoff: true });
     assert.equal(cont.continuity, "handoff");
     assert.ok(cont.handoff);
     assert.equal(cont.handoff?.fromRuntimeKind, "codex");
@@ -210,7 +210,7 @@ test("missing codex login fails fast with the fix, not a harness error (v6 §2)"
   try {
     h = await freshHarness();
     const codex = runtimeOf(h, "codex");
-    const { run } = await h.runService.submit({ prompt: "do something", runtimeId: codex.id });
+    const { run } = await h.runService.submit({ prompt: "do something", harness: codex.id });
     const finished = await waitForRun(h.runService, run.id);
     assert.equal(finished.status, "failed");
     assert.match(finished.error ?? "", /codex login/);
@@ -307,7 +307,7 @@ test("scenario B: adopt an existing codex thread, then continue on Pi via handof
       runtimeKind: "codex",
       threadId: fixture.inWorkspaceThreadId,
       workspaceId: ws.id,
-      targetRuntimeId: pi.id,
+      targetHarness: pi.id,
       userNotes: "watch the auth tests",
     });
 
@@ -351,7 +351,7 @@ test("scenario B: adopt an existing codex thread, then continue on Pi via handof
 
     // Same harness → native resume of the adopted thread (v6 §4).
     const codex = runtimeOf(h, "codex");
-    const resume = await h.runService.continueTask(result.taskId, { prompt: "add a regression test", runtimeId: codex.id });
+    const resume = await h.runService.continueTask(result.taskId, { prompt: "add a regression test", harness: codex.id });
     assert.equal(resume.continuity, "resume");
     const resumedRun = await waitForRun(h.runService, resume.run.id);
     assert.equal(resumedRun.status, "completed", resumedRun.error);
@@ -362,7 +362,7 @@ test("scenario B: adopt an existing codex thread, then continue on Pi via handof
 
     // Different harness → handoff: the imported work crosses to Pi as a
     // semantic summary; Pi creates its own new native session.
-    const cont = await h.runService.continueTask(result.taskId, { prompt: "continue on pi", runtimeId: pi.id, mode: "handoff", allowDegradedHandoff: true });
+    const cont = await h.runService.continueTask(result.taskId, { prompt: "continue on pi", harness: pi.id, mode: "handoff", allowDegradedHandoff: true });
     assert.equal(cont.continuity, "handoff");
     assert.equal(cont.handoff?.fromRuntimeKind, "codex");
     assert.equal(cont.handoff?.toRuntimeKind, "pi");
@@ -465,7 +465,7 @@ test("sync counts resumed turns as already present and disarms a stale armed han
 
     // An AgentFabric resume appends its own turn to the native thread.
     const codex = runtimeOf(h, "codex");
-    const resume = await h.runService.continueTask(result.taskId, { prompt: "add a regression test", runtimeId: codex.id });
+    const resume = await h.runService.continueTask(result.taskId, { prompt: "add a regression test", harness: codex.id });
     assert.equal(resume.continuity, "resume");
     const resumedRun = await waitForRun(h.runService, resume.run.id);
     assert.equal(resumedRun.status, "completed", resumedRun.error);

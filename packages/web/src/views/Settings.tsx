@@ -1,3 +1,4 @@
+import { HarnessAuthHint, checksHarnessAuth } from "../components/HostHarnessPicker";
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
 import { get, post, put, fmtDateTime } from "../api";
 import { ErrorBox, Field, Icon, Modal, type IconName } from "../components";
@@ -869,6 +870,7 @@ function HarnessSection(props: { config: Record<string, unknown>; save: SaveSect
               onChange={(e) => setForm({ ...form, [row.key]: e.target.value })}
             />
             <HarnessCliState row={detected} detecting={detecting} />
+            {detected?.path && checksHarnessAuth(row.command === "claude" ? "claude-code" : row.command) && <HarnessAuthHint harness={row.command === "claude" ? "claude-code" : row.command} />}
           </Field>
         );
       })}

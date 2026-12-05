@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { isRetiredRuntime, type Runtime } from "../../../core/src/types";
-import { isSelectableRuntime } from "../harness";
+import { useHostHarnesses, HarnessModelPicker, HarnessAuthHint, checksHarnessAuth } from "../components/HostHarnessPicker";
 import { get, post, subscribeSSE, fmtCostShort, fmtDuration, fmtTime, fmtTokens, ApiError } from "../api";
 import { ErrorBox, Icon, Modal, StatusBadge, useAsync, AppLink } from "../components";
 import { AcpChat } from "../components/AcpChat";
@@ -8,7 +8,6 @@ import { BoardTerminal } from "../components/BoardTerminal";
 import { Markdown } from "../markdown";
 import {
   modelLabel,
-  modelOptionLabel,
   projectTimeline,
   type AgentMessageItem,
   type CommandActivity,
@@ -140,10 +139,10 @@ export function TaskThreadView({ taskId }: { taskId: string }) {
   const handoffCancelRef = useRef<() => void>(() => {});
   /** In-flight pre-generation request, so the banner Cancel can abort it. */
   const handoffAbortRef = useRef<AbortController | null>(null);
-  const runtimeCatalog = useAsync<Runtime[]>(() => get("/api/runtimes"), [taskId]);
+  const runtimeCatalog = useHostHarnesses();
   // The server's decision on which runtimes may execute a task — the pool
   // the "Continue with X" escape hatches draw from.
-  const usableRuntimes = useAsync<Runtime[]>(() => get("/api/runtimes?usableInTask=true"), [taskId]);
+  const usableRuntimes = runtimeCatalog;
   const providers = useAsync<any[]>(() => get("/api/providers"), []);
   const providerList = providers.data ?? [];
 
@@ -350,19 +349,19 @@ export function TaskThreadView({ taskId }: { taskId: string }) {
   // "Continue with Pi / OpenCode" (v6 §10): open the handoff confirmation,
   // then re-aim the composer at that harness once confirmed — handoff
   // generation itself stays harness-agnostic.
-  const handoffViaRuntime = (runtimeId: string) => {
-    setHandoffDialog({ aimRuntimeId: runtimeId });
+  const handoffViaRuntime = (harness: string) => {
+    setHandoffDialog({ aimRuntimeId: harness });
   };
 
   // Cross-harness escape hatches offered when the current harness cannot
   // continue (v6 §10, v7 §14): drawn from the runtime list the server
   // serves as usable for tasks. Each turn filters out its own harness kind.
-  const switchTargets = (usableRuntimes.data ?? []).filter(isSelectableRuntime);
-  // runtimeId → kind lookup so each turn can exclude its own harness.
+  const switchTargets = (usableRuntimes.data ?? []).filter(row => row.installed);
+  // harness → kind lookup so each turn can exclude its own harness.
   const runtimeKinds = Object.fromEntries(
     (runtimeCatalog.data ?? []).map((r) => [r.id, r.kind])
   );
-  const lastRuntime = runtimeCatalog.data?.find((r) => r.id === lastTurn?.run.runtimeId);
+  const lastRuntime = runtimeCatalog.data?.find((r) => r.id === lastTurn?.run.harness);
   const lastRuntimeUnavailable = Boolean(lastRuntime && isRetiredRuntime(lastRuntime));
   const lastModelLabel = modelLabel(providerList, lastTurn?.run ?? {});
 
@@ -621,8 +620,7 @@ export function TaskThreadView({ taskId }: { taskId: string }) {
         taskId={taskId}
         live={isLive}
         liveRunId={liveRun?.id}
-        defaultModelId={lastTurn?.run.modelId}
-        previousRuntimeId={lastTurn?.run.runtimeId}
+        previousRuntimeId={lastTurn?.run.harness}
         previousRunStatus={lastTurn?.run.status}
         promptRef={composerPromptRef}
         runtimeRef={composerRuntimeRef}
@@ -816,7 +814,7 @@ function TurnView({
   /** Turn-footer Handoff button: open the handoff confirmation unpicked. */
   onHandoff: () => void;
   /** Quota escape hatch: open the handoff confirmation with a pre-picked target. */
-  onHandoffRequest: (runtimeId: string) => void;
+  onHandoffRequest: (harness: string) => void;
   /** Open the quick view for a handoff generated from this turn. */
   onViewHandoff: (handoffId: string) => void;
   handoffDisabled: boolean;
@@ -826,7 +824,7 @@ function TurnView({
   const t = useT();
   const run = turn.run;
   const live = LIVE_STATUSES.has(run.status);
-  const runtimeKindOfRun = run.runtimeId ? runtimeKinds[run.runtimeId] : undefined;
+  const runtimeKindOfRun = run.harness ? runtimeKinds[run.harness] : undefined;
   const otherHarnessTargets = switchTargets.filter((t) => t.kind !== runtimeKindOfRun);
   const items = useMemo(
     () => projectTimeline(t, turn.events, { live }),
@@ -1268,7 +1266,6 @@ function Composer({
   taskId,
   live,
   liveRunId,
-  defaultModelId,
   previousRuntimeId,
   previousRunStatus,
   promptRef,
@@ -1281,7 +1278,6 @@ function Composer({
   taskId: string;
   live: boolean;
   liveRunId?: string;
-  defaultModelId?: string;
   previousRuntimeId?: string;
   /** Latest run's status: the resume/handoff preview changes when a run finishes. */
   previousRunStatus?: string;
@@ -1296,14 +1292,7 @@ function Composer({
 }) {
   const t = useT();
   // The server also enforces runtime eligibility when continuing a task.
-  const runtimes = useAsync<Runtime[]>(() => get("/api/runtimes?usableInTask=true"), []);
-  const models = useAsync<any[]>(() => get("/api/models"), []);
-  const providers = useAsync<any[]>(() => get("/api/providers"), []);
-  // AGENT_UI_HIDDEN: composer 里的 Agent 选择器已注释。这个请求与 profileId
-  // 相关的逻辑（effectiveModelId 的 profile 分支、postContinue 里的 profileId
-  // 字段）原样保留——选择器隐藏期间 profileId 恒为 ""，这些分支不会命中；
-  // 恢复入口只需取消注释带 AGENT_UI_HIDDEN 标记的块。
-  const profiles = useAsync<any[]>(() => get("/api/agents"), []);
+  const runtimes = useHostHarnesses();
   // The message being written survives leaving the thread (switching task,
   // opening another view, reloading): losing a half-written follow-up is the
   // one thing a user cannot undo. Stored per task, dropped on submit.
@@ -1331,8 +1320,7 @@ function Composer({
   const [runtimeChoice, setRuntimeChoice] = useState("");
   const [runtimeTouched, setRuntimeTouched] = useState(false);
   const [modelChoice, setModelChoice] = useState("");
-  const [modelTouched, setModelTouched] = useState(false);
-  const [profileId, setProfileId] = useState("");
+  useEffect(() => { setModelChoice(""); setRuntimeChoice(""); setRuntimeTouched(false); }, [taskId]);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   /** Model summary unavailable: the user must accept a degraded context or cancel. */
@@ -1340,14 +1328,9 @@ function Composer({
   /** Send was gated: a handoff must be generated explicitly before this message. */
   const [handoffGate, setHandoffGate] = useState(false);
 
-  const runtimeList = (runtimes.data ?? []).filter(isSelectableRuntime);
+  const runtimeList = (runtimes.data ?? []).filter(row => row.installed);
   const inSelectable = (id?: string) => Boolean(id && runtimeList.some((r) => r.id === id));
   const explicitRuntimeId = runtimeTouched && inSelectable(runtimeChoice) ? runtimeChoice : undefined;
-  const modelList = models.data ?? [];
-  const providerList = providers.data ?? [];
-  const profile = (profiles.data ?? []).find((p: any) => p.id === profileId);
-  const inList = (list: any[], id?: string) => Boolean(id && list.some((x) => x.id === id));
-
   // Resume vs Handoff preview for the selected runtime (v5 §18/§19).
   // Untouched, the preview (and the submit below) use the task's default
   // chain; the resolved target runtime is preselected visibly.
@@ -1356,32 +1339,26 @@ function Composer({
   // previousRunStatus refreshes it when that run finishes (its native
   // session ref only exists once the run is done); handoffState re-runs it
   // when a handoff is armed or consumed.
-  const options = useAsync<{ targetRuntime?: { id: string }; runtimeSelectionRequired?: boolean }>(
-    () => get(`/api/tasks/${taskId}/continue-options${explicitRuntimeId ? `?runtimeId=${encodeURIComponent(explicitRuntimeId)}` : ""}`),
+  const options = useAsync<{ targetRuntime?: { id: string }; runtimeSelectionRequired?: boolean; resumeAvailable?: boolean }>(
+    () => get(`/api/tasks/${taskId}/continue-options${explicitRuntimeId ? `?harness=${encodeURIComponent(explicitRuntimeId)}` : ""}`),
     [taskId, explicitRuntimeId, previousRuntimeId, previousRunStatus, handoffState]
   );
 
-  const targetRuntimeId = options.data?.targetRuntime?.id;
+  const targetHarness = options.data?.targetRuntime?.id;
   const runtimeSelectionRequired = Boolean(
     options.data?.runtimeSelectionRequired ||
-    (previousRuntimeId && !inSelectable(previousRuntimeId)) ||
-    (targetRuntimeId && !inSelectable(targetRuntimeId)) ||
+    (!explicitRuntimeId && previousRuntimeId && !inSelectable(previousRuntimeId)) ||
+    (targetHarness && !inSelectable(targetHarness)) ||
     (runtimeTouched && !explicitRuntimeId)
   );
   // Only an explicit user choice can replace an unavailable runtime, even
   // with an armed handoff. Wait for the initial preview before defaulting.
   const effectiveRuntime = runtimeList.find((r) => r.id === explicitRuntimeId) ?? (
     options.data && !options.error && !runtimeSelectionRequired
-      ? runtimeList.find((r) => r.id === (targetRuntimeId ?? previousRuntimeId)) ?? runtimeList[0]
+      ? runtimeList.find((r) => r.id === (targetHarness ?? previousRuntimeId))
       : undefined
   );
   const effectiveRuntimeId = effectiveRuntime?.id ?? "";
-  // Harness-native targets (v6 §3, v7 §3) run on their own account/model
-  // — the AgentFabric model selector does not apply.
-  const harnessNativeTarget =
-    effectiveRuntime?.credentialSource === "harness-native" ||
-    ["codex", "claude-code"].includes(effectiveRuntime?.kind ?? "");
-
   // External preselection (post-handoff aim, v6 §10 "Continue with X"):
   // apply it directly — harness choice carries no confirmation of its own.
   useEffect(() => {
@@ -1397,30 +1374,14 @@ function Composer({
     if (!inSelectable(nextId) || nextId === effectiveRuntimeId) return;
     setRuntimeChoice(nextId);
     setRuntimeTouched(true);
+    setModelChoice("");
   };
-  const firstProviderWithModels = (() => {
-    const withModels = providerList.filter((p: any) => modelList.some((m: any) => m.providerId === p.id));
-    return withModels.find((p: any) => p.enabled) ?? withModels[0];
-  })();
-  const providerDefaultModelId = firstProviderWithModels
-    ? modelList.find((m: any) => m.providerId === firstProviderWithModels.id)?.id ?? ""
-    : "";
-  const effectiveModelId = modelTouched
-    ? modelChoice
-    : inList(modelList, profile?.modelId)
-      ? profile.modelId
-      : inList(modelList, defaultModelId)
-        ? defaultModelId
-        : providerDefaultModelId || (modelList[0]?.id ?? "");
-
   /** POST /continue with the composer's current selections. */
   const postContinue = (allowDegraded: boolean) =>
     post(`/api/tasks/${taskId}/continue`, {
       prompt: prompt.trim(),
-      runtimeId: effectiveRuntimeId,
-      // Harness-native targets never bind an AgentFabric model (v6 §3).
-      modelId: harnessNativeTarget ? undefined : effectiveModelId || undefined,
-      profileId: profileId || undefined,
+      harness: effectiveRuntimeId,
+      harnessModel: modelChoice || undefined,
       // Set only after the user explicitly accepts a degraded context.
       allowDegradedHandoff: allowDegraded || undefined,
     });
@@ -1545,33 +1506,8 @@ function Composer({
               <option key={r.id} value={r.id}>{r.name} ({r.kind})</option>
             ))}
           </select>
-          {harnessNativeTarget ? (
-            <span
-              className="pill harness-native-note"
-              title={t("thread.modelHarnessTitle")}
-            >
-              {t("thread.modelHarness")}
-            </span>
-          ) : (
-            <select
-              className="pill"
-              value={effectiveModelId}
-              onChange={(e) => { setModelChoice(e.target.value); setModelTouched(true); }}
-              title={t("thread.modelLabel")}
-            >
-              {modelList.map((m: any) => (
-                <option key={m.id} value={m.id}>{modelOptionLabel(providerList, m)}</option>
-              ))}
-            </select>
-          )}
-          {/* AGENT_UI_HIDDEN: Agent Profile 选择器，恢复入口时取消注释。
-          <select className="pill" value={profileId} onChange={(e) => setProfileId(e.target.value)} title={t("common.agentProfile")}>
-            <option value="">Agent: none</option>
-            {(profiles.data ?? []).map((p) => (
-              <option key={p.id} value={p.id}>Agent: {p.name}</option>
-            ))}
-          </select>
-          */}
+          {effectiveRuntimeId && <HarnessModelPicker key={effectiveRuntimeId} harness={effectiveRuntimeId} value={modelChoice} onChange={setModelChoice} resume={options.data?.resumeAvailable} disabled={live} />}
+          {effectiveRuntimeId && checksHarnessAuth(effectiveRuntimeId) && <HarnessAuthHint key={effectiveRuntimeId} harness={effectiveRuntimeId} />}
           {live && liveRunId && (
             <button className="small danger" onClick={() => onStop(liveRunId)} title={t("thread.stopTitle")}>
               <Icon name="stop" size={11} /> {t("thread.stop")}

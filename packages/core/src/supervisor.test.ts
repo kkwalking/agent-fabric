@@ -74,7 +74,7 @@ test("cancelling a task whose live run belongs to the board says where to stop i
   // so it is never a supervisor run. Cancel must refuse loudly rather than
   // claim a cancellation it cannot perform while the agent keeps writing.
   await h.runService.recordRunForTask(tasks.get(task.id)!, {
-    runtimeId: "rt_dsh",
+    harness: "rt_dsh",
     workspaceId: tasks.get(task.id)!.workspaceId!,
     phase: "agent.running",
     status: "running",
@@ -103,7 +103,7 @@ test("retrying projects the new attempt onto the task before it runs", async () 
   const task = await settledTask(h.store, { execution: FAILED_EXECUTION });
   const supervisor = new ExecutionSupervisor(h.store, (await import("./eventbus.js")).EventBus.prototype as never, h.runService);
 
-  const { run } = await supervisor.retryRun(task.id);
+  const { run } = await supervisor.retryRun(task.id, { harness: h.runtimes.list().find(r => r.kind === "mock")!.id });
   const after = new TaskService(h.store).get(task.id)!;
 
   // `execution.agent.runId` used to keep naming the previous attempt, so the

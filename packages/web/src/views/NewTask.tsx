@@ -1,254 +1,83 @@
 import { useEffect, useState } from "react";
 import { get, post } from "../api";
 import { ErrorBox, Icon, useAsync } from "../components";
+import { checksHarnessAuth, HarnessAuthHint, HarnessModelPicker, useHostHarnesses } from "../components/HostHarnessPicker";
 import { WORKSPACES_CHANGED_EVENT } from "../appEvents";
-import type { Runtime } from "../../../core/src/types";
-import { HARNESS_NATIVE_KINDS, isSelectableRuntime } from "../harness";
-import { useT } from "../i18n-react";
-import { modelOptionLabel } from "../presentation";
+import { useI18n } from "../i18n-react";
 import { navigate } from "../router";
 
-/**
- * New Task (v5 §14): the user describes a Task, not a Run. Submitting
- * creates the Task + Run #1 and lands on the Task Thread.
- *
- * AgentFabric is a control plane over local harnesses, so the composer asks
- * for exactly three things:
- *
- * - **Workspace** — an absolute directory on this machine. The task runs
- *   *in place*: no clone, no branch, no push. Git writes (commit, push) are
- *   the harness's business, never the platform's.
- * - **Runtime** — an available harness enabled for tasks.
- * - **Model** — skipped for harness-native runtimes, which run on their own
- *   logged-in account and default model (v6 §3, v7 §3).
- *
- * There is no Project here. A Project used to own a repository, a clone and a
- * branch; all three decisions are gone, and so is the form that asked for
- * them. The workspace carries the default runtime/model a task inherits when
- * the user does not pick one.
- *
- * Discovery of work that started outside AgentFabric lives on its own page
- * (/sessions, v6 §6/§11, v7 §9/§11): this page is where a task is described;
- * that one is where existing local harness sessions are found and adopted.
- */
+type WorkspaceRow = { id: string; name: string; type: string; harness?: string; harnessModel?: string };
 
 export function NewTaskView() {
-  const t = useT();
-  const workspaces = useAsync<any[]>((force) => get("/api/workspaces", undefined, force), []);
-  const runtimes = useAsync<Runtime[]>((force) => get("/api/runtimes?usableInTask=true", undefined, force), []);
-  const providers = useAsync<any[]>((force) => get("/api/providers", undefined, force), []);
-  const models = useAsync<any[]>((force) => get("/api/models", undefined, force), []);
-
+  const { language, t } = useI18n();
+  const zh = language === "zh";
+  const workspaces = useAsync<WorkspaceRow[]>((force) => get("/api/workspaces", undefined, force), []);
+  const harnesses = useHostHarnesses();
   const [prompt, setPrompt] = useState("");
   const [title, setTitle] = useState("");
   const [workspaceChoice, setWorkspaceChoice] = useState("");
-  const [runtimeChoice, setRuntimeChoice] = useState("");
-  const [runtimeTouched, setRuntimeTouched] = useState(false);
-  const [modelChoice, setModelChoice] = useState("");
-  const [modelTouched, setModelTouched] = useState(false);
+  const [choice, setChoice] = useState("");
+  const [model, setModel] = useState<string | undefined>();
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
-
-  // The rail owns workspace creation. When its dialog adds one, this form's
-  // workspace select has to see it without a full page reload.
   useEffect(() => {
-    const onWorkspacesChanged = () => workspaces.reload();
-    window.addEventListener(WORKSPACES_CHANGED_EVENT, onWorkspacesChanged);
-    return () => window.removeEventListener(WORKSPACES_CHANGED_EVENT, onWorkspacesChanged);
+    const reload = () => workspaces.reload();
+    window.addEventListener(WORKSPACES_CHANGED_EVENT, reload);
+    return () => window.removeEventListener(WORKSPACES_CHANGED_EVENT, reload);
   }, []);
 
-  // Retired volume records are history: selecting one would only produce a refusal.
-  const workspaceList = (workspaces.data ?? []).filter((w: { type?: string }) => w.type !== "volume");
-  const providerList = providers.data ?? [];
-  const modelList = models.data ?? [];
-  const selectableRuntimes = (runtimes.data ?? []).filter(isSelectableRuntime);
-  const inList = (list: any[], id?: string) => Boolean(id && list.some((x) => x.id === id));
-
-  // Visible defaults — the submitted ids are always the concrete values on
-  // screen. Switching workspace re-resolves the runtime/model the user has
-  // not touched, because the workspace carries those defaults.
-  const effectiveWorkspaceId = inList(workspaceList, workspaceChoice)
-    ? workspaceChoice
-    : workspaceList[0]?.id ?? "";
-  const workspace = workspaceList.find((w: any) => w.id === effectiveWorkspaceId);
-
-  const defaultRuntimeId = workspace?.runtimeId;
-  const preferredRuntimeId = runtimeTouched ? runtimeChoice : defaultRuntimeId;
-  // A workspace's unavailable runtime is not permission to run on a host.
-  const effectiveRuntime = preferredRuntimeId
-    ? selectableRuntimes.find((r) => r.id === preferredRuntimeId)
-    : selectableRuntimes.find((r) => r.kind === "pi") ?? selectableRuntimes[0];
-  const effectiveRuntimeId = effectiveRuntime?.id ?? "";
-  const runtimeSelectionRequired = Boolean(preferredRuntimeId && !effectiveRuntime && selectableRuntimes.length > 0);
-  // Harness-native runtimes (v6 §2/§3, v7 §2/§3) run on their own account —
-  // Codex's ChatGPT or Claude Code's Claude.ai login and default model. No
-  // provider/model binding applies.
-  const harnessNative =
-    effectiveRuntime?.credentialSource === "harness-native" ||
-    HARNESS_NATIVE_KINDS.has(effectiveRuntime?.kind ?? "");
-
-  const firstProviderWithModels = (() => {
-    const withModels = providerList.filter((p: any) => modelList.some((m: any) => m.providerId === p.id));
-    return withModels.find((p: any) => p.enabled) ?? withModels[0];
-  })();
-  const providerDefaultModelId = firstProviderWithModels
-    ? modelList.find((m: any) => m.providerId === firstProviderWithModels.id)?.id ?? ""
-    : "";
-  // Explicit > workspace default > runtime default > first enabled model.
-  const effectiveModelId = modelTouched
-    ? modelChoice
-    : inList(modelList, workspace?.modelId)
-      ? workspace.modelId
-      : effectiveRuntime && inList(modelList, effectiveRuntime.defaultModelId)
-        ? effectiveRuntime.defaultModelId
-        : providerDefaultModelId || (modelList[0]?.id ?? "");
-
-  // A failed read is not an empty list. `useAsync` leaves `data` null when the
-  // request fails, which arrives here as an empty array — and this form told the
-  // user "you have no workspace yet, click + in the sidebar to create one",
-  // handing them a remedy for the wrong problem while the submit button stayed
-  // disabled for ever. A failure now says it failed and offers nothing more.
-  const loadError = workspaces.error ?? runtimes.error ?? models.error;
-  const missingWorkspace = !workspaces.error && !workspaces.loading && workspaceList.length === 0;
-  const missingRuntime = !runtimes.error && !runtimes.loading && selectableRuntimes.length === 0;
-  const missingModel = !harnessNative && !models.error && !models.loading && modelList.length === 0;
-  const blocked = Boolean(loadError) || !effectiveWorkspaceId || !effectiveRuntime || missingModel;
-
+  const local = (workspaces.data ?? []).filter(w => w.type === "local");
+  const workspace = local.find(w => w.id === workspaceChoice) ?? local[0];
+  const available = harnesses.data ?? [];
+  const selected = available.find(row => row.id === (choice || workspace?.harness) && row.installed);
+  const selectedModel = model ?? (selected?.id === workspace?.harness ? workspace?.harnessModel : undefined) ?? "";
+  const blocked = !workspace || !selected || Boolean(workspaces.error || harnesses.error);
   const submit = async () => {
-    if (!prompt.trim() || busy || blocked) return;
-    setBusy(true);
-    setError(null);
+    if (!workspace || !selected || !prompt.trim() || busy || blocked) return;
+    setBusy(true); setError(null);
     try {
-      const r = await post<any>("/api/runs", {
-        prompt: prompt.trim(),
-        title: title.trim() || undefined,
-        runtimeId: effectiveRuntimeId,
-        modelId: harnessNative ? undefined : effectiveModelId || undefined,
-        workspaceId: effectiveWorkspaceId || undefined,
+      const result = await post<{ task: { id: string } }>("/api/runs", {
+        prompt: prompt.trim(), title: title.trim() || undefined, workspaceId: workspace.id,
+        harness: selected.id, harnessModel: selectedModel || null,
       });
-      // Create Task → Create Run #1 → Task Thread (v5 §14).
-      navigate(`/tasks/${r.task.id}`);
+      navigate(`/tasks/${result.task.id}`);
     } catch (e) {
-      setError(e instanceof Error ? e.message : String(e));
-      setBusy(false);
+      setError(e instanceof Error ? e.message : String(e)); setBusy(false);
     }
   };
 
-  return (
-    <div className="new-task">
-      <h1>{t("newtask.title")}</h1>
-      <p className="sub">{t("newtask.sub")}</p>
-      {loadError && <ErrorBox message={loadError} />}
-      {missingWorkspace && <ErrorBox message={t("newtask.missingWorkspace")} />}
-      {missingRuntime && <ErrorBox message={t("newtask.missingRuntime")} />}
-      {runtimeSelectionRequired && <ErrorBox message={t("newtask.chooseAnotherRuntime")} />}
-      {missingModel && <ErrorBox message={t("newtask.missingModel")} />}
-      <ErrorBox message={error} />
-
-      <div className="composer new-task-composer">
-        <textarea
-          rows={5}
-          autoFocus
-          placeholder={t("newtask.prompt.placeholder")}
-          value={prompt}
-          onChange={(e) => setPrompt(e.target.value)}
-          onKeyDown={(e) => {
-            if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) submit();
-          }}
-        />
-        <input
-          placeholder={t("newtask.title.placeholder")}
-          value={title}
-          onChange={(e) => setTitle(e.target.value)}
-        />
-        {/* Workspace creation lives in the rail's Workspaces header now: this
-            page only selects an existing workspace. */}
-        <div className="composer-bar">
-          {workspaceList.length > 0 && (
-            <select
-              className="pill"
-              value={effectiveWorkspaceId}
-              onChange={(e) => {
-                setWorkspaceChoice(e.target.value);
-                // The runtime/model a task inherits come from the workspace.
-                setRuntimeTouched(false);
-                setModelTouched(false);
-              }}
-              title={t("newtask.workspace.title")}
-            >
-              {workspaceList.map((w: any) => (
-                <option key={w.id} value={w.id}>
-                  {t("newtask.option.workspace", { name: w.name })}
-                </option>
-              ))}
-            </select>
-          )}
-          {/* Hidden rather than rendered empty when no runtime is usable: the
-              ErrorBox above already explains why, and submit is blocked. */}
-          {selectableRuntimes.length > 0 && (
-            <select
-              className="pill"
-              value={effectiveRuntimeId}
-              onChange={(e) => {
-                setRuntimeChoice(e.target.value);
-                setRuntimeTouched(true);
-              }}
-              title={t("newtask.runtime.title")}
-            >
-              {!effectiveRuntimeId && <option value="" disabled>{t("resources.select")}</option>}
-              {selectableRuntimes.map((r) => (
-                <option key={r.id} value={r.id}>
-                  {t("newtask.option.runtime", { name: r.name, kind: r.kind })}
-                </option>
-              ))}
-            </select>
-          )}
-          {harnessNative ? (
-            <span className="pill harness-native-note" title={t("newtask.model.harnessNote.title")}>
-              {t("newtask.model.harnessNote")}
-            </span>
-          ) : (
-            <select
-              className="pill"
-              value={effectiveModelId}
-              onChange={(e) => {
-                setModelChoice(e.target.value);
-                setModelTouched(true);
-              }}
-              title={t("newtask.model.title")}
-            >
-              {modelList.map((m: any) => (
-                <option key={m.id} value={m.id}>
-                  {t("newtask.option.model", { name: modelOptionLabel(providerList, m) })}
-                </option>
-              ))}
-            </select>
-          )}
-          <button
-            className="send"
-            title={t("newtask.submit.title")}
-            disabled={busy || !prompt.trim() || blocked}
-            onClick={submit}
-          >
-            {busy ? <span className="spinner" /> : <Icon name="arrowUp" size={16} />}
-          </button>
-        </div>
+  return <div className="new-task">
+    <h1>{t("newtask.title")}</h1>
+    <p className="sub">{zh ? "在当前执行主机的工作区里，用这台机器上的 Harness 和模型开始任务。" : "Start a task with a Harness and model on the current execution host."}</p>
+    <ErrorBox message={error ?? workspaces.error ?? harnesses.error} />
+    {!workspaces.loading && !workspace && <ErrorBox message={t("newtask.missingWorkspace")} />}
+    {!harnesses.loading && !harnesses.error && !available.some(row => row.installed) &&
+      <div className="board-hint warn">{zh ? "这台执行主机上没有可选的 Harness。请先安装 CLI，再到设置 → Harness 检查。" : "No Harness is installed on this host. Install a CLI and check Settings → Harness."}</div>}
+    <div className="composer new-task-composer">
+      <textarea rows={5} autoFocus placeholder={t("newtask.prompt.placeholder")} value={prompt}
+        onChange={(e) => setPrompt(e.target.value)} onKeyDown={(e) => { if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) void submit(); }} />
+      <input placeholder={t("newtask.title.placeholder")} value={title} onChange={e => setTitle(e.target.value)} />
+      <div className="composer-bar">
+        {workspace && <select className="pill" value={workspace.id} title={t("newtask.workspace.title")}
+          onChange={e => { setWorkspaceChoice(e.target.value); setChoice(""); setModel(undefined); }}>
+          {local.map(w => <option key={w.id} value={w.id}>{t("newtask.option.workspace", { name: w.name })}</option>)}
+        </select>}
+        <select className="pill" value={selected?.id ?? ""} title="Harness" aria-label="Harness"
+          onChange={e => { setChoice(e.target.value); setModel(undefined); }}>
+          <option value="" disabled>{zh ? "选择 Harness" : "Choose a Harness"}</option>
+          {available.map(row => <option key={row.id} value={row.id} disabled={!row.installed}>
+            {row.name}{row.installed ? "" : zh ? "（未安装）" : " (not installed)"}
+          </option>)}
+        </select>
+        {selected && <HarnessModelPicker key={selected.id} harness={selected.id} value={selectedModel} onChange={setModel} />}
+        {selected && checksHarnessAuth(selected.id) && <HarnessAuthHint key={selected.id} harness={selected.id} />}
+        <button className="send" title={t("newtask.submit.title")} disabled={busy || !prompt.trim() || blocked} onClick={() => void submit()}>
+          {busy ? <span className="spinner" /> : <Icon name="arrowUp" size={16} />}
+        </button>
       </div>
-
-      {/* Existing local harness work lives on its own page (v6 §6, v7 §9) —
-          this page only describes new tasks. */}
-      <p className="sub sessions-pointer">
-        {t("newtask.sessions")}{" "}
-        <a
-          href="/sessions"
-          onClick={(e) => {
-            e.preventDefault();
-            navigate("/sessions");
-          }}
-        >
-          {t("newtask.sessions.link")}
-        </a>
-      </p>
     </div>
-  );
+    <p className="sub sessions-pointer">{t("newtask.sessions")}{" "}
+      <a href="/sessions" onClick={e => { e.preventDefault(); navigate("/sessions"); }}>{t("newtask.sessions.link")}</a>
+    </p>
+  </div>;
 }

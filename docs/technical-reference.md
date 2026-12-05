@@ -331,9 +331,9 @@ Settings 是一个带左侧导航的弹窗，按分区呈现，而不是把原�
 侧栏的 **New task** 只有一种模式：选一个工作区（本机目录），选运行时与模型，写清楚要做的事。
 
 * **工作区**：下拉列出所有工作区。工作区统一在侧边栏「工作区」标题右侧的 **+** 里新建（选一个本机目录，可命名；macOS 桌面 App 会直接打开系统原生文件夹选择器），本页只负责选择已有工作区；没有工作区时提交会被禁用，并提示去侧栏新建。
-* **运行时**：`/api/runtimes?usableInTask=true` 提供可选的本机 harness（OpenCode / Pi / Codex / Claude Code / DSH）；工作区决定在哪个本机目录运行，运行时决定使用哪个 harness。
+执行目标来自主机的 GET /api/harnesses，模型候选来自 GET /api/harnesses/:kind/models。见[主机 Harness](host-harnesses.md)。
 * **模型**：harness-native 运行时显示「使用 harness 账号」（它用自己的登录态与默认模型），其余走模型列表。
-* **默认值**：工作区上的 `runtimeId` / `modelId` 是新任务的默认值，切换工作区会重新解析；用户手动选过之后以手选为准。
+* **默认值**：工作区上的 `harness` / `modelId` 是新任务的默认值，切换工作区会重新解析；用户手动选过之后以手选为准。
 * **提交**：`POST /api/runs`，任务直接在 `workspace.path` 里原地执行。没有 Base ref / Working branch / Branch mode / Validation 这些输入项。
 
 创建后落在 **Task Thread**（`/tasks/:id`）：创建完就看到 Agent 在跑，而不是先看到一张状态表。
@@ -394,7 +394,7 @@ Runs 页每个产生过 native session 的 Run 在操作列提供 **copy session
 
 ### Task 可用的 Runtime（usableInTask）
 
-每个 Runtime 记录带 `usableInTask` 属性，声明它是否允许作为 Task 的执行目标。New task 与 Task Thread 使用 `GET /api/runtimes?usableInTask=true` 提供的可选列表；服务端也会在提交与继续时拒绝不可用的执行目标。接管本地会话只投影历史、不执行模型；继续执行仍需支持的 Runtime。
+执行目标来自主机的 GET /api/harnesses，模型候选来自 GET /api/harnesses/:kind/models。见[主机 Harness](host-harnesses.md)。
 
 内置本地 Harness（`opencode`、`pi`、`codex`、`claude-code`、`dsh`）默认可用于任务；`mock` 是测试替身，`custom` 需要注册适配器。`usableInTask` 不能让不支持的执行方式变得可用。
 
@@ -402,8 +402,8 @@ Runs 页每个产生过 native session 的 Run 在操作列提供 **copy session
 
 AgentFabric 只有一种执行形态：**Workspace 是本机上的一个目录，Run 在服务端所在机器启动本地 Harness 进程，进程的 cwd 就是这个目录。** 没有容器、没有隔离运行时、没有卷挂载，也没有容器层面的 CPU / 内存 / 网络限制——这些能力已全部从代码里移除，而不是保留成一条不可达的分支。
 
-* **执行边界**：只支持「本机」。任何声明容器化执行的新配置都会被拒绝：`kind: "docker"`、`containerized`、`executionBackend`、`image`、`command`、`resourceLimits`、`networkPolicy`、`filesystemPolicy` 以及 `config` 下的 `mountPath` / `nativeStateMountPath` / `containerCommand` 一律不被接受。`af runtimes add` 只接受受支持的 `--kind`，没有 `--host` / `--isolated` / `--image` / `--command`。`af run` 不接受 `--lifecycle` / `--idle-timeout`。
-* **历史记录**：容器时代留下的 Runtime 记录（`kind: "docker"`、`containerized: true` 或非 host 的 `executionBackend`）仍可通过 `GET /api/runtimes` / `af runtimes list --json` 查看，但**不会**出现在任务可选列表，也不能被启用、编辑或删除；尝试执行返回 `runtime-unavailable`。本机即使装有同种 Harness，也不会自动切到本地执行。
+* **执行边界**：Harness 在工作区所属的执行主机上运行，不支持容器执行。
+* **历史记录**：旧执行记录仍留在原数据中，不自动绑定到本机同名 Harness 或改写历史。
 * **旧数据**：旧 `type: "volume"` Workspace 可查看但不可执行（`workspace-unavailable`）；旧容器 Native State 记录仅作为原样 JSON 保留在 `db.json`，普通写回不会移除它们，新库不创建该字段。这些记录不通过 API 暴露，也不参与执行；AgentFabric 不访问它们指向的状态文件，不挂载、不删除，也不迁移。历史 Task / Run 仍可查看，但原容器会话不能在本机 Resume。继续工作请选择受支持的本地 Runtime 和本机工作区，以 Handoff 开新会话。
 * **范围**：移除的是 AgentFabric 自身的容器执行能力，不限制用户在项目或本地 Harness 中自行使用 Docker。
 
@@ -412,7 +412,7 @@ AgentFabric 只有一种执行形态：**Workspace 是本机上的一个目录�
 Workspace 是持久、Runtime-neutral 的一等资源，**就是一个本机目录**（`path` 为绝对路径），不是平台生成的副本。
 
 * **Create / Import**：新建空目录，或导入已有本地目录（`POST /api/workspaces`、`/api/workspaces/import`）。
-* **Defaults**：可选 `runtimeId` / `modelId`，作为新任务的默认运行时与模型；任务可覆盖。
+* **Defaults**：可选 `harness` / `modelId`，作为新任务的默认运行时与模型；任务可覆盖。
 * **Attach**：Run 将目录作为本机 harness 进程的 cwd。
 * **Save**：Run 结束后校验并记录 `lastSavedAt` / `lastSavedRunId`；目录消失时 `status = "missing"`。
 * **Usage**：`GET /api/workspaces/:id/usage` 查看被哪些 Task/Run 引用。
@@ -433,7 +433,7 @@ Runtime / Model           （可选覆盖工作区的默认值）
 
 **Workspace 就是本机上的一个目录**，不是托管副本。
 
-* **唯一一等实体**：`path` 是绝对路径，`name` 是显示名；可选 `runtimeId` / `modelId` 作为新任务的默认值，可选 `board` 保存看板设置。没有 `projectId` / `ownership` / `workingBranch` / `baseCommitSha`。
+* **唯一一等实体**：`path` 是绝对路径，`name` 是显示名；可选 `harness` / `modelId` 作为新任务的默认值，可选 `board` 保存看板设置。没有 `projectId` / `ownership` / `workingBranch` / `baseCommitSha`。
 * **原地执行**：Task 的 `workspaceId` 指向它，agent 进程的 cwd 就是 `path`。平台不复制、不接管、不删除这个目录。
 * **Durable**：Run 结束后，目录与其中未提交的修改保留。
 
@@ -501,7 +501,7 @@ HTTP 映射：授权/策略类为 **403**；并发/状态冲突类（`task-busy`
 ```text
 Workspace
   GET    /api/workspaces                   列表
-  POST   /api/workspaces                   创建（name, type, path, runtimeId?, modelId?）
+  POST   /api/workspaces                   创建（name, type, path, harness?, modelId?）
   POST   /api/workspaces/import            导入已有目录
   GET    /api/workspaces/:id               详情
   PUT    /api/workspaces/:id               更新（含看板设置 board）
@@ -529,7 +529,7 @@ AgentFabric 只保存 Harness 原生 Session 的不透明引用（`RuntimeSessio
 * **Resume**（同 Harness）：`continueTask` 在 Harness、Workspace、有效原生会话引用和本地恢复能力都匹配时，用该 Harness 的原生接口继续会话。不能原生恢复时不会自动降级；在支持的目标上启动新会话需要显式选择 Handoff。
 * **Continue 的默认目标 runtime**：显式指定 > **最近一次 run 的 runtime** > task 创建时的默认 > 第一个启用的 runtime。中途换过 Harness 的 task，不带目标的「继续」落在最近干活的 Harness 上。预览（`continue-options`）与实际决策（`pickTargetRuntime`）保持同一顺序。**只有隐式回退可以降级**（最近一次/创建时的 runtime 已被删除时才落到第一个启用的 runtime）；**显式指定的 runtime 解析不到时明确报错**（`runtime-create-failed`，502），绝不静默换一个 harness 执行——那会让「继续」跑在用户没有选择的 runtime 上。
 * **Resume vs Handoff 预览**：`GET /api/tasks/:id/continue-options` 让用户在执行前明确看到即将发生的是 Resume 还是 Handoff，不生成内容。
-* **Runtime Capability**：adapter 声明 `supportsNativeSession / supportsNativeResume / supportsStreamingEvents / supportsHandoffGeneration / supportsWorkspace / supportsInteractiveExecution`。`GET /api/runtimes/:id/capabilities` 返回生效的能力集合；已下线的执行方式没有可用能力。
+* **Harness 能力**：由适配器声明；原生续跑与交接路径在任务的 continue-options 中可见。
 
 ### Handoff ≠ Summary
 
@@ -766,15 +766,15 @@ af models list | add | remove
 af models add gpt-4o --provider <provider-id> --alias gpt-4o
 
 # Runtime
-af runtimes list | add | enable | disable | remove
-af runtimes add "OpenCode" --kind opencode
-af runtimes add "Pi Agent" --kind pi
+af harnesses
+
+af harnesses pi
 # Workspace / Agent Profile / Secrets
 af workspaces add repo --path /path/to/code
 af workspaces import legacy --path /existing/project    # 导入已有目录
 af workspaces save <ws-id> --run <run-id>
 af workspaces usage <ws-id>
-af agents add "Senior Engineer" --runtime <rt> --model <model> --system-prompt "You are a senior engineer"
+af agents add "Senior Engineer" --harness pi --model <model> --system-prompt "You are a senior engineer"
 af secrets add my-key --value sk-xxx --scope env
 
 # 工作区与任务
@@ -785,13 +785,13 @@ af tasks retry-run <task-id> "继续修剩下的"   # 新 Run，复用同一 Wor
 
 # 提交任务
 af run "分析当前代码库并修复所有 failing tests" --from-repo --follow
-af run "给 README 补充用法" --runtime <rt> --model <model> --workspace <ws> --timeout 600000
+af run "给 README 补充用法" --harness pi --model <model> --workspace <ws> --timeout 600000
 af run "..." --no-wait
 
 # 长期任务 / Handoff / 原生 Session
 af tasks list | show <id> | options <id>
 af tasks continue <task-id> "继续修剩下的两个测试" --mode auto --notes "不要修改现有 API"
-af tasks continue <task-id> "switch harness" --runtime <other-rt>   # 跨 Harness → Handoff
+af tasks continue <task-id> "switch harness" --harness codex   # 跨 Harness → Handoff
 af handoffs list [--task <id>] | show <id> | notes <id> "补充约束"
 af runtime-sessions [--task <id>]
 

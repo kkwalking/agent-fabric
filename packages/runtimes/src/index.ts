@@ -99,3 +99,4 @@ export function buildRegistry(): RuntimeRegistry {
   registry.register(dshAdapter);
   return registry;
 }
+export { listCodexModels } from "./codexAppServer.js";

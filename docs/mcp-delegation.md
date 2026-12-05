@@ -8,14 +8,14 @@
 
 默认关闭，仅允许同一台机器上的 CLI 访问。开启步骤：
 
-1. 在 Fabric 中创建用于派单的 Workspace，并确认选定的 Runtime 能正常执行普通任务。记录各自的 ID（管理员可以查询 `GET /api/workspaces` 和 `GET /api/runtimes`）。Codex / Claude Code 使用各自的本机登录；Pi 沿用其 Runtime 和模型配置。
+1. 在 Fabric 创建允许派单的 Workspace，使用执行主机自身配置的 Codex、Claude Code 或 Pi。管理员可通过 GET /api/harnesses 查询 Harness。
 2. 在使用的 Fabric 数据目录（默认 `~/.fabric`）创建 `mcp-delegation.json`。生成独立的 32 字节随机凭证（`openssl rand -hex 32`），只把该 **64 字符文本**的 SHA-256 写入 `tokenSha256`（可用 `printf %s "$AF_MCP_TOKEN" | openssl dgst -sha256`，不含换行）。凭证仅交给受信的调用方，不用 Fabric 的管理员 Token。
 
    ```json
    {
      "tokenSha256": "<64 位小写十六进制 SHA-256>",
      "workspaceIds": ["<workspace-id>"],
-     "runtimeIds": ["<codex-runtime-id>", "<claude-runtime-id>", "<pi-runtime-id>"]
+     "harnesses": ["codex", "claude-code", "pi"]
    }
    ```
 
@@ -24,7 +24,7 @@
 | 工具 | 用途 |
 | --- | --- |
 | `list_workspaces` | 返回此凭证允许的工作区名称、ID 和可用于派单的 Runtime，不返回宿主机路径。 |
-| `submit_task` | 传入 `workspaceId`、`runtimeId`、`goal` 和唯一 `requestId`，立即返回 Fabric 的 `taskId` / `runId`，后台执行。重试同一提交时复用原 `requestId` 和参数；不同的任务用新 ID。任务记录仍保留时，同键不会重复启动。 |
+| `submit_task` | 传入 `workspaceId`、`harness`、`goal` 和唯一 `requestId`，立即返回 Fabric 的 `taskId` / `runId`，后台执行。重试同一提交时复用原 `requestId` 和参数；不同的任务用新 ID。任务记录仍保留时，同键不会重复启动。 |
 | `get_task` | 按 `runId` 查状态和结果；结束时返回最后一条助手消息（有长度上限）、产物 ID 和可用的错误分类。完整日志在 Fabric 中查看。 |
 | `cancel_task` | 按 `runId` 请求取消；用 `get_task` 确认最终状态，取消不会撤销已经写入工作区的改动。 |
 
@@ -66,3 +66,5 @@ Group findings by priority and include relevant file references.
 工具只返回 `attachmentId` 等元数据。Fabric 管理员可用 REST 管理员凭证从 `GET /api/mcp-attachments/<attachmentId>` 取回原始字节；MCP 凭证不能访问该接口。不会把文件写进工作区、自动传给 Harness 或执行。没有实现 MCP Files 的下载方向。本机协议可用不等于 Claude 生产连接器可用：[Claude 文件传输](https://claude.com/docs/connectors/building/files) 另要求连接器目录、获批域名和合格账号／组织配置。
 
 **安全边界：** 这是受信的本机集成。此凭证可在列出的 Workspace 中启动真实编码 Agent，共享凭证的客户端可查询和取消彼此的派单；工作区许可列表约束可选目录，不是对本机 Runner 的文件系统沙箱。不要反向代理到公网，也不要把含敏感权限的 Runtime 加入许可列表。Fabric 服务须保持运行；连接断开不会取消已接收的任务，服务重启沿用现有的 Run 恢复语义，不承诺自动重放被中断的运行。
+
+旧版的 runtimeIds 改为 harnesses，只保留原本应授权的 Harness，不扩大权限。submit_task 可选 harnessModel（精确模型 ID）；不传则由 Harness 决定。

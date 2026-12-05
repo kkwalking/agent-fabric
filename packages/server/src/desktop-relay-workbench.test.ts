@@ -122,10 +122,14 @@ test("paired desktop workbench creates a session on the host, sends live input a
     await api(`/api/kanban/cards/${card.id}/stop`, {});
     client.ws.terminate();
 
-    const runtimes = await api("/api/runtimes?usableInTask=true");
+    const runtimes = await api("/api/harnesses");
     const pi = runtimes.find((runtime: { kind: string }) => runtime.kind === "pi");
     assert.ok(pi);
-    const { run: headless } = await api("/api/runs", { workspaceId: workspace.id, runtimeId: pi.id, prompt: "Standard remote task" });
+    assert.equal(pi.installed, true);
+    const models = await api("/api/harnesses/pi/models");
+    assert.ok(models.some((option: { value: string }) => option.value === "local/pi-fixture-model"));
+    const { run: headless } = await api("/api/runs", { workspaceId: workspace.id, harness: pi.id, harnessModel: "local/pi-fixture-model", prompt: "Standard remote task" });
+    assert.equal(headless.harnessModel, "local/pi-fixture-model");
     for (let i = 0; ; i++) {
       const result = await api(`/api/runs/${headless.id}`);
       if (result.status === "completed") break;

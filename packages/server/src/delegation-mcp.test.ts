@@ -6,7 +6,7 @@ import type { AddressInfo } from "node:net";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { test } from "node:test";
-import { RuntimeService, Store, WorkspaceService, seedDefaults } from "@agentfabric/core";
+import { hostHarnessCatalog, Store, WorkspaceService } from "@agentfabric/core";
 import { makeFixtures, useBins } from "@agentfabric/core/testkit";
 import { createServer } from "./app.js";
 
@@ -71,14 +71,13 @@ test("delegates real adapter runs through HTTP to Codex, Claude Code and Pi fixt
   let server: Awaited<ReturnType<typeof start>> | undefined;
   try {
     const store = await Store.open(dataDir);
-    await seedDefaults(store);
     const ws = new WorkspaceService(store);
     const visibleDir = join(fx.dir, "visible");
     const hiddenDir = join(fx.dir, "hidden");
     mkdirSync(visibleDir); mkdirSync(hiddenDir);
     const workspace = await ws.create({ type: "local", name: "Visible", path: visibleDir });
     const hidden = await ws.create({ type: "local", name: "Private", path: hiddenDir });
-    const runtimes = new RuntimeService(store).list();
+    const runtimes = hostHarnessCatalog().list();
     const options = runtimes.filter((r) => ["codex", "claude-code", "pi"].includes(r.kind));
     assert.equal(options.length, 3);
 
@@ -86,7 +85,7 @@ test("delegates real adapter runs through HTTP to Codex, Claude Code and Pi fixt
     assert.equal((await rpc(server.base, "tools/list")).status, 404);
     await server.close(); server = undefined;
     writeFileSync(join(dataDir, "mcp-delegation.json"), JSON.stringify({
-      tokenSha256: sha256(token), workspaceIds: [workspace.id], runtimeIds: runtimes.map((r) => r.id),
+      tokenSha256: sha256(token), workspaceIds: [workspace.id], harnesses: options.map((r) => r.id),
     }), { mode: 0o600 });
     server = await start(dataDir);
     assert.equal((await rpc(server.base, "tools/list", {}, { authorization: `Bearer ${server.admin}` })).status, 401);
@@ -125,11 +124,11 @@ test("delegates real adapter runs through HTTP to Codex, Claude Code and Pi fixt
     };
     const inventory = await call("list_workspaces");
     assert.deepEqual(inventory.workspaces, [{ id: workspace.id, name: "Visible" }]);
-    assert.deepEqual(inventory.runtimes.map((r: { kind: string }) => r.kind).sort(), ["claude-code", "codex", "pi"]);
-    const baseArgs = { workspaceId: workspace.id, runtimeId: options[0].id, requestId: "test", goal: "Summarize a fixture." };
+    assert.deepEqual(inventory.harnesses.map((r: { kind: string }) => r.kind).sort(), ["claude-code", "codex", "pi"]);
+    const baseArgs = { workspaceId: workspace.id, harness: options[0].id, requestId: "test", goal: "Summarize a fixture." };
     assert.equal((await call("submit_task", { ...baseArgs, workspaceId: hidden.id })).code, "workspace-not-allowed");
     assert.equal((await call("submit_task", { ...baseArgs, cwd: "/tmp" })).code, "invalid-arguments");
-    assert.equal((await call("submit_task", { ...baseArgs, runtimeId: runtimes.find((r) => r.kind === "opencode")!.id })).code, "runtime-not-allowed");
+    assert.equal((await call("submit_task", { ...baseArgs, harness: runtimes.find((r) => r.kind === "opencode")!.id })).code, "runtime-not-allowed");
     assert.equal((await call("get_task", { runId: "missing" })).code, "run-not-found");
 
     const settled = async (runId: string) => {
@@ -147,23 +146,24 @@ test("delegates real adapter runs through HTTP to Codex, Claude Code and Pi fixt
     };
     const accepted = [];
     for (const runtime of options) {
-      const args = { ...baseArgs, requestId: runtime.kind, runtimeId: runtime.id };
+      const args = { ...baseArgs, requestId: runtime.kind, harness: runtime.id, ...(runtime.kind === "pi" ? { harnessModel: "local/pi-fixture-model" } : {}) };
       const [first, retry] = await Promise.all([call("submit_task", args, true), call("submit_task", args)]);
       assert.ok(first.runId, JSON.stringify(first));
       assert.equal(first.runId, retry.runId);
       assert.equal((await call("submit_task", { ...args, goal: "Different" })).code, "request-id-conflict");
+      if (runtime.kind === "pi") assert.equal((await call("submit_task", { ...args, harnessModel: "other/model" })).code, "request-id-conflict");
       const done = await settled(first.runId);
       assert.equal(done.status, "completed", JSON.stringify(await adminGet(`/api/runs/${first.runId}`)));
       assert.match(done.answer, runtime.kind === "pi" ? /^pi fresh session/ : /^(codex|claude) ok:/);
       const runs = await adminGet(`/api/tasks/${first.taskId}/runs`);
       assert.equal(runs.length, 1);
       assert.equal(runs[0].continuity, "new");
-      assert.equal(runs[0].runtimeId, runtime.id);
+      assert.equal(runs[0].harness, runtime.id);
       accepted.push({ args, runId: first.runId });
     }
 
     const pi = options.find((r) => r.kind === "pi")!;
-    const pending = await call("submit_task", { ...baseArgs, requestId: "cancel-me", runtimeId: pi.id });
+    const pending = await call("submit_task", { ...baseArgs, requestId: "cancel-me", harness: pi.id });
     assert.ok(pending.runId);
     assert.equal((await call("cancel_task", { runId: pending.runId })).cancellationRequested, true);
     assert.equal((await settled(pending.runId)).status, "cancelled");
@@ -194,19 +194,18 @@ async function delegationFixture(options: Record<string, unknown> = {}) {
   const wsDir = join(fx.dir, "workspaces");
   mkdirSync(wsDir);
   const store = await Store.open(dataDir);
-  await seedDefaults(store);
   const service = new WorkspaceService(store);
   const workspace = await service.create({ type: "local", name: "Visible", path: wsDir });
   const privateDir = join(fx.dir, "private"); mkdirSync(privateDir);
   const hidden = await service.create({ type: "local", name: "Private", path: privateDir });
-  const runtime = new RuntimeService(store).list().find((r) => r.kind === "pi")!;
+  const runtime = hostHarnessCatalog().list().find((r) => r.kind === "pi")!;
   const writeConfig = (overrides: Record<string, unknown> = {}) => writeFileSync(join(dataDir, "mcp-delegation.json"), JSON.stringify({
-    tokenSha256: sha256(token), workspaceIds: [workspace.id], runtimeIds: [runtime.id], ...options, ...overrides,
+    tokenSha256: sha256(token), workspaceIds: [workspace.id], harnesses: [runtime.id], ...options, ...overrides,
   }), { mode: 0o600 });
   writeConfig();
   return {
     workspace, hidden, runtime, fx, dataDir, writeConfig,
-    args: { workspaceId: workspace.id, runtimeId: runtime.id, requestId: "request-1", goal: "Summarize the temporary fixture." },
+    args: { workspaceId: workspace.id, harness: runtime.id, requestId: "request-1", goal: "Summarize the temporary fixture." },
     clean() { restore(); rmSync(fx.dir, { recursive: true, force: true }); },
   };
 }

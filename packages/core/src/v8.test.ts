@@ -1020,12 +1020,12 @@ test("T20 — an explicit handoff still carries the task into the next harness",
   try {
     const oc = h.store.list<{ id: string; kind: string }>("runtimes").find((r) => r.kind === "opencode")!;
     const pi = h.store.list<{ id: string; kind: string }>("runtimes").find((r) => r.kind === "pi")!;
-    const first = await h.runService.submit({ prompt: "fix the flaky tests", runtimeId: oc.id });
+    const first = await h.runService.submit({ prompt: "fix the flaky tests", harness: oc.id });
     await waitForRun(h.runService, first.run.id);
 
     const cont = await h.runService.continueTask(first.task.id, {
       prompt: "继续修剩下的",
-      runtimeId: pi.id,
+      harness: pi.id,
       mode: "handoff",
     });
     assert.equal(cont.continuity, "handoff");
@@ -1066,11 +1066,11 @@ test("T20b — a handoff generated over a long covered range uses the model for 
       parameters: { ...(model.parameters ?? {}), contextWindow: 2_000 },
     });
 
-    const first = await h.runService.submit({ prompt: "step one of the task", runtimeId: oc.id });
+    const first = await h.runService.submit({ prompt: "step one of the task", harness: oc.id });
     await waitForRun(h.runService, first.run.id);
     const cont = await h.runService.continueTask(first.task.id, {
       prompt: "next step",
-      runtimeId: oc.id,
+      harness: oc.id,
       mode: "handoff",
     });
     const bundle = cont.handoff!.content.contextBundle!;
@@ -1097,11 +1097,11 @@ test("a failed checkpoint generation still fails loudly instead of degrading sil
     await h.store.update("models", model.id, {
       parameters: { ...(model.parameters ?? {}), contextWindow: 2_000 },
     });
-    const first = await h.runService.submit({ prompt: "step one", runtimeId: oc.id });
+    const first = await h.runService.submit({ prompt: "step one", harness: oc.id });
     await waitForRun(h.runService, first.run.id);
 
     await assert.rejects(
-      () => h.runService.continueTask(first.task.id, { prompt: "next", runtimeId: oc.id, mode: "handoff" }),
+      () => h.runService.continueTask(first.task.id, { prompt: "next", harness: oc.id, mode: "handoff" }),
       (err: any) => err?.code === "handoff-unavailable" && /invalid api key/.test(err.message)
     );
     assert.equal(h.store.list("handoffs").length, 0);

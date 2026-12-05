@@ -6,7 +6,7 @@ import type { AddressInfo } from "node:net";
 import { join } from "node:path";
 import { test } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
-import { RuntimeService, Store, TaskService, WorkspaceService, seedDefaults } from "@agentfabric/core";
+import { hostHarnessCatalog, Store, TaskService, WorkspaceService } from "@agentfabric/core";
 import { makeFixtures, useBins } from "@agentfabric/core/testkit";
 import { WebSocket } from "ws";
 import { createServer } from "./app.js";
@@ -37,7 +37,7 @@ test("outbound relay verifies pairing, scoping, event cursors, reconnect, native
   const origin = `http://127.0.0.1:${port}`;
   const config = {
     relayUrl: `ws://127.0.0.1:${port}/host`, relayKey, pairingSha256: digest(invite),
-    pairingExpiresAt: new Date(Date.now() + 60_000).toISOString(), workspaceIds: [] as string[], runtimeIds: [] as string[],
+    pairingExpiresAt: new Date(Date.now() + 60_000).toISOString(), workspaceIds: [] as string[], harnesses: [] as string[],
   };
   const relay = createRemoteRelay({ publicOrigin: origin, hostKeySha256: digest(relayKey) });
   let dropNextReply = false;
@@ -51,20 +51,19 @@ test("outbound relay verifies pairing, scoping, event cursors, reconnect, native
   let host: Awaited<ReturnType<typeof createServer>> | undefined;
   try {
     const store = await Store.open(dataDir);
-    await seedDefaults(store);
     await mkdir(join(fx.dir, "shared"));
     await mkdir(join(fx.dir, "private"));
     const service = new WorkspaceService(store);
     const shared = await service.create({ type: "local", name: "Shared", path: join(fx.dir, "shared") });
     const secret = await service.create({ type: "local", name: "Private", path: join(fx.dir, "private") });
-    const runtimes = new RuntimeService(store).list().filter(r => ["codex", "claude-code", "pi"].includes(r.kind));
+    const runtimes = hostHarnessCatalog().list().filter(r => ["codex", "claude-code", "pi"].includes(r.kind));
     assert.equal(runtimes.length, 3);
     const pi = runtimes.find(r => r.kind === "pi")!;
     const tasks = new TaskService(store);
-    const seeded = await tasks.create({ workspaceId: secret.id, runtimeId: pi.id, prompt: "Private prompt" });
+    const seeded = await tasks.create({ workspaceId: secret.id, harness: pi.id, prompt: "Private prompt" });
     const updateConfig = () => writeFile(configFile, JSON.stringify(config), { mode: 0o600 });
     config.workspaceIds = [shared.id];
-    config.runtimeIds = runtimes.map(r => r.id);
+    config.harnesses = runtimes.map(r => r.id);
     await updateConfig();
     const rpc = async (op: string, args: Record<string, unknown> = {}, deviceKey = device, requestOrigin = origin) => {
       const response = await fetch(origin + "/rpc", { method: "POST", headers: { origin: requestOrigin, "content-type": "application/json" },
@@ -96,14 +95,14 @@ test("outbound relay verifies pairing, scoping, event cursors, reconnect, native
     assert.equal((await rpc("catalog", {}, wrongDevice)).code, "device-denied");
     const inventory = (await rpc("catalog")).data;
     assert.deepEqual(inventory.workspaces, [{ id: shared.id, name: shared.name }]);
-    assert.equal(inventory.runtimes.length, 3);
+    assert.equal(inventory.harnesses.length, 3);
     assert.doesNotMatch(JSON.stringify(inventory), /Private|path|secret/);
     assert.equal((await rpc("task", { taskId: seeded.id })).code, "not-found");
-    const start = { workspaceId: shared.id, runtimeId: pi.id, prompt: "Summarize a harmless fixture.", requestId: "start-pi" };
+    const start = { workspaceId: shared.id, harness: pi.id, prompt: "Summarize a harmless fixture.", requestId: "start-pi" };
     assert.equal((await rpc("start", { ...start, workspaceId: secret.id })).code, "scope-denied");
     assert.equal((await rpc("start", { ...start, cwd: fx.dir })).code, "bad-request");
     for (const runtime of runtimes) {
-      const args = { ...start, runtimeId: runtime.id, requestId: `start-${runtime.kind}` };
+      const args = { ...start, harness: runtime.id, requestId: `start-${runtime.kind}`, ...(runtime.kind === "pi" ? { harnessModel: "local/pi-fixture-model" } : {}) };
       if (runtime.kind === "pi") {
         dropNextReply = true;
         await assert.rejects(rpc("start", args), /fetch failed/);
@@ -137,7 +136,8 @@ test("outbound relay verifies pairing, scoping, event cursors, reconnect, native
 
     host.shutdown(); host = await createServer({ dataDir });
     await waitFor(() => rpc("catalog"), r => r.ok);
-    const result = await rpc("start", start);
+    assert.equal((await rpc("start", start)).code, "request-conflict");
+    const result = await rpc("start", { ...start, harnessModel: "local/pi-fixture-model" });
     assert.equal(result.ok, true, JSON.stringify(result));
     assert.equal((await rpc("task", { taskId: result.data.taskId })).data.runs.length, 2);
     const disk = await readFile(join(dataDir, "remote-access", `device-${config.pairingSha256}.json`), "utf8");

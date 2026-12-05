@@ -409,7 +409,7 @@ test("T7 — a declared 1M native harness target receives the 150K budget", asyn
     // The operator declares the harness's real window (capability metadata).
     await h.runtimes.update(codex.id, { contextWindow: 1_000_000 });
 
-    const first = await h.runService.submit({ prompt: "step one", runtimeId: oc.id });
+    const first = await h.runService.submit({ prompt: "step one", harness: oc.id });
     await waitForRun(h.runService, first.run.id);
     const handoff = await h.runService.generateHandoff(first.task.id, codex.id);
     const bundle = handoff.content.contextBundle!;

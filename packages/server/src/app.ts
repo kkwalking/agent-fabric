@@ -1,3 +1,5 @@
+import { isHostHarness } from "@agentfabric/core";
+import { hostHarnesses, hostModels, installed } from "./hostHarnesses.js";
 import express, { type Express, type NextFunction, type Request, type RequestHandler, type Response } from "express";
 import cors from "cors";
 import { execFile } from "node:child_process";
@@ -13,7 +15,6 @@ import {
   ExecutionSupervisor,
   ProviderService,
   ModelService,
-  RuntimeService,
   WorkspaceService,
   SecretService,
   ProfileService,
@@ -22,7 +23,6 @@ import {
   UsageService,
   HandoffService,
   RuntimeSessionService,
-  seedDefaults,
   effectiveCapabilities,
   isRetiredRuntime,
   renderHandoffBody,
@@ -192,6 +192,9 @@ function assertNoDockerConfig(config: AppConfig): void {
 }
 
 function assertNoContainerRunOptions(body: object | undefined): void {
+  if (body && ["runtimeId", "targetRuntimeId", "modelId"].some((key) => Object.hasOwn(body, key))) {
+    throw new DomainError("config-invalid", "Use harness and harnessModel instead of Runtime or Fabric model IDs.");
+  }
   if (body && ["lifecycle", "extraMounts", "writableMounts"].some((key) => Object.hasOwn(body, key))) {
     throw new DomainError("config-invalid", "Container lifecycle and mount options are no longer supported");
   }
@@ -396,7 +399,17 @@ export async function createServer(options: ServerOptions): Promise<ServerHandle
   }
 
   const store = await Store.open(options.dataDir);
-  await seedDefaults(store);
+  if (!existsSync(store.file)) {
+    // Model-service profiles are used by Fabric's own Handoff summarizer,
+    // not as configuration for the Agent processes on this host.
+    const provider = await new ProviderService(store).create({
+      name: "OpenAI", type: "openai-completions", baseUrl: "https://api.openai.com/v1",
+    });
+    const models = new ModelService(store);
+    for (const name of ["gpt-4o", "gpt-4o-mini"]) {
+      await models.create({ providerId: provider.id, name, alias: name, capabilities: ["chat", "vision"] });
+    }
+  }
 
   /* ---------------- where the harness CLIs are ---------------- */
 
@@ -509,7 +522,7 @@ export async function createServer(options: ServerOptions): Promise<ServerHandle
     recordSettingsChange("ui", changedConfigKeys(before, store.config()), appliedConfig.at);
   };
   await syncProvidersFromConfig(store.config());
-  const runtimes = new RuntimeService(store);
+  const harnesses = hostHarnesses;
   const workspaces = new WorkspaceService(store);
   const secrets = new SecretService(store);
   const profiles = new ProfileService(store);
@@ -523,7 +536,7 @@ export async function createServer(options: ServerOptions): Promise<ServerHandle
     "claude-code": claudeCodeThreadSource,
     pi: piThreadSource,
     dsh: dshThreadSource,
-  });
+  }, harnesses);
   // The board launches local CLIs in PTYs. Its records are not separate (a
   // board workspace is a Workspace, a started card is a Task with Runs), so it
   // writes through the same services.
@@ -531,7 +544,7 @@ export async function createServer(options: ServerOptions): Promise<ServerHandle
     tasks,
     runs,
     workspaces,
-    runtimes,
+    runtimes: harnesses,
     runtimeSessions,
   });
   const kanbanRuntime = new KanbanSessionRuntime(kanban, {
@@ -575,7 +588,7 @@ export async function createServer(options: ServerOptions): Promise<ServerHandle
   purgeTimer.unref();
 
   const app = express();
-  const mcpFiles = registerDelegationMcp(app, delegation, { tasks, runs, runtimes, workspaces }, store, delegationSkills);
+  const mcpFiles = registerDelegationMcp(app, delegation, { tasks, runs, runtimes: harnesses, workspaces }, store, delegationSkills);
   app.use(cors(corsOptions));
   app.use(express.json({ limit: "10mb" }));
 
@@ -654,7 +667,7 @@ export async function createServer(options: ServerOptions): Promise<ServerHandle
       counts: {
         providers: providers.list().length,
         models: models.list().length,
-        runtimes: runtimes.list().length,
+        harnesses: harnesses.list().length,
         workspaces: workspaces.list().length,
         tasks: tasks.list({ deleted: false }).length,
         deletedTasks: tasks.list({ deleted: true }).length,
@@ -787,73 +800,21 @@ export async function createServer(options: ServerOptions): Promise<ServerHandle
     })
   );
 
-  /* ---------------- runtimes ---------------- */
-
-  // `?usableInTask=true` serves the task composers' runtime list: enabled
-  // runtimes the product allows to execute a task. The list is the server's
-  // decision — the client renders it, it does not re-derive it; submit and
-  // continue enforce the same rule server-side.
-  app.get("/api/runtimes", (req, res) => {
-    if (req.query.usableInTask === "true") {
-      return ok(res, runtimes.enabled().filter((r) => r.usableInTask));
-    }
-    ok(res, runtimes.list());
-  });
-  app.post("/api/runtimes", async (req, res) => {
-    try {
-      ok(res, await runtimes.create(req.body), 201);
-    } catch (e) {
-      failDomain(res, e);
-    }
-  });
-  app.get("/api/runtimes/:id", (req, res) => {
-    const r = runtimes.get(req.params.id);
-    r ? ok(res, r) : fail(res, new Error("Runtime not found"), 404);
-  });
-  app.put(
-    "/api/runtimes/:id",
-    ah(async (req, res) => {
-      const r = await runtimes.update(req.params.id, req.body);
-      r ? ok(res, r) : fail(res, new Error("Runtime not found"), 404);
-    })
-  );
-  app.post(
-    "/api/runtimes/:id/enable",
-    ah(async (req, res) => {
-      const r = await runtimes.setEnabled(req.params.id, true);
-      r ? ok(res, r) : fail(res, new Error("Runtime not found"), 404);
-    })
-  );
-  app.post(
-    "/api/runtimes/:id/disable",
-    ah(async (req, res) => {
-      const r = await runtimes.setEnabled(req.params.id, false);
-      r ? ok(res, r) : fail(res, new Error("Runtime not found"), 404);
-    })
-  );
-  app.delete(
-    "/api/runtimes/:id",
-    ah(async (req, res) => {
-      const removed = await runtimes.remove(req.params.id);
-      removed ? ok(res, { ok: true }) : fail(res, new Error("Runtime not found"), 404);
-    })
-  );
-
-  // Effective harness capabilities (spec v1 §17): adapter declarations
-  // overridden by the runtime record.
-  app.get("/api/runtimes/:id/capabilities", (req, res) => {
-    const r = runtimes.get(req.params.id);
-    if (!r) return fail(res, new Error("Runtime not found"), 404);
-    ok(res, effectiveCapabilities(registry.get(r.kind), r));
-  });
-
-  // Provider compatibility (v4 §4): which parts of an AgentFabric
-  // Provider configuration this harness can genuinely honor.
-  app.get("/api/runtimes/:id/provider-compatibility", (req, res) => {
-    const r = runtimes.get(req.params.id);
-    if (!r) return fail(res, new Error("Runtime not found"), 404);
-    const adapter = isRetiredRuntime(r) ? undefined : registry.get(r.kind);
-    ok(res, adapter?.providerCompatibility ?? null);
+  /* ---------------- execution-host Harnesses ---------------- */
+  app.get("/api/harnesses", ah(async (_req, res) => {
+    const rows = await Promise.all(harnesses.list().map(async ({ id, name, kind }) => ({
+      id, name, kind, installed: isHostHarness(kind) && await installed(kind),
+    })));
+    ok(res, rows);
+  }));
+  app.get("/api/harnesses/:kind/models", ah(async (req, res) => {
+    const kind = req.params.kind;
+    if (!isHostHarness(kind)) return fail(res, new Error("Unknown Harness"), 404);
+    try { ok(res, await hostModels(kind)); }
+    catch { res.status(503).json({ code: "model-catalog-unavailable", error: "The host Harness model catalog is unavailable." }); }
+  }));
+  app.all(/^\/api\/runtimes(?:\/|$)/, (_req, res) => {
+    res.status(410).json({ code: "runtime-removed", error: "Runtime records have been retired. Use GET /api/harnesses." });
   });
 
   /* ---------------- local harness threads (v6 §2/§6/§7/§8) ---------------- */
@@ -909,7 +870,7 @@ export async function createServer(options: ServerOptions): Promise<ServerHandle
         createWorkspaceName: typeof body.createWorkspaceName === "string" ? body.createWorkspaceName : undefined,
         title: typeof body.title === "string" ? body.title : undefined,
         prompt: typeof body.prompt === "string" ? body.prompt : undefined,
-        targetRuntimeId: typeof body.targetRuntimeId === "string" ? body.targetRuntimeId : undefined,
+        targetHarness: typeof body.targetHarness === "string" ? body.targetHarness : undefined,
         userNotes: typeof body.userNotes === "string" ? body.userNotes : undefined,
       });
       ok(res, result, 201);
@@ -1138,7 +1099,7 @@ export async function createServer(options: ServerOptions): Promise<ServerHandle
   app.post("/api/tasks/:id/retry-run", async (req, res) => {
     if (!tasks.getLive(req.params.id)) return fail(res, new Error("Task not found"), 404);
     try {
-      const body = (req.body ?? {}) as { instruction?: string; runtimeId?: string; modelId?: string };
+      const body = (req.body ?? {}) as { instruction?: string; harness?: string; modelId?: string };
       assertNoContainerRunOptions(body);
       ok(res, await supervisor.retryRun(req.params.id, body), 201);
     } catch (e) {
@@ -1194,8 +1155,8 @@ export async function createServer(options: ServerOptions): Promise<ServerHandle
   app.get("/api/tasks/:id/continue-options", (req, res) => {
     if (!tasks.getLive(req.params.id)) return fail(res, new Error("Task not found"), 404);
     try {
-      const runtimeId = typeof req.query.runtimeId === "string" ? req.query.runtimeId : undefined;
-      ok(res, runs.continueOptions(req.params.id, runtimeId));
+      const harness = typeof req.query.harness === "string" ? req.query.harness : undefined;
+      ok(res, runs.continueOptions(req.params.id, harness));
     } catch (e) {
       if (isDomainError(e)) return failDomain(res, e);
       fail(res, e, 404);
@@ -1223,8 +1184,8 @@ export async function createServer(options: ServerOptions): Promise<ServerHandle
   app.post("/api/tasks/:id/handoff", async (req, res) => {
     if (!tasks.getLive(req.params.id)) return fail(res, new Error("Task not found"), 404);
     try {
-      const body = (req.body ?? {}) as { runtimeId?: string };
-      ok(res, await runs.generateHandoff(req.params.id, body.runtimeId, { signal: requestAbort(res) }), 201);
+      const body = (req.body ?? {}) as { harness?: string };
+      ok(res, await runs.generateHandoff(req.params.id, body.harness, { signal: requestAbort(res) }), 201);
     } catch (e) {
       failContinue(res, e);
     }
@@ -1399,8 +1360,8 @@ export async function createServer(options: ServerOptions): Promise<ServerHandle
   app.get("/api/runtime-sessions", (req, res) => {
     const taskId = typeof req.query.taskId === "string" ? req.query.taskId : undefined;
     const runtimeKind = typeof req.query.runtimeKind === "string" ? req.query.runtimeKind : undefined;
-    const runtimeId = typeof req.query.runtimeId === "string" ? req.query.runtimeId : undefined;
-    ok(res, runtimeSessions.list({ taskId, runtimeKind, runtimeId }));
+    const harness = typeof req.query.harness === "string" ? req.query.harness : undefined;
+    ok(res, runtimeSessions.list({ taskId, runtimeKind, harness }));
   });
   app.get("/api/runtime-sessions/:id", (req, res) => {
     const s = runtimeSessions.get(req.params.id);
@@ -1885,7 +1846,7 @@ export async function createServer(options: ServerOptions): Promise<ServerHandle
   const inFlightTaskIds = () => tasks.list({ deleted: false }).filter((t) => supervisor.isRunning(t.id)).map((t) => t.id);
   const inFlightRunIds = () => runs.list().filter((r) => runs.isExecuting(r.id)).map((r) => r.id);
 
-  const remote = await makeRemoteGateway(options.dataDir, { tasks, runs, runtimes, workspaces });
+  const remote = await makeRemoteGateway(options.dataDir, { tasks, runs, runtimes: harnesses, workspaces });
   const closeRemote = remote?.connect();
   let stopDesktop: (() => void) | undefined;
   let stopped = false;

@@ -1,3 +1,4 @@
+import { useHostHarnesses } from "../components/HostHarnessPicker";
 import { useState } from "react";
 import { get, post, fmtRelative } from "../api";
 import { ErrorBox, Modal, useAsync } from "../components";
@@ -50,7 +51,7 @@ export function SessionsView() {
   const [workspaceChoice, setWorkspaceChoice] = useState("");
   /** 递增触发当前 tab 的 threads / auth 重新读取。 */
   const [reloadSeq, setReloadSeq] = useState(0);
-  const runtimes = useAsync<Runtime[]>(() => get("/api/runtimes"), []);
+  const runtimes = useHostHarnesses();
   const workspaces = useAsync<any[]>(() => get("/api/workspaces"), []);
 
   const runtimeList = runtimes.data ?? [];
@@ -61,7 +62,7 @@ export function SessionsView() {
   const workspaceId = workspaceList.some((w: any) => w.id === workspaceChoice) ? workspaceChoice : "";
 
   const active = HARNESS_THREAD_SOURCES.find((s) => s.kind === kind) ?? HARNESS_THREAD_SOURCES[0];
-  const enabledFor = (k: string) => runtimeList.some((r) => r.kind === k && r.enabled && !isRetiredRuntime(r));
+  const enabledFor = (k: string) => runtimeList.some((r) => r.kind === k && r.installed);
   const labels = workspaceLabels(workspaceList, t("sessions.filter.workspaceFallback"));
 
   return (

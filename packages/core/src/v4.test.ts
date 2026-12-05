@@ -114,7 +114,7 @@ test("v4 §26: Provider → Model → Run — key, base URL and headers reach th
 
     const { run } = await h.runService.submit({
       prompt: "Reply with exactly: OK",
-      runtimeId: runtime.id,
+      harness: runtime.id,
       modelId: model.id,
       workspaceId: ws.id,
     });
@@ -196,7 +196,7 @@ test("v4 §27: custom OpenAI-compatible provider reaches host OpenCode", async (
 
     const { run } = await h.runService.submit({
       prompt: "Reply with exactly: OK",
-      runtimeId: runtime.id,
+      harness: runtime.id,
       modelId: model.id,
       workspaceId: ws.id,
     });
@@ -246,7 +246,7 @@ test("v4 §5: a disabled provider blocks new runs with a clear error", async () 
       () =>
         h.runService.submit({
           prompt: "should not start",
-          runtimeId: runtime.id,
+          harness: runtime.id,
           modelId: model.id,
           workspaceId: ws.id,
         }),
@@ -258,7 +258,7 @@ test("v4 §5: a disabled provider blocks new runs with a clear error", async () 
     await providers.setEnabled(provider.id, true);
     const { run } = await h.runService.submit({
       prompt: "now it works",
-      runtimeId: runtime.id,
+      harness: runtime.id,
       modelId: model.id,
       workspaceId: ws.id,
     });
@@ -281,7 +281,7 @@ test("v4 §28: agent profile — system instructions, tools, env and secrets ent
     const profile = await profiles.create({
       name: "Senior Engineer",
       description: "v4 e2e profile",
-      runtimeId: runtime.id,
+      harness: runtime.id,
       modelId: model.id,
       systemInstructions: "You are a senior engineer; always cite file paths.",
       tools: ["read", "edit"],
@@ -299,7 +299,7 @@ test("v4 §28: agent profile — system instructions, tools, env and secrets ent
 
     assert.equal(run.profileId, profile.id);
     assert.equal(run.systemInstructions, "You are a senior engineer; always cite file paths.");
-    assert.equal(task.runtimeId, runtime.id, "profile preset the runtime");
+    assert.equal(task.harness, runtime.id, "profile preset the runtime");
     assert.equal(task.modelId, model.id, "profile preset the model");
 
     const dump = readDumps(dumpPath).at(-1)!;
@@ -349,7 +349,7 @@ test("v4 §28/§15/§16: agent profile drives the opencode config (agent, permis
     const profiles = new ProfileService(h.store);
     const profile = await profiles.create({
       name: "Reviewer",
-      runtimeId: runtime.id,
+      harness: runtime.id,
       modelId: model.id,
       systemInstructions: "You are a meticulous code reviewer.",
       tools: ["read", "grep"],
@@ -418,7 +418,7 @@ test("v4 §15/§16: headless opencode permission mapping follows the resolved sh
     // (built-in default "ask"), and a headless run auto-rejects asks.
     const first = await h.runService.submit({
       prompt: "Explore the workspace.",
-      runtimeId: runtime.id,
+      harness: runtime.id,
       modelId: model.id,
       workspaceId: ws.id,
     });
@@ -427,7 +427,7 @@ test("v4 §15/§16: headless opencode permission mapping follows the resolved sh
     // shell=ask is translated faithfully (and warned about).
     const second = await h.runService.submit({
       prompt: "Explore again.",
-      runtimeId: runtime.id,
+      harness: runtime.id,
       modelId: model.id,
       workspaceId: ws.id,
       policy: { shell: "ask" },
@@ -485,7 +485,7 @@ test("v4 §7: the opencode model variant rides the -m selector (v2 removed --var
     const profiles = new ProfileService(h.store);
     const profile = await profiles.create({
       name: "VariantProfile",
-      runtimeId: runtime.id,
+      harness: runtime.id,
       modelId: model.id,
       systemInstructions: "Be brief.",
     });
@@ -546,7 +546,7 @@ test("v4 §16: the v2 tool vocabulary has no alias collisions in the generated c
 
     const { run } = await h.runService.submit({
       prompt: "Edit a file.",
-      runtimeId: runtime.id,
+      harness: runtime.id,
       modelId: model.id,
       workspaceId: ws.id,
       policy: { toolPermissions: ["read", "edit"] },
@@ -584,7 +584,7 @@ test("a continuation shell policy override reaches the host harness", async () =
     // The task initially allows the shell tool.
     const { task, run } = await h.runService.submit({
       prompt: "Remember CODEX-8. Reply OK.",
-      runtimeId: runtime.id,
+      harness: runtime.id,
       modelId: model.id,
       workspaceId: ws.id,
       policy: { shell: "allow", toolPermissions: ["read", "bash"] },
@@ -621,7 +621,7 @@ test("v4 §28/§34: the provider key and task secrets never reach the run's even
 
     const { run } = await h.runService.submit({
       prompt: "Reply OK.",
-      runtimeId: runtime.id,
+      harness: runtime.id,
       modelId: model.id,
       workspaceId: ws.id,
       secretIds: [secret.id],
@@ -654,7 +654,7 @@ test("cancelling a run stops the host harness", async () => {
 
     const { run } = await h.runService.submit({
       prompt: "Remember VEGA-9. Reply OK.",
-      runtimeId: runtime.id,
+      harness: runtime.id,
       modelId: model.id,
       workspaceId: ws.id,
       timeoutMs: 60_000,
@@ -689,7 +689,7 @@ test("a run timeout stops the host harness", async () => {
 
     const { run } = await h.runService.submit({
       prompt: "Remember LYRA-3. Reply OK.",
-      runtimeId: runtime.id,
+      harness: runtime.id,
       modelId: model.id,
       workspaceId: ws.id,
       timeoutMs: 1_500,
@@ -717,7 +717,7 @@ test("v4 §7: supported model parameters reach the pi harness", async () => {
 
     const { run } = await h.runService.submit({
       prompt: "Reply OK",
-      runtimeId: runtime.id,
+      harness: runtime.id,
       modelId: model.id,
       workspaceId: ws.id,
     });

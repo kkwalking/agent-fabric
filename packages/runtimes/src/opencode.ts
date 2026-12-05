@@ -365,7 +365,8 @@ function buildArgs(ctx: RuntimeContext, useAgentfabricAgent: boolean): string[] 
   const args = ["run", "--standalone", "--format", "json"];
   const variant = resolveVariant(ctx);
   const selector = variant ? `#${variant}` : "";
-  if (ctx.provider && ctx.model) {
+  if (ctx.run.harnessModel) args.push("-m", ctx.run.harnessModel);
+  else if (ctx.provider && ctx.model) {
     args.push("-m", `${providerSlug(ctx.provider)}/${ctx.model.name}${selector}`);
   } else if (ctx.model) {
     args.push("-m", `${ctx.model.name}${selector}`);

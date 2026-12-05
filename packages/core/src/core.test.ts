@@ -1,3 +1,4 @@
+import { RuntimeService, seedDefaults } from "./runtimeFixtures.js";
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
@@ -8,7 +9,7 @@ import { Store, newId } from "./store.js";
 import { EventBus } from "./eventbus.js";
 import { RuntimeRegistry } from "./runtime.js";
 import { RunService } from "./orchestrator.js";
-import { ProviderService, ModelService, RuntimeService, TaskService, WorkspaceService, SecretService, seedDefaults } from "./services.js";
+import { ProviderService, ModelService, TaskService, WorkspaceService, SecretService} from "./services.js";
 import type { Runtime } from "./types.js";
 import { mockAdapter } from "../../runtimes/src/mock.js";
 import { addUsage, estimateCost } from "./cost.js";
@@ -132,12 +133,12 @@ test("usableInTask is enforced at the execution entry points, not just filtered 
   registry.register(mockAdapter);
   const runtimes = new RuntimeService(store);
   const tasks = new TaskService(store);
-  const runService = new RunService(store, bus, registry);
+  const runService = new RunService(store, bus, registry, undefined, {}, new RuntimeService(store));
   const unusable = await runtimes.create({ name: "mock-off", kind: "mock", usableInTask: false });
 
   // Submit refuses an unusable runtime with a machine-readable code.
   try {
-    await runService.submit({ prompt: "hello", runtimeId: unusable.id });
+    await runService.submit({ prompt: "hello", harness: unusable.id });
     assert.fail("submit must refuse an unusable runtime");
   } catch (e) {
     assert.equal((e as { code?: string }).code, "runtime-not-usable");
@@ -146,11 +147,11 @@ test("usableInTask is enforced at the execution entry points, not just filtered 
 
   // Continue refuses it as the continuation target, too.
   const usable = await runtimes.create({ name: "mock-on", kind: "mock", usableInTask: true });
-  const { run } = await runService.submit({ prompt: "first", runtimeId: usable.id });
+  const { run } = await runService.submit({ prompt: "first", harness: usable.id });
   await waitForRun(runService, run.id, ["pending", "starting", "running"]);
   const task = tasks.get(run.taskId)!;
   try {
-    await runService.continueTask(task.id, { prompt: "next", runtimeId: unusable.id });
+    await runService.continueTask(task.id, { prompt: "next", harness: unusable.id });
     assert.fail("continue must refuse an unusable runtime");
   } catch (e) {
     assert.equal((e as { code?: string }).code, "runtime-not-usable");
@@ -164,8 +165,8 @@ test("mock run completes with events, usage and artifacts", async () => {
   registry.register(mockAdapter);
   await seedDefaults(store);
   const mockRuntime = await usableMock(store);
-  const runService = new RunService(store, bus, registry);
-  const { run } = await runService.submit({ prompt: "hello", runtimeId: mockRuntime.id, modelId: undefined });
+  const runService = new RunService(store, bus, registry, undefined, {}, new RuntimeService(store));
+  const { run } = await runService.submit({ prompt: "hello", harness: mockRuntime.id, modelId: undefined });
   // Wait for completion
   const deadline = Date.now() + 8000;
   let current = runService.get(run.id)!;
@@ -220,10 +221,10 @@ test("execution policy max model calls aborts the run", async () => {
   registry.register(mockAdapter);
   await seedDefaults(store);
   const mockRuntime = await usableMock(store);
-  const runService = new RunService(store, bus, registry);
+  const runService = new RunService(store, bus, registry, undefined, {}, new RuntimeService(store));
   const { run } = await runService.submit({
     prompt: "policy test",
-    runtimeId: mockRuntime.id,
+    harness: mockRuntime.id,
     policy: { maxModelCalls: 1 },
   });
   const finished = await waitForRun(runService, run.id, ["pending", "starting", "running"]);
@@ -238,10 +239,10 @@ test("execution policy max tokens aborts the run", async () => {
   registry.register(mockAdapter);
   await seedDefaults(store);
   const mockRuntime = await usableMock(store);
-  const runService = new RunService(store, bus, registry);
+  const runService = new RunService(store, bus, registry, undefined, {}, new RuntimeService(store));
   const { run } = await runService.submit({
     prompt: "policy test",
-    runtimeId: mockRuntime.id,
+    harness: mockRuntime.id,
     policy: { maxTokens: 1 },
   });
   const finished = await waitForRun(runService, run.id, ["pending", "starting", "running"]);
@@ -256,10 +257,10 @@ test("execution policy max cost aborts the run", async () => {
   registry.register(mockAdapter);
   await seedDefaults(store);
   const mockRuntime = await usableMock(store);
-  const runService = new RunService(store, bus, registry);
+  const runService = new RunService(store, bus, registry, undefined, {}, new RuntimeService(store));
   const { run } = await runService.submit({
     prompt: "policy test",
-    runtimeId: mockRuntime.id,
+    harness: mockRuntime.id,
     policy: { maxCost: 0.000001 },
   });
   const finished = await waitForRun(runService, run.id, ["pending", "starting", "running"]);
@@ -274,10 +275,10 @@ test("task tools are stored and merged into policy tool permissions", async () =
   registry.register(mockAdapter);
   await seedDefaults(store);
   const mockRuntime = await usableMock(store);
-  const runService = new RunService(store, bus, registry);
+  const runService = new RunService(store, bus, registry, undefined, {}, new RuntimeService(store));
   const { task } = await runService.submit({
     prompt: "tools test",
-    runtimeId: mockRuntime.id,
+    harness: mockRuntime.id,
     tools: ["read_file", "edit_file"],
   });
   assert.deepEqual(task.tools, ["read_file", "edit_file"]);

@@ -347,10 +347,10 @@ export type HandoffListRow = Pick<
   | "id"
   | "taskId"
   | "fromRunId"
-  | "fromRuntimeId"
+  | "fromHarness"
   | "fromRuntimeName"
   | "fromRuntimeKind"
-  | "toRuntimeId"
+  | "toHarness"
   | "toRuntimeName"
   | "toRuntimeKind"
   | "awaitingNextTurn"
@@ -367,10 +367,10 @@ export function toHandoffListRow(handoff: Handoff): HandoffListRow {
     id: handoff.id,
     taskId: handoff.taskId,
     fromRunId: handoff.fromRunId,
-    fromRuntimeId: handoff.fromRuntimeId,
+    fromHarness: handoff.fromHarness,
     fromRuntimeName: handoff.fromRuntimeName,
     fromRuntimeKind: handoff.fromRuntimeKind,
-    toRuntimeId: handoff.toRuntimeId,
+    toHarness: handoff.toHarness,
     toRuntimeName: handoff.toRuntimeName,
     toRuntimeKind: handoff.toRuntimeKind,
     awaitingNextTurn: handoff.awaitingNextTurn,
@@ -386,10 +386,10 @@ export function toHandoffListRow(handoff: Handoff): HandoffListRow {
 export interface NewHandoffInput {
   taskId: ID;
   fromRunId: ID;
-  fromRuntimeId?: ID;
+  fromHarness?: ID;
   fromRuntimeName?: string;
   fromRuntimeKind?: Handoff["fromRuntimeKind"];
-  toRuntimeId?: ID;
+  toHarness?: ID;
   toRuntimeName?: string;
   toRuntimeKind?: Handoff["toRuntimeKind"];
   source: HandoffSource;
@@ -427,10 +427,10 @@ export class HandoffService {
       id: newId("hoff"),
       taskId: input.taskId,
       fromRunId: input.fromRunId,
-      fromRuntimeId: input.fromRuntimeId,
+      fromHarness: input.fromHarness,
       fromRuntimeName: input.fromRuntimeName,
       fromRuntimeKind: input.fromRuntimeKind,
-      toRuntimeId: input.toRuntimeId,
+      toHarness: input.toHarness,
       toRuntimeName: input.toRuntimeName,
       toRuntimeKind: input.toRuntimeKind,
       source: input.source,

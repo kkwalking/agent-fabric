@@ -1,3 +1,4 @@
+import { RuntimeService } from "./runtimeFixtures.js";
 /** Real host Pi and OpenCode native resume and cross-harness handoff (v3).
  * Set AGENTFABRIC_REAL_INTEGRATION=1 with the CLIs and provider credentials.
  */
@@ -15,7 +16,6 @@ import { RunService } from "./orchestrator.js";
 import {
   ModelService,
   ProviderService,
-  RuntimeService,
   RuntimeSessionService,
   WorkspaceService,
 } from "./services.js";
@@ -105,7 +105,7 @@ async function realHarness(): Promise<RealHarness> {
   const registry = new RuntimeRegistry();
   registry.register(piAdapter);
   registry.register(opencodeAdapter);
-  const runService = new RunService(store, bus, registry);
+  const runService = new RunService(store, bus, registry, undefined, {}, new RuntimeService(store));
   return {
     store,
     runService,
@@ -156,7 +156,7 @@ test("REAL: pi local native resume continues Run #1's context (v3 §19/§23)", {
 
   const { task, run } = await h.runService.submit({
     prompt: "Remember the secret word ZEPHYR-42. Reply with exactly: OK",
-    runtimeId: runtime.id,
+    harness: runtime.id,
     workspaceId: ws.id,
     timeoutMs: RUN_TIMEOUT_MS,
   });
@@ -193,7 +193,7 @@ test("REAL: opencode local native resume continues Run #1's context (v3 §20/§2
 
   const { task, run } = await h.runService.submit({
     prompt: "Remember the secret word MANGO-9. First run the shell command `echo READY`, then reply with exactly: OK",
-    runtimeId: runtime.id,
+    harness: runtime.id,
     workspaceId: ws.id,
     timeoutMs: RUN_TIMEOUT_MS,
     policy: { autoApprove: true },
@@ -240,7 +240,7 @@ test("REAL: pi → opencode cross-harness continuation is a handoff (v3 §21/§2
 
   const { task, run } = await h.runService.submit({
     prompt: "Create a file named marker.txt containing the word HARBOR-21. Reply OK when done.",
-    runtimeId: piRuntime.id,
+    harness: piRuntime.id,
     workspaceId: ws.id,
     timeoutMs: RUN_TIMEOUT_MS,
   });
@@ -249,7 +249,7 @@ test("REAL: pi → opencode cross-harness continuation is a handoff (v3 §21/§2
 
   const switched = await h.runService.continueTask(task.id, {
     prompt: "Read marker.txt in the workspace and tell me the word it contains. Reply with just the word.",
-    runtimeId: ocRuntime.id,
+    harness: ocRuntime.id,
     policy: { autoApprove: true },
   });
   assert.equal(switched.continuity, "handoff", "cross-harness continuation is always a handoff");

@@ -22,7 +22,6 @@ interface Entry {
 }
 
 const RESOURCE_ENTRIES: Entry[] = [
-  { path: "/runtimes", label: "nav.runtimes", icon: "box" },
   { path: "/sessions", label: "nav.sessions", icon: "terminal" },
   { path: "/handoffs", label: "nav.handoffs", icon: "archive" },
 ];

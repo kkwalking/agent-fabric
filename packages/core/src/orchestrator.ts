@@ -1,3 +1,4 @@
+import { hostHarnessCatalog, validateNativeModel, type HarnessCatalog } from "./hostHarnesses.js";
 import { Store, newId } from "./store.js";
 import { DomainError } from "./errors.js";
 import { SecretRedactor } from "./redaction.js";
@@ -8,7 +9,6 @@ import {
   ModelService,
   ProfileService,
   ProviderService,
-  RuntimeService,
   RuntimeSessionService,
   SecretService,
   TaskService,
@@ -163,7 +163,8 @@ export interface RecordedRunSpec extends RunSpec {
  */
 export interface RunSpec {
   title?: string;
-  runtimeId?: ID;
+  harness?: ID;
+  harnessModel?: string;
   modelId?: ID;
   workspaceId?: ID;
   profileId?: ID;
@@ -303,7 +304,8 @@ export interface ContinueTaskInput {
   prompt: string;
   title?: string;
   /** Target runtime. Defaults to the task's runtime / the latest run's runtime. */
-  runtimeId?: ID;
+  harness?: ID;
+  harnessModel?: string;
   modelId?: ID;
   /** Force `resume` or `handoff`; default `auto` decides by harness + capability. */
   mode?: "auto" | "resume" | "handoff";
@@ -392,7 +394,8 @@ export class RunService {
     private registry: RuntimeRegistry,
     private completionFactory: CompletionFactory = ({ provider, model, apiKey }) =>
       createHttpCompletionFn(provider, model, apiKey),
-    threadSources: Partial<Record<string, LocalHarnessThreadSource>> = {}
+    threadSources: Partial<Record<string, LocalHarnessThreadSource>> = {},
+    private harnessCatalog: HarnessCatalog = hostHarnessCatalog()
   ) {
     this.threadSources = threadSources;
   }
@@ -440,9 +443,11 @@ export class RunService {
    * the right branch (v11 §11).
    */
   async createRunForTask(task: Task, spec: RunSpec): Promise<Run> {
-    const runtimeId = spec.runtimeId ?? task.runtimeId;
-    const runtime = runtimeId ? this.runtimeService().get(runtimeId) : undefined;
-    if (runtime) assertRuntimeExecutionAvailable(runtime);
+    const harness = spec.harness ?? task.harness;
+    const runtime = harness ? this.harnesses().get(harness) : undefined;
+    if (!runtime) throw new DomainError("runtime-unavailable", "Choose a Harness before retrying.");
+    this.assertRuntimeUsable(runtime);
+    await this.harnesses().validateLaunch?.(runtime.kind, validateNativeModel(Object.hasOwn(spec, "harnessModel") ? spec.harnessModel : (spec.harness === undefined || spec.harness === task.harness ? task.harnessModel : undefined)));
     const workspaceId = spec.workspaceId ?? task.workspaceId;
     if (workspaceId) this.workspaceService().requireUsable(workspaceId);
     return this.createRunFromTask(task, spec);
@@ -512,7 +517,7 @@ export class RunService {
     }
     const resolved = await this.resolveTask(input);
     this.assertProviderUsable(resolved.modelId);
-    this.assertRuntimeUsable(resolved.runtimeId ? this.runtimeService().get(resolved.runtimeId) : undefined);
+    this.assertRuntimeUsable(resolved.harness ? this.harnesses().get(resolved.harness) : undefined);
     const task = await this.taskService().create(resolved);
     const profile = resolved.profileId ? this.profileService().get(resolved.profileId) : undefined;
     const run = await this.createRun(task, {
@@ -581,8 +586,10 @@ export class RunService {
 
     const previousRuns = this.forTask(taskId);
     const previousRun = previousRuns[previousRuns.length - 1];
-    const target = await this.pickTargetRuntime(task, input.runtimeId);
+    const target = await this.pickTargetRuntime(task, input.harness);
     this.assertRuntimeUsable(target);
+    const requestedModel = validateNativeModel(input.harnessModel);
+    await this.harnesses().validateLaunch?.(target.kind, requestedModel);
     const adapter = this.registry.get(target.kind);
     const caps = effectiveCapabilities(adapter, target);
 
@@ -596,11 +603,11 @@ export class RunService {
     // explicit AgentFabric model never rides along.
     const modelId = this.isHarnessNative(target) ? undefined : input.modelId ?? profile?.modelId ?? undefined;
 
-    const previousRuntime = previousRun?.runtimeId ? this.runtimeService().get(previousRun.runtimeId) : undefined;
+    const previousRuntime = previousRun?.harness ? this.harnesses().get(previousRun.harness) : undefined;
     const sameHarness = previousRuntime?.kind === target.kind && !isRetiredRuntime(previousRuntime) &&
       !(previousRun && this.isRetiredRun(previousRun));
     const workspaceId = input.workspaceId ?? task.workspaceId ?? previousRun?.workspaceId;
-    this.assertProviderUsable(input.modelId ?? profile?.modelId ?? task.modelId ?? previousRun?.modelId);
+    if (!this.isHarnessNative(target)) this.assertProviderUsable(input.modelId ?? profile?.modelId ?? task.modelId ?? previousRun?.modelId);
     if (workspaceId) this.workspaceService().requireUsable(workspaceId);
     // The candidate lookup filters by harness; every other dimension
     // (capability, state, workspace) is decided by the compatibility
@@ -629,7 +636,8 @@ export class RunService {
         continuity: "resume",
         inputInstruction: input.prompt,
         userPrompt: input.prompt,
-        runtimeId: target.id,
+        harness: target.id,
+        harnessModel: requestedModel,
         modelId,
         workspaceId,
         runtimeSessionRefId: ref.id,
@@ -672,7 +680,8 @@ export class RunService {
       continuity: "handoff",
       inputInstruction: rendered,
       userPrompt: input.prompt,
-      runtimeId: target.id,
+      harness: target.id,
+      harnessModel: requestedModel,
       modelId,
       workspaceId,
       previousHandoffId: handoff.id,
@@ -707,20 +716,20 @@ export class RunService {
   }
 
   /** Preview the resume/handoff decision for a task (used by UI/CLI). */
-  continueOptions(taskId: string, runtimeId?: ID): ContinueOptions {
+  continueOptions(taskId: string, harness?: ID): ContinueOptions {
     const task = this.taskService().get(taskId);
     if (!task) throw new Error(`Task not found: ${taskId}`);
     const previousRuns = this.forTask(taskId);
     const previousRun = previousRuns[previousRuns.length - 1];
-    const previousRuntime = previousRun?.runtimeId ? this.runtimeService().get(previousRun.runtimeId) : undefined;
+    const previousRuntime = previousRun?.harness ? this.harnesses().get(previousRun.harness) : undefined;
     // Same fallback order as pickTargetRuntime: explicit > latest run's
     // runtime > task default > first enabled runtime. The latest run wins
     // over the task's original default: after a mid-task harness switch,
     // "continue" means the harness the work just happened on — an untouched
     // continue must not silently jump back to the task's birth harness and
     // turn a plain resume into a cross-harness handoff request.
-    const targetId = runtimeId ?? previousRun?.runtimeId ?? task.runtimeId ?? this.runtimeService().enabled()[0]?.id;
-    const target = targetId ? this.runtimeService().get(targetId) : undefined;
+    const targetId = harness ?? previousRun?.harness ?? task.harness ?? this.harnesses().enabled()[0]?.id;
+    const target = targetId ? this.harnesses().get(targetId) : undefined;
     const adapter = target ? this.registry.get(target.kind) : undefined;
     const caps = effectiveCapabilities(adapter, target);
     const workspaceId = task.workspaceId ?? previousRun?.workspaceId;
@@ -733,11 +742,11 @@ export class RunService {
       !isRetiredRuntime(previousRuntime) && !previousRetired;
     const handoffReady = Boolean(this.armedHandoff(taskId));
     const targetRetired = target ? isRetiredRuntime(target) : false;
-    const runtimeSelectionRequired = !runtimeId && (targetRetired || Boolean(previousRetired));
+    const runtimeSelectionRequired = !harness && (targetRetired || Boolean(previousRetired) || !!previousRun && !previousRun.harness);
     const workspace = workspaceId ? this.workspaceService().get(workspaceId) : undefined;
     const unavailable = targetRetired
       ? `Runtime "${target?.name}" used retired container execution. Choose a supported runtime.`
-      : runtimeSelectionRequired ? "The previous run used a retired container. Choose a supported runtime."
+      : runtimeSelectionRequired ? "The previous run has no supported execution target. Choose a Harness."
       : workspace?.type === "volume" ? "This task uses a retired container workspace. Choose a local directory." : undefined;
     const resumeAvailable = !unavailable && Boolean(sameHarness && resumable && resumeGate?.compatible) && !handoffReady;
     const suggestedMode: "resume" | "handoff" = resumeAvailable ? "resume" : "handoff";
@@ -797,8 +806,8 @@ export class RunService {
   private artifactService() {
     return new ArtifactService(this.store);
   }
-  private runtimeService() {
-    return new RuntimeService(this.store);
+  harnesses(): HarnessCatalog {
+    return this.harnessCatalog;
   }
   private modelService() {
     return new ModelService(this.store);
@@ -824,12 +833,14 @@ export class RunService {
    * record as history, never as an executable handle.
    */
   private isRetiredSession(ref: RuntimeSessionRef): boolean {
-    const runtime = ref.runtimeId ? this.runtimeService().get(ref.runtimeId) : undefined;
+    if (this.harnesses().validateLaunch && (!ref.harness || ref.harness !== ref.runtimeKind)) return true;
+    const runtime = ref.harness ? this.harnesses().get(ref.harness) : undefined;
     return ref.runtimeKind === "docker" || (runtime ? isRetiredRuntime(runtime) : false);
   }
 
   private isRetiredRun(run: Run): boolean {
-    const runtime = run.runtimeId ? this.runtimeService().get(run.runtimeId) : undefined;
+    if (this.harnesses().validateLaunch && (!run.harness || !this.harnesses().get(run.harness))) return true;
+    const runtime = run.harness ? this.harnesses().get(run.harness) : undefined;
     if (runtime && isRetiredRuntime(runtime)) return true;
     const ref = run.runtimeSessionRefId ? this.runtimeSessionService().get(run.runtimeSessionRefId) : undefined;
     return ref ? this.isRetiredSession(ref) : false;
@@ -837,9 +848,9 @@ export class RunService {
 
   assertRunExecutionAvailable(run: Run): void {
     if (this.isRetiredRun(run)) {
-      throw new DomainError("runtime-unavailable", "This run used a retired container. Start a new run with a supported runtime.");
+      throw new DomainError("runtime-unavailable", "This run has a retired execution binding. Start a new run with a supported Harness.");
     }
-    const runtime = run.runtimeId ? this.runtimeService().get(run.runtimeId) : undefined;
+    const runtime = run.harness ? this.harnesses().get(run.harness) : undefined;
     if (runtime) assertRuntimeExecutionAvailable(runtime);
     if (run.workspaceId) this.workspaceService().requireUsable(run.workspaceId);
   }
@@ -906,14 +917,20 @@ export class RunService {
   private async resolveTask(input: NewTaskInput): Promise<NewTaskInput> {
     const profile = input.profileId ? this.profileService().get(input.profileId) : undefined;
     const workspace = input.workspaceId ? this.workspaceService().requireUsable(input.workspaceId) : undefined;
-    const runtimeId = input.runtimeId ?? profile?.runtimeId ?? workspace?.runtimeId ?? this.runtimeService().enabled()[0]?.id;
-    const runtime = runtimeId ? this.runtimeService().get(runtimeId) : undefined;
+    const harness = input.harness ?? profile?.harness ?? workspace?.harness ??
+      (this.harnesses().validateLaunch ? undefined : this.harnesses().enabled()[0]?.id);
+    if (!harness && this.harnesses().validateLaunch) {
+      throw new DomainError("runtime-unavailable", "Choose a Harness on the execution host.");
+    }
+    const runtime = harness ? this.harnesses().get(harness) : undefined;
     if (runtime) assertRuntimeExecutionAvailable(runtime);
-    if (!runtime && runtimeId) throw new DomainError("runtime-create-failed", `Runtime not found: ${runtimeId}`);
+    if (!runtime && harness) throw new DomainError("runtime-unavailable", `Harness not found: ${harness}`);
     // Harness-native runtimes (v6 §3) never bind an AgentFabric Model —
     // they run on the harness's own account and default model (Codex +
     // ChatGPT), so no model default is injected and any explicit modelId
     // is dropped rather than silently misleading the run record.
+    const harnessModel = validateNativeModel(input.harnessModel === null ? undefined : input.harnessModel ?? (input.harness === undefined || input.harness === workspace?.harness ? workspace?.harnessModel : undefined));
+    if (runtime) await this.harnesses().validateLaunch?.(runtime.kind, harnessModel);
     const modelId = this.isHarnessNative(runtime)
       ? undefined
       : input.modelId ?? profile?.modelId ?? runtime?.defaultModelId ?? this.modelService().list().find((m) => m.enabled)?.id;
@@ -947,7 +964,8 @@ export class RunService {
 
     return {
       ...input,
-      runtimeId,
+      harness,
+      harnessModel,
       modelId,
       workspaceId,
       env: mergedEnv,
@@ -963,9 +981,11 @@ export class RunService {
 
   /** Creates a Run for an existing Task (used by submit & continueTask). */
   private async createRunFromTask(task: Task, extra: RunSpec = {}, fallbackInstruction?: string, runId?: ID): Promise<Run> {
-    const runtimeId = extra.runtimeId ?? task.runtimeId;
-    const modelId = extra.modelId ?? task.modelId;
-    const runtime = runtimeId ? this.runtimeService().get(runtimeId) : undefined;
+    const harness = extra.harness ?? task.harness;
+    const harnessModel = Object.hasOwn(extra, "harnessModel") || (extra.harness !== undefined && extra.harness !== task.harness)
+      ? extra.harnessModel : task.harnessModel;
+    const runtime = harness ? this.harnesses().get(harness) : undefined;
+    const modelId = this.isHarnessNative(runtime) ? undefined : extra.modelId ?? task.modelId;
     const model = modelId ? this.modelService().get(modelId) : undefined;
     const provider = model ? this.providerService().get(model.providerId) : undefined;
     // `status`/`purpose`/`runtimeName` come from `RecordedRunSpec`: absent on
@@ -978,10 +998,11 @@ export class RunService {
       status: recorded.status ?? "pending",
       purpose: recorded.purpose,
       phase: extra.phase,
-      runtimeId,
+      harness,
+      harnessModel,
       runtimeName: recorded.runtimeName ?? runtime?.name,
       modelId,
-      modelName: model?.alias ?? model?.name,
+      modelName: harnessModel ?? model?.alias ?? model?.name,
       providerId: provider?.id,
       workspaceId: extra.workspaceId ?? task.workspaceId,
       inputInstruction: extra.inputInstruction ?? fallbackInstruction ?? task.prompt,
@@ -1012,20 +1033,20 @@ export class RunService {
    * task's birth harness and demand a cross-harness handoff); else the
    * task's default; else the first enabled runtime.
    */
-  private async pickTargetRuntime(task: Task, runtimeId?: ID): Promise<Runtime> {
+  private async pickTargetRuntime(task: Task, harness?: ID): Promise<Runtime> {
     const runs = this.forTask(task.id);
     let lastRunRuntimeId: ID | undefined;
     for (let i = runs.length - 1; i >= 0; i--) {
-      if (runs[i].runtimeId) {
-        lastRunRuntimeId = runs[i].runtimeId;
+      if (runs[i].harness) {
+        lastRunRuntimeId = runs[i].harness;
         break;
       }
     }
-    const id = runtimeId ?? lastRunRuntimeId ?? task.runtimeId;
-    const runtime = id ? this.runtimeService().get(id) : undefined;
+    const id = harness ?? lastRunRuntimeId ?? task.harness;
+    const runtime = id ? this.harnesses().get(id) : undefined;
     const lastRun = runs.at(-1);
-    if (!runtimeId && lastRun && this.isRetiredRun(lastRun)) {
-      throw new DomainError("runtime-unavailable", "The previous run used a retired container. Choose a supported runtime.");
+    if (!harness && lastRun && (!lastRun.harness || this.isRetiredRun(lastRun))) {
+      throw new DomainError("runtime-unavailable", "The previous run has no supported execution target. Choose a Harness.");
     }
     if (!runtime) {
       // An explicit choice that does not resolve is an error, not a hint:
@@ -1034,8 +1055,8 @@ export class RunService {
       // handoff to a runtime the user never picked). Only the implicit
       // fallbacks (a deleted last-run/task runtime) may degrade to the
       // first enabled runtime.
-      if (runtimeId) throw new DomainError("runtime-create-failed", `Runtime not found: ${runtimeId}`);
-      const fallback = this.runtimeService().enabled()[0];
+      if (harness) throw new DomainError("runtime-unavailable", `Harness not found: ${harness}`);
+      const fallback = this.harnesses().enabled()[0];
       if (!fallback) throw new Error("No enabled runtime available to continue this task");
       return fallback;
     }
@@ -1084,7 +1105,7 @@ export class RunService {
         fromRunId: "none",
         fromRuntimeName: previousRuntime?.name,
         fromRuntimeKind: previousRuntime?.kind,
-        toRuntimeId: target?.id,
+        toHarness: target?.id,
         toRuntimeName: target?.name,
         toRuntimeKind: target?.kind,
         source: "agentfabric",
@@ -1144,7 +1165,7 @@ export class RunService {
     // without an explicit target stays harness-agnostic.
     if (!target) return handoff;
     handoff = (await this.store.update<Handoff>("handoffs", handoff.id, {
-      toRuntimeId: target.id,
+      toHarness: target.id,
       toRuntimeName: target.name,
       toRuntimeKind: target.kind,
     })) ?? handoff;
@@ -1194,10 +1215,10 @@ export class RunService {
     const handoff = await handoffService.create({
       taskId: task.id,
       fromRunId: previousRun.id,
-      fromRuntimeId: previousRuntime?.id,
+      fromHarness: previousRuntime?.id,
       fromRuntimeName: previousRuntime?.name,
       fromRuntimeKind: previousRuntime?.kind,
-      toRuntimeId: target?.id,
+      toHarness: target?.id,
       toRuntimeName: target?.name,
       toRuntimeKind: target?.kind,
       source: "agentfabric",
@@ -1221,7 +1242,7 @@ export class RunService {
 
   /**
    * Pre-generate the task's handoff without starting a run — the standalone
-   * Handoff action. With no explicit runtimeId the summary is harness-
+   * Handoff action. With no explicit harness the summary is harness-
    * agnostic and armed (`awaitingNextTurn`): the next turn consumes it as
    * its sole context on whichever harness that turn runs on, instead of
    * resuming a native session. An in-flight generation is awaited, not
@@ -1235,7 +1256,7 @@ export class RunService {
    */
   async generateHandoff(
     taskId: ID,
-    runtimeId?: ID,
+    harness?: ID,
     options?: { allowDegraded?: boolean; signal?: AbortSignal; userNotes?: string }
   ): Promise<Handoff> {
     const task = this.taskService().get(taskId);
@@ -1243,8 +1264,8 @@ export class RunService {
     const previousRuns = this.forTask(taskId);
     const previousRun = previousRuns[previousRuns.length - 1];
     if (!previousRun) throw new Error(`No run to hand off from for task: ${taskId}`);
-    const previousRuntime = previousRun.runtimeId ? this.runtimeService().get(previousRun.runtimeId) : undefined;
-    const target = runtimeId ? await this.pickTargetRuntime(task, runtimeId) : undefined;
+    const previousRuntime = previousRun.harness ? this.harnesses().get(previousRun.harness) : undefined;
+    const target = harness ? await this.pickTargetRuntime(task, harness) : undefined;
     if (target) assertRuntimeExecutionAvailable(target);
     // prompt is unused on this path: a previous run always exists, so only
     // userNotes/title are read by prepareHandoff.
@@ -1263,13 +1284,13 @@ export class RunService {
       // Without a target harness this is the user asking for a handoff; with
       // one it is a pre-generation cached for that harness (Continue with X,
       // thread adoption).
-      runtimeId ? "targeted" : "explicit",
+      harness ? "targeted" : "explicit",
       options?.signal
     );
     // Arm only the standalone, harness-agnostic generation. An explicitly
     // targeted pre-generation (thread adoption, CLI) stays a plain cached
     // summary for that runtime — it must not hijack a same-harness resume.
-    if (!runtimeId) {
+    if (!harness) {
       // Arming replaces whatever was armed before: a task has exactly one
       // next turn, so exactly one handoff can be waiting for it. Without
       // this, every extra click left another `awaitingNextTurn` record
@@ -1340,12 +1361,12 @@ export class RunService {
   async importHarnessThread(input: ImportHarnessThreadInput): Promise<ImportHarnessThreadResult> {
     const kind = input.runtimeKind;
     if (input.workspaceId) this.workspaceService().requireUsable(input.workspaceId);
-    if (input.targetRuntimeId) {
-      const target = this.runtimeService().get(input.targetRuntimeId);
+    if (input.targetHarness) {
+      const target = this.harnesses().get(input.targetHarness);
       if (target) assertRuntimeExecutionAvailable(target);
     }
     const source = this.threadSource(kind);
-    const runtime = this.runtimeService().enabled().find((r) => r.kind === kind);
+    const runtime = this.harnesses().enabled().find((r) => r.kind === kind);
     if (!runtime) throw new Error(`No enabled "${kind}" runtime available to adopt a ${kind} thread`);
     const adapter = this.registry.get(kind);
     const caps = effectiveCapabilities(adapter, runtime);
@@ -1382,7 +1403,7 @@ export class RunService {
     const task = await this.taskService().create({
       title,
       prompt,
-      runtimeId: runtime.id,
+      harness: runtime.id,
       workspaceId,
       metadata: {
         imported: true,
@@ -1406,7 +1427,7 @@ export class RunService {
     let runtimeSessionRefId: ID | undefined;
     if (runId) {
       const ref = await this.runtimeSessionService().register({
-        runtimeId: runtime.id,
+        harness: runtime.id,
         runtimeKind: runtime.kind,
         runtimeName: runtime.name,
         nativeSessionRef: detail.id,
@@ -1431,11 +1452,11 @@ export class RunService {
 
     /* ---- Optional handoff toward another harness (v6 §8/§9). ---- */
     let handoffId: ID | undefined;
-    if (input.targetRuntimeId) {
+    if (input.targetHarness) {
       try {
         // Notes are folded into the generation so the budget accounts for
         // them; `prepareHandoff` handles the reused-handoff case.
-        const handoff = await this.generateHandoff(task.id, input.targetRuntimeId, {
+        const handoff = await this.generateHandoff(task.id, input.targetHarness, {
           allowDegraded: true,
           ...(input.userNotes?.trim() ? { userNotes: input.userNotes } : {}),
         });
@@ -1477,7 +1498,7 @@ export class RunService {
     const active = taskRuns.find((r) => !["completed", "failed", "cancelled", "timeout"].includes(r.status));
     if (active) throw new Error(`Task has an active run (${active.id}) — sync after it finishes`);
 
-    const runtime = this.runtimeService().enabled().find((r) => r.kind === kind);
+    const runtime = this.harnesses().enabled().find((r) => r.kind === kind);
     if (!runtime) throw new Error(`No enabled "${kind}" runtime available to sync its thread`);
 
     if (task.workspaceId) this.workspaceService().requireUsable(task.workspaceId);
@@ -1548,7 +1569,7 @@ export class RunService {
           continuity: "new",
           inputInstruction: turn.userText ?? "(turn without user input)",
           userPrompt: turn.userText,
-          runtimeId: runtime.id,
+          harness: runtime.id,
           workspaceId,
         },
         turn.userText ?? task.prompt
@@ -1989,9 +2010,9 @@ export class RunService {
     }
 
     this.assertRunExecutionAvailable(run);
-    const runtime = run.runtimeId ? this.runtimeService().get(run.runtimeId) : undefined;
+    const runtime = run.harness ? this.harnesses().get(run.harness) : undefined;
     if (!runtime || !runtime.enabled) {
-      await this.finish(runId, "failed", `Runtime not found or disabled: ${run.runtimeId ?? "(none)"}`, emptyUsage());
+      await this.finish(runId, "failed", `Runtime not found or disabled: ${run.harness ?? "(none)"}`, emptyUsage());
       return;
     }
 
@@ -2001,7 +2022,7 @@ export class RunService {
       return;
     }
 
-    const model = run.modelId ? this.modelService().get(run.modelId) : undefined;
+    const model = !this.isHarnessNative(runtime) && run.modelId ? this.modelService().get(run.modelId) : undefined;
     const provider = model ? this.providerService().get(model.providerId) : undefined;
     // Defensive provider gate: the provider may have been disabled between
     // run creation and execution (v4 §5) — fail now, not inside the harness.
@@ -2232,7 +2253,7 @@ export class RunService {
     if (result.nativeSessionRef) {
       const previousRefId = ctx.run.runtimeSessionRefId;
       const ref = await this.runtimeSessionService().register({
-        runtimeId: ctx.runtime.id,
+        harness: ctx.runtime.id,
         runtimeKind: ctx.runtime.kind,
         runtimeName: ctx.runtime.name,
         runtimeVersion: result.runtimeVersion,
@@ -2258,7 +2279,7 @@ export class RunService {
       const handoff = await this.handoffService().create({
         taskId: ctx.task.id,
         fromRunId: ctx.run.id,
-        fromRuntimeId: ctx.runtime.id,
+        fromHarness: ctx.runtime.id,
         fromRuntimeName: ctx.runtime.name,
         fromRuntimeKind: ctx.runtime.kind,
         source: "harness",

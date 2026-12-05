@@ -352,7 +352,11 @@ export const piProviderCompatibility: ProviderCompatibility = {
 function buildArgs(ctx: RuntimeContext): string[] {
   const policy = ctx.policy;
   const args = ["--print", "--mode", "json"];
-  if (ctx.provider && ctx.model) {
+  if (ctx.run.harnessModel) {
+    const sep = ctx.run.harnessModel.indexOf("/");
+    if (sep > 0) args.push("--provider", ctx.run.harnessModel.slice(0, sep), "--model", ctx.run.harnessModel.slice(sep + 1));
+    else args.push("--model", ctx.run.harnessModel);
+  } else if (ctx.provider && ctx.model) {
     args.push("--provider", providerSlug(ctx.provider));
     args.push("--model", ctx.model.name);
   } else if (ctx.model) {

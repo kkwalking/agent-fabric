@@ -23,7 +23,7 @@ test("submit records userPrompt identical to the task prompt (v5 §5)", async ()
   const h = await freshHarness();
   const { task, run } = await h.runService.submit({
     prompt: "介绍一下当前项目",
-    runtimeId: mockRuntimeOf(h).id,
+    harness: mockRuntimeOf(h).id,
   });
   assert.equal(run.userPrompt, "介绍一下当前项目");
   assert.equal(run.inputInstruction, "介绍一下当前项目");
@@ -36,7 +36,7 @@ test("submit records userPrompt identical to the task prompt (v5 §5)", async ()
 test("resume continuation keeps the bare prompt out of harness context (v5 §5)", async () => {
   const h = await freshHarness();
   const mock = mockRuntimeOf(h);
-  const first = await h.runService.submit({ prompt: "介绍一下当前项目", runtimeId: mock.id });
+  const first = await h.runService.submit({ prompt: "介绍一下当前项目", harness: mock.id });
   await waitForRun(h.runService, first.run.id);
 
   const result = await h.runService.continueTask(first.task.id, { prompt: "那它现在的 runtime 设计是什么？" });
@@ -49,7 +49,7 @@ test("resume continuation keeps the bare prompt out of harness context (v5 §5)"
 test("handoff continuation separates userPrompt from the rendered handoff instruction (v5 §5/§21)", async () => {
   const h = await freshHarness();
   const mock = mockRuntimeOf(h);
-  const first = await h.runService.submit({ prompt: "介绍一下当前项目", runtimeId: mock.id });
+  const first = await h.runService.submit({ prompt: "介绍一下当前项目", harness: mock.id });
   await waitForRun(h.runService, first.run.id);
 
   // Simulate session loss so continuation falls back to a handoff.

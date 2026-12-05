@@ -423,3 +423,29 @@ export const codexThreadSource: LocalHarnessThreadSource = {
   listThreads: (filter) => listCodexThreads(filter),
   readThread: (threadId) => readCodexThread(threadId),
 };
+
+/** Enumerates models exposed by the existing local Codex account. */
+export async function listCodexModels(bin = codexBin()): Promise<{ value: string; label: string }[]> {
+  const session = await CodexAppServerSession.start(bin);
+  const models = new Map<string, { value: string; label: string }>();
+  const cursors = new Set<string>();
+  try {
+    let cursor: string | undefined;
+    for (let page = 0; page < 5; page++) {
+      const result = await session.rpc("model/list", { limit: 100, ...(cursor ? { cursor } : {}) }, 6000) as {
+        data?: Array<{ model?: string; id?: string; displayName?: string; hidden?: boolean }>; nextCursor?: string;
+      };
+      if (!Array.isArray(result.data)) throw new Error("Codex returned an invalid model catalog");
+      for (const item of result.data) {
+        const value = item.model ?? item.id;
+        if (typeof value === "string" && !item.hidden) {
+          models.set(value, { value, label: typeof item.displayName === "string" ? item.displayName : value });
+        }
+      }
+      if (!result.nextCursor || cursors.has(result.nextCursor)) break;
+      cursor = result.nextCursor;
+      cursors.add(cursor);
+    }
+    return [...models.values()];
+  } finally { session.close(); }
+}

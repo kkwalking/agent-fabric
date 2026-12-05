@@ -44,7 +44,7 @@ async function runOnce(h: HandoffHarness): Promise<string> {
   const oc = h.store.list<{ id: string; kind: string }>("runtimes").find((r) => r.kind === "opencode")!;
   const { task, run } = await h.runService.submit({
     prompt: "investigate the flaky integration suite and land a fix with a regression test",
-    runtimeId: oc.id,
+    harness: oc.id,
   });
   await waitForRun(h.runService, run.id);
   return task.id;

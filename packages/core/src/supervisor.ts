@@ -11,7 +11,7 @@ import { EventBus } from "./eventbus.js";
 import { Store } from "./store.js";
 import { DomainError, retryKindForFailure, type RetryKind } from "./errors.js";
 import { RunService } from "./orchestrator.js";
-import { RuntimeService, TaskService, WorkspaceService, now } from "./services.js";
+import { TaskService, WorkspaceService, now } from "./services.js";
 import type { ID, Run, RunPhase, Runtime, Task, TaskExecution, TaskFailure, TaskStageStates, Workspace } from "./types.js";
 
 /** Aggregated read model behind the Task Detail view. */
@@ -45,10 +45,6 @@ export class ExecutionSupervisor {
 
   private workspaces(): WorkspaceService {
     return new WorkspaceService(this.store);
-  }
-
-  private runtimes(): RuntimeService {
-    return new RuntimeService(this.store);
   }
 
   /** True while a Run of this Task is executing in this process. */
@@ -130,19 +126,20 @@ export class ExecutionSupervisor {
    */
   async retryRun(
     taskId: ID,
-    input: { instruction?: string; runtimeId?: ID; modelId?: ID } = {}
+    input: { instruction?: string; harness?: ID; harnessModel?: string; modelId?: ID } = {}
   ): Promise<{ task: Task; run: Run }> {
     const task = this.tasks().get(taskId);
     if (!task) throw new DomainError("task-not-found", `Task not found: ${taskId}`);
     if (this.isRunning(taskId)) throw new DomainError("task-busy", "This task still has a run in flight");
     if (!task.workspaceId) throw new DomainError("workspace-invalid", "This task has no workspace to run in");
-    if (!input.runtimeId) {
-      const previousRun = this.runService.forTask(taskId).at(-1);
-      if (previousRun) this.runService.assertRunExecutionAvailable(previousRun);
-    }
+    const previousRun = this.runService.forTask(taskId).at(-1);
+    if (!input.harness && previousRun) this.runService.assertRunExecutionAvailable(previousRun);
+    const harness = input.harness ?? previousRun?.harness ?? task.harness;
+    const priorSelection = previousRun ?? task;
     const instruction = input.instruction?.trim() || task.prompt;
     const run = await this.runService.createRunForTask(task, {
-      runtimeId: input.runtimeId ?? task.runtimeId,
+      harness,
+      harnessModel: input.harnessModel ?? (harness === priorSelection.harness ? priorSelection.harnessModel : undefined),
       modelId: input.modelId ?? task.modelId,
       workspaceId: task.workspaceId,
       continuity: "new",
@@ -194,7 +191,7 @@ export class ExecutionSupervisor {
     return {
       task,
       workspace: task.workspaceId ? this.workspaces().get(task.workspaceId) ?? null : null,
-      runtime: task.runtimeId ? this.runtimes().get(task.runtimeId) ?? null : null,
+      runtime: task.harness ? this.runService.harnesses().get(task.harness) ?? null : null,
       phase: execution?.phase ?? latest?.phase ?? "task.created",
       status,
       failure,

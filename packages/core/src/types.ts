@@ -214,7 +214,8 @@ export interface Workspace {
    * only place such a default lives: a task inherits it and may override it.
    * Absent means "pick per task".
    */
-  runtimeId?: ID;
+  harness?: ID;
+  harnessModel?: string;
   /** Default model for tasks started in this workspace; absent = runtime default. */
   modelId?: ID;
   /**
@@ -358,7 +359,8 @@ export interface Task {
   id: ID;
   title: string;
   prompt: string;
-  runtimeId?: ID;
+  harness?: ID;
+  harnessModel?: string;
   modelId?: ID;
   workspaceId?: ID;
   profileId?: ID;
@@ -384,7 +386,7 @@ export interface Task {
 export interface McpDelegationTask {
   id: ID;
   owner: string;
-  args: { workspaceId: ID; runtimeId: ID; requestId: string; goal: string };
+  args: { workspaceId: ID; harness: ID; harnessModel?: string; requestId: string; goal: string };
   mode: "task" | "form";
   confirmationId?: string;
   requestRpcId?: string | number;
@@ -431,7 +433,8 @@ export interface Run {
   round?: number;
   /** Fine-grained lifecycle phase, when the producer records one. */
   phase?: RunPhase;
-  runtimeId?: ID;
+  harness?: ID;
+  harnessModel?: string;
   runtimeName?: string;
   modelId?: ID;
   modelName?: string;
@@ -500,7 +503,8 @@ export interface Run {
  */
 export interface RuntimeSessionRef {
   id: ID;
-  runtimeId?: ID;
+  harness?: ID;
+  harnessModel?: string;
   /** Runtime kind (harness type) the native session belongs to. */
   runtimeKind: Runtime["kind"];
   runtimeName?: string;
@@ -769,11 +773,11 @@ export interface Handoff {
   taskId: ID;
   /** Run the work was handed over from. */
   fromRunId: ID;
-  fromRuntimeId?: ID;
+  fromHarness?: ID;
   fromRuntimeName?: string;
   fromRuntimeKind?: Runtime["kind"];
   /** Target runtime (known at creation time when the switch is explicit). */
-  toRuntimeId?: ID;
+  toHarness?: ID;
   toRuntimeName?: string;
   toRuntimeKind?: Runtime["kind"];
   /**
@@ -931,7 +935,8 @@ export interface AgentProfile {
   id: ID;
   name: string;
   description?: string;
-  runtimeId?: ID;
+  harness?: ID;
+  harnessModel?: string;
   modelId?: ID;
   tools?: string[];
   env?: Record<string, string>;

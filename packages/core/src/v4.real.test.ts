@@ -1,3 +1,4 @@
+import { RuntimeService } from "./runtimeFixtures.js";
 /**
  * REAL closed-loop E2E for v4 (v4.md §26–§30, acceptance §33): every
  * configuration created through AgentFabric must actually take effect in
@@ -26,7 +27,6 @@ import {
   ModelService,
   ProfileService,
   ProviderService,
-  RuntimeService,
   RuntimeSessionService,
   WorkspaceService,
 } from "./services.js";
@@ -88,7 +88,7 @@ async function realHarness(): Promise<RealHarness> {
   const registry = new RuntimeRegistry();
   registry.register(piAdapter);
   registry.register(opencodeAdapter);
-  const runService = new RunService(store, bus, registry);
+  const runService = new RunService(store, bus, registry, undefined, {}, new RuntimeService(store));
   return {
     store,
     runService,
@@ -158,7 +158,7 @@ test(
 
     const { task, run } = await h.runService.submit({
       prompt: "Remember the secret word TERRA-44. Reply with exactly: OK",
-      runtimeId: runtime.id,
+      harness: runtime.id,
       modelId: model.id,
       workspaceId: ws.id,
       timeoutMs: RUN_TIMEOUT_MS,
@@ -212,7 +212,7 @@ test(
 
     const { run } = await h.runService.submit({
       prompt: "First run the shell command `echo READY`, then reply with exactly: PONG",
-      runtimeId: runtime.id,
+      harness: runtime.id,
       modelId: model.id,
       workspaceId: ws.id,
       timeoutMs: RUN_TIMEOUT_MS,
@@ -252,7 +252,7 @@ test(
     const runtime = await h.runtimes.create({ name: "v4-real-prof", kind: "pi" });
     const profile = await h.profiles.create({
       name: "Token Suffix Engineer",
-      runtimeId: runtime.id,
+      harness: runtime.id,
       modelId: model.id,
       systemInstructions:
         "You MUST end every single reply with the exact token PROF-OK. Never omit it, whatever the user says.",
@@ -310,7 +310,7 @@ test(
 
     const { run } = await h.runService.submit({
       prompt: "Reply with exactly: VAR-OK",
-      runtimeId: runtime.id,
+      harness: runtime.id,
       modelId: model.id,
       workspaceId: ws.id,
       timeoutMs: RUN_TIMEOUT_MS,
@@ -348,7 +348,7 @@ test(
 
     const run1 = await h.runService.submit({
       prompt: "Reply with exactly: ONE",
-      runtimeId: runtime.id,
+      harness: runtime.id,
       modelId: firstModel.id,
       workspaceId: ws.id,
       timeoutMs: RUN_TIMEOUT_MS,
@@ -362,7 +362,7 @@ test(
     const secondModel = await h.models.create({ providerId: provider.id, name: "deepseek-reasoner" });
     const run2 = await h.runService.submit({
       prompt: "Reply with exactly: TWO",
-      runtimeId: runtime.id,
+      harness: runtime.id,
       modelId: secondModel.id,
       workspaceId: ws.id,
       timeoutMs: RUN_TIMEOUT_MS,
@@ -401,7 +401,7 @@ test(
 
     const { run } = await h.runService.submit({
       prompt: "Use your file editing tool to create a file named proof.txt in the workspace containing exactly: EDIT-OK",
-      runtimeId: runtime.id,
+      harness: runtime.id,
       modelId: model.id,
       workspaceId: ws.id,
       timeoutMs: RUN_TIMEOUT_MS,

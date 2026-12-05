@@ -134,7 +134,7 @@ test("scenario A: claude-code run needs no provider/model, captures the session 
     assert.ok(h.store.list("models").length > 0, "seeded models exist");
     const { task, run } = await h.runService.submit({
       prompt: "fix the flaky test",
-      runtimeId: claude.id,
+      harness: claude.id,
       workspaceId: (await h.workspaces.create({ name: "ws-a", type: "local", path: join(fx.dir, "ws-a") })).id,
     });
     const finished = await waitForRun(h.runService, run.id);
@@ -207,7 +207,7 @@ test("scenario C: claude quota exhaustion is usage-limit, then hands off to Pi (
     h = await freshHarness({ completionFactory: offlineCompletion });
     const claude = runtimeOf(h, "claude-code");
     const ws = await h.workspaces.create({ name: "ws-c", type: "local", path: join(fx.dir, "ws-c") });
-    const { task, run } = await h.runService.submit({ prompt: "keep working", runtimeId: claude.id, workspaceId: ws.id });
+    const { task, run } = await h.runService.submit({ prompt: "keep working", harness: claude.id, workspaceId: ws.id });
     const finished = await waitForRun(h.runService, run.id);
     assert.equal(finished.status, "failed");
     assert.equal(finished.errorKind, "usage-limit", `error was: ${finished.error}`);
@@ -218,7 +218,7 @@ test("scenario C: claude quota exhaustion is usage-limit, then hands off to Pi (
 
     // The workspace stays and the session context is readable — switch to Pi.
     const pi = runtimeOf(h, "pi");
-    const cont = await h.runService.continueTask(task.id, { prompt: "continue on pi", runtimeId: pi.id, mode: "handoff", allowDegradedHandoff: true });
+    const cont = await h.runService.continueTask(task.id, { prompt: "continue on pi", harness: pi.id, mode: "handoff", allowDegradedHandoff: true });
     assert.equal(cont.continuity, "handoff");
     assert.ok(cont.handoff);
     assert.equal(cont.handoff?.fromRuntimeKind, "claude-code");
@@ -243,7 +243,7 @@ test("missing claude login fails fast with the fix, not a harness error (v7 §2)
   try {
     h = await freshHarness();
     const claude = runtimeOf(h, "claude-code");
-    const { run } = await h.runService.submit({ prompt: "do something", runtimeId: claude.id });
+    const { run } = await h.runService.submit({ prompt: "do something", harness: claude.id });
     const finished = await waitForRun(h.runService, run.id);
     assert.equal(finished.status, "failed");
     assert.match(finished.error ?? "", /claude login/);
@@ -378,7 +378,7 @@ test("scenario B: adopt an existing claude session, resume same-harness, then ha
       runtimeKind: "claude-code",
       threadId: fixture.inWorkspaceSessionId,
       workspaceId: ws.id,
-      targetRuntimeId: pi.id,
+      targetHarness: pi.id,
       userNotes: "watch the auth tests",
     });
 
@@ -419,7 +419,7 @@ test("scenario B: adopt an existing claude session, resume same-harness, then ha
     // Same harness → native resume of the adopted session (v7 §6): the
     // fake CLI finds the fixture transcript and continues it.
     const claude = runtimeOf(h, "claude-code");
-    const resume = await h.runService.continueTask(result.taskId, { prompt: "add a regression test", runtimeId: claude.id });
+    const resume = await h.runService.continueTask(result.taskId, { prompt: "add a regression test", harness: claude.id });
     assert.equal(resume.continuity, "resume");
     assert.equal(resume.runtimeSessionRef?.nativeSessionRef, fixture.inWorkspaceSessionId);
     const resumedRun = await waitForRun(h.runService, resume.run.id);
@@ -433,7 +433,7 @@ test("scenario B: adopt an existing claude session, resume same-harness, then ha
 
     // Different harness → handoff: the imported work crosses to Pi as a
     // semantic summary; Pi creates its own new native session.
-    const cont = await h.runService.continueTask(result.taskId, { prompt: "continue on pi", runtimeId: pi.id, mode: "handoff", allowDegradedHandoff: true });
+    const cont = await h.runService.continueTask(result.taskId, { prompt: "continue on pi", harness: pi.id, mode: "handoff", allowDegradedHandoff: true });
     assert.equal(cont.continuity, "handoff");
     assert.equal(cont.handoff?.fromRuntimeKind, "claude-code");
     assert.equal(cont.handoff?.toRuntimeKind, "pi");
@@ -508,12 +508,12 @@ test("scenario D: Pi hands off into a fresh Claude Code native session on the sa
     const ws = await h.workspaces.create({ name: "ws-d", type: "local", path: join(fx.dir, "ws-d") });
 
     // Previous harness does some work first.
-    const first = await h.runService.submit({ prompt: "start the refactor", runtimeId: pi.id, workspaceId: ws.id });
+    const first = await h.runService.submit({ prompt: "start the refactor", harness: pi.id, workspaceId: ws.id });
     const firstRun = await waitForRun(h.runService, first.run.id);
     assert.equal(firstRun.status, "completed", firstRun.error);
 
     // Switch to Claude Code: handoff, new native session, same workspace.
-    const cont = await h.runService.continueTask(first.task.id, { prompt: "continue with claude", runtimeId: claude.id, mode: "handoff", allowDegradedHandoff: true });
+    const cont = await h.runService.continueTask(first.task.id, { prompt: "continue with claude", harness: claude.id, mode: "handoff", allowDegradedHandoff: true });
     assert.equal(cont.continuity, "handoff");
     assert.ok(cont.handoff);
     assert.equal(cont.handoff?.fromRuntimeKind, "pi");

@@ -17,3 +17,4 @@ export * from "./secrets.js";
 export * from "./secretCrypto.js";
 export * from "./supervisor.js";
 export * from "./kanban.js";
+export * from "./hostHarnesses.js";

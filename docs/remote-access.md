@@ -12,7 +12,7 @@ console, health check, host WebSocket and a fixed RPC entry point.
 
 This is a trusted-device feature, not team sharing: the remote browser can run
 natural-language instructions in the explicitly allowed local workspaces through
-the selected Codex, Claude Code or Pi runtime. Use a scratch workspace first.
+the selected Codex, Claude Code or Pi Harness. Use a scratch workspace first.
 The runtime retains its usual permissions and provider configuration. A
 workspace allowlist is not an OS sandbox, and an agent can include sensitive
 information in its output. Anything in the shared remote console should be
@@ -67,7 +67,7 @@ and a matching `ws://127.0.0.1:8787/host` host link.
 
 In the Fabric host's own data directory (normally `~/.fabric` for
 `npm start`), create `remote-access.json` with permissions `0600`.
-Use existing workspace/runtime IDs from your local Fabric UI or CLI.
+Use existing workspace/Harness IDs from your local Fabric UI or CLI.
 
 ```json
 {
@@ -76,7 +76,7 @@ Use existing workspace/runtime IDs from your local Fabric UI or CLI.
   "pairingSha256": "<pairingSha256>",
   "pairingExpiresAt": "<pairingExpiresAt>",
   "workspaceIds": ["<local workspace id>"],
-  "runtimeIds": ["<Codex, Claude Code, or Pi runtime id>"]
+  "harnesses": ["codex", "claude-code", "pi"]
 }
 ```
 
@@ -98,7 +98,7 @@ re-pairing.
 
 ## What the remote console supports
 
-- List authorized workspaces, runtimes and recent headless tasks; start Codex,
+- List authorized workspaces, Harnesses and recent headless tasks; start Codex,
   Claude Code and Pi and read bounded conversation/progress output.
 - Stop an individual run without undoing workspace changes.
 - Continue the same task only if its current adapter has a compatible native
@@ -123,3 +123,7 @@ transcripts to disk, but it handles plaintext in memory and serves the browser
 code. Use a private tailnet/HTTPS endpoint or your own dedicated TLS reverse
 proxy and authenticate any administrative access independently. Browser pairing
 enables the explicit capability scope, not general administrative access.
+
+### Upgrading from Runtime IDs
+
+Replace the old runtimeIds allowlist with the corresponding harnesses keys. Preserve only the authorizations you intend to keep. Rebuild the Relay image so it serves the matching browser UI, then restart the host. Use harness and optional harnessModel for direct start RPCs. Desktop pairing configuration is unchanged.

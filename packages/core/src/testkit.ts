@@ -1,3 +1,4 @@
+import { RuntimeService, seedDefaults, type NewRuntimeInput } from "./runtimeFixtures.js";
 /**
  * Shared test kit for the v2/v3 suites: realistic fake harness binaries
  * (fakes.ts) and a harness wiring the orchestrator to the real runtime adapters.
@@ -10,11 +11,8 @@ import { EventBus } from "./eventbus.js";
 import { RuntimeRegistry } from "./runtime.js";
 import { RunService, type CompletionFactory } from "./orchestrator.js";
 import {
-  RuntimeService,
   RuntimeSessionService,
   WorkspaceService,
-  seedDefaults,
-  type NewRuntimeInput,
 } from "./services.js";
 import type { Runtime } from "./types.js";
 import { opencodeAdapter } from "../../runtimes/src/opencode.js";
@@ -191,7 +189,8 @@ export async function freshHarness(opts?: { completionFactory?: CompletionFactor
     bus,
     registry,
     opts?.completionFactory ?? testCompletionFactory,
-    { codex: codexThreadSource, "claude-code": claudeCodeThreadSource }
+    { codex: codexThreadSource, "claude-code": claudeCodeThreadSource },
+    runtimes
   );
   return {
     store,

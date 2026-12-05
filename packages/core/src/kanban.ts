@@ -1,3 +1,4 @@
+import type { HarnessCatalog } from "./hostHarnesses.js";
 /**
  * Kanban domain service (v13, unified with Workspaces and Tasks).
  *
@@ -42,7 +43,6 @@ import type {
 } from "./types.js";
 import {
   assertRuntimeExecutionAvailable,
-  type RuntimeService,
   type RuntimeSessionService,
   type TaskService,
   type WorkspaceService,
@@ -262,7 +262,7 @@ const USER_MOVES: Record<KanbanColumn, readonly KanbanColumn[]> = {
  */
 export interface KanbanServiceDeps {
   workspaces: WorkspaceService;
-  runtimes: RuntimeService;
+  runtimes: HarnessCatalog;
   tasks?: TaskService;
   runs?: RunService;
   /** Native session records, so a board Run can be resumed like any other. */
@@ -818,7 +818,10 @@ export class KanbanService {
       if (!existing) {
         throw new DomainError("task-not-found", `Kanban card ${card.id} points at a missing task: ${card.taskId}`);
       }
-      const boundRuntime = existing.runtimeId ? this.deps.runtimes.get(existing.runtimeId) : undefined;
+      const boundRuntime = existing.harness ? this.deps.runtimes.get(existing.harness) : undefined;
+      if (this.deps.runtimes.validateLaunch && !boundRuntime) {
+        throw new DomainError("runtime-unavailable", "This existing card is not linked to a current Harness. Create a new card.");
+      }
       if (boundRuntime) assertRuntimeExecutionAvailable(boundRuntime);
       task = existing;
     } else {
@@ -826,14 +829,15 @@ export class KanbanService {
         title: card.title,
         prompt: card.prompt,
         workspaceId: card.workspaceId,
-        runtimeId: runtime.id,
+        harness: runtime.id,
         metadata: { board: { cardId: card.id }, lastActivityAt: at },
         execution: projectExecution({ outcome: sessionOutcome("starting", at), runId: "", at }),
       });
     }
 
     const run = await runs.recordRunForTask(task, {
-      runtimeId: task.runtimeId ?? runtime.id,
+      harness: runtime.id,
+      harnessModel: card.model,
       workspaceId: card.workspaceId,
       phase: "agent.running",
       status: "running",
@@ -928,7 +932,8 @@ export class KanbanService {
       ? this.store.get<RuntimeSessionRef>("runtimeSessions", run.runtimeSessionRefId)
       : undefined;
     const input = {
-      runtimeKind: (run.runtimeName ?? session.agentId) as RuntimeSessionRef["runtimeKind"],
+      harness: run.harness,
+      runtimeKind: RUNTIME_KIND_BY_AGENT[session.agentId] as RuntimeSessionRef["runtimeKind"],
       nativeSessionRef: session.nativeSessionId,
       // ACP drives `session/resume`; a PTY harness resumes via its own
       // `--resume` flag. Both are advertised by the catalog, so a board Run is

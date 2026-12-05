@@ -27,6 +27,12 @@ import { join } from "node:path";
 import { randomUUID } from "node:crypto";
 
 const args = process.argv.slice(2);
+if (args[0] === "--version") { console.log("1.0.0"); process.exit(0); }
+if (args[0] === "--list-models") {
+  console.log("provider  model               context");
+  console.log("local     pi-fixture-model    64000");
+  process.exit(0);
+}
 
 // E2E observability (v4 §26–§29): dump what the harness process actually
 // received — env (whitelisted), argv and the generated models.json.
@@ -358,6 +364,10 @@ if (args[0] === "app-server") {
       try { req = JSON.parse(line); } catch { continue; }
       const { id, method, params = {} } = req;
       if (method === "initialize") { reply({ jsonrpc: "2.0", id, result: { codexHome: "/tmp/fake-codex-home" } }); continue; }
+      if (method === "model/list") {
+        reply({ jsonrpc: "2.0", id, result: { data: [{ id: "codex-fixture", model: "codex-fixture", displayName: "Codex fixture" }], nextCursor: null } });
+        continue;
+      }
       if (method === "thread/list") {
         let threads = db.threads.slice();
         // cwd accepts one path or a list (the real server resolves each);

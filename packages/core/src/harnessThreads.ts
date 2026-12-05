@@ -120,7 +120,7 @@ export interface ImportHarnessThreadInput {
    */
   prompt?: string;
   /** Runtime to pre-generate the handoff toward (e.g. pi / opencode). */
-  targetRuntimeId?: ID;
+  targetHarness?: ID;
   /** Extra user notes folded into the generated handoff. */
   userNotes?: string;
 }

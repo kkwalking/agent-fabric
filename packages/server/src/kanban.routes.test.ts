@@ -167,7 +167,7 @@ test("board HTTP + terminal websocket end to end with a fake CLI", async () => {
 
     // Replay or a live chunk must carry the fake agent's marker.
     const restoredText =
-      Buffer.from(restore.data, "base64").toString("utf8") +
+      restore.data +
       frames.filter((frame) => frame.kind === "binary").map((frame) => frame.value).join("");
     if (!restoredText.includes("FAKE_CLAUDE_TUI")) {
       await new Promise<void>((resolve, reject) => {

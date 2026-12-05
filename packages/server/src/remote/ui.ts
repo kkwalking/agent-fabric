@@ -11,7 +11,7 @@ textarea{width:100%;height:5rem}pre{white-space:pre-wrap;overflow-wrap:anywhere;
 <main id="console" hidden>
 <button id="forget" type="button">Forget this browser</button>
 <form id="start"><h2>Start a task</h2>
-<label>Workspace <select id="workspace" required></select></label><label>Runtime <select id="runtime" required></select></label>
+<label>Workspace <select id="workspace" required></select></label><label>Harness <select id="runtime" required></select></label>
 <label for="prompt">Instruction</label><textarea id="prompt" maxlength="12000" required></textarea><button id="startButton">Start task</button></form>
 <section><h2>Tasks</h2><label>Task <select id="tasks"></select></label><label>Run <select id="runs"></select></label>
 <button id="refresh">Refresh</button><button id="stop" disabled>Stop run</button><p id="status"></p>
@@ -46,9 +46,9 @@ function select(id, rows, label, wanted) {
   if (rows.some(x => x.id === old)) box.value = old;
 }
 async function catalog(wanted) {
-  const {workspaces,runtimes,tasks} = await rpc("catalog");
+  const {workspaces,harnesses,tasks} = await rpc("catalog");
   select("workspace", workspaces, x=>x.name);
-  select("runtime", runtimes, x=>x.name + " (" + x.kind + ")");
+  select("runtime", harnesses, x=>x.name + " (" + x.kind + ")");
   select("tasks", tasks, x=>x.title, wanted);
 }
 function switchRun(id) {
@@ -138,7 +138,7 @@ async function mutate(op, args, field) {
     throw e;
   } finally { write=false;el("startButton").disabled=false;void updates(); }
 }
-el("start").addEventListener("submit",guard(()=>mutate("start",{workspaceId:el("workspace").value,runtimeId:el("runtime").value,prompt:el("prompt").value},"prompt")));
+el("start").addEventListener("submit",guard(()=>mutate("start",{workspaceId:el("workspace").value,harness:el("runtime").value,prompt:el("prompt").value},"prompt")));
 el("continue").addEventListener("submit",guard(()=>mutate("continue",{taskId:el("tasks").value,prompt:el("followup").value},"followup")));
 paired();
 if (deviceKey) guard(async()=>{await catalog();await task();await updates();})();

@@ -27,7 +27,7 @@ test("legacy unified session data is dropped when the store loads (v2 §3)", asy
       runtimeSessions: [],
       // A container-era native-state record an older build left on disk. It is
       // no longer a collection this build knows; loading must not resurrect it.
-      nativeStates: [{ id: "ns_legacy", runtimeId: "rt_legacy", runtimeKind: "pi", path: join(dir, "native-state") }],
+      nativeStates: [{ id: "ns_legacy", harness: "rt_legacy", runtimeKind: "pi", path: join(dir, "native-state") }],
       sessions: [{ id: "ses_1", status: "active", runIds: ["run_1"] }],
       tasks: [{ id: "task_1", title: "t", prompt: "p", sessionId: "ses_1", createdAt: "" }],
       runs: [
@@ -75,7 +75,7 @@ test("local opencode captures the native session through the shared parser (v2 �
 
     const { task, run } = await h.runService.submit({
       prompt: "do local work",
-      runtimeId: runtime.id,
+      harness: runtime.id,
       workspaceId: ws.id,
     });
     const finished = await waitForRun(h.runService, run.id);
@@ -117,7 +117,7 @@ test("cross-harness switch still handoffs, never migrates sessions (v2 §16)", a
 
     const { task, run } = await h.runService.submit({
       prompt: "start the feature on pi",
-      runtimeId: piRuntime.id,
+      harness: piRuntime.id,
       workspaceId: ws.id,
     });
     const first = await waitForRun(h.runService, run.id);
@@ -129,7 +129,7 @@ test("cross-harness switch still handoffs, never migrates sessions (v2 §16)", a
 
     const switched = await h.runService.continueTask(task.id, {
       prompt: "continue on opencode",
-      runtimeId: ocRuntime.id,
+      harness: ocRuntime.id,
       // A handoff is explicit: the client asks for it, the server never
       // generates one as a side effect of sending a message.
       mode: "handoff",

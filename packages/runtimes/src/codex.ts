@@ -467,6 +467,7 @@ function buildArgs(ctx: RuntimeContext): string[] {
         ? "read-only"
         : "workspace-write";
   args.push("--sandbox", sandbox);
+  if (ctx.run.harnessModel) args.push("--model", ctx.run.harnessModel);
   // Native resume: continue the harness's own thread (v6 §4/§5).
   if (ctx.runtimeSession?.nativeSessionRef) {
     args.push("resume", ctx.runtimeSession.nativeSessionRef);

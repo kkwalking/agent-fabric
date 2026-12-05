@@ -61,7 +61,8 @@ export interface EventShardIndex {
 export interface Database {
   providers: Provider[];
   models: Model[];
-  runtimes: Runtime[];
+  /** Opaque prior data; the execution catalog does not read this collection. */
+  runtimes?: Runtime[];
   workspaces: Workspace[];
   tasks: Task[];
   runs: Run[];
@@ -87,7 +88,6 @@ export function emptyDatabase(): Database {
   return {
     providers: [],
     models: [],
-    runtimes: [],
     workspaces: [],
     tasks: [],
     runs: [],
@@ -155,7 +155,6 @@ export class Store {
       this.db = { ...emptyDatabase(), ...data };
       if (!Array.isArray(this.db.providers)) this.db.providers = [];
       if (!Array.isArray(this.db.models)) this.db.models = [];
-      if (!Array.isArray(this.db.runtimes)) this.db.runtimes = [];
       if (!Array.isArray(this.db.workspaces)) this.db.workspaces = [];
       if (!Array.isArray(this.db.tasks)) this.db.tasks = [];
       if (!Array.isArray(this.db.runs)) this.db.runs = [];
@@ -330,23 +329,24 @@ export class Store {
   /* ---------- generic collection helpers ---------- */
 
   list<T>(col: CollectionName): T[] {
-    return this.db[col] as unknown as T[];
+    return (this.db[col] ?? []) as unknown as T[];
   }
 
   get<T extends { id: ID }>(col: CollectionName, id: ID): T | undefined {
-    const arr = this.db[col] as unknown as T[];
+    const arr = this.list<T>(col);
     return arr.find((x) => x.id === id);
   }
 
   async insert<T extends { id: ID }>(col: CollectionName, item: T): Promise<T> {
-    const arr = this.db[col] as unknown as T[];
+    const arr = this.list<T>(col);
+    if (col === "runtimes" && this.db.runtimes === undefined) this.db.runtimes = arr as unknown as Runtime[];
     arr.push(item);
     await this.persist();
     return item;
   }
 
   async update<T extends { id: ID }>(col: CollectionName, id: ID, patch: Partial<T>): Promise<T | undefined> {
-    const arr = this.db[col] as unknown as T[];
+    const arr = this.list<T>(col);
     const idx = arr.findIndex((x) => x.id === id);
     if (idx === -1) return undefined;
     arr[idx] = { ...arr[idx], ...patch };
@@ -355,7 +355,7 @@ export class Store {
   }
 
   async remove(col: CollectionName, id: ID): Promise<boolean> {
-    const arr = this.db[col] as unknown as Array<{ id: ID }>;
+    const arr = this.list<{ id: ID }>(col);
     const idx = arr.findIndex((x) => x.id === id);
     if (idx === -1) return false;
     arr.splice(idx, 1);
