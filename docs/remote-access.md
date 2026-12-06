@@ -13,7 +13,7 @@ console, health check, host WebSocket and a fixed RPC entry point.
 This is a trusted-device feature, not team sharing: the remote browser can run
 natural-language instructions in the explicitly allowed local workspaces through
 the selected Codex, Claude Code or Pi Harness. Use a scratch workspace first.
-The runtime retains its usual permissions and provider configuration. A
+The Harness retains its usual permissions and provider configuration. A
 workspace allowlist is not an OS sandbox, and an agent can include sensitive
 information in its output. Anything in the shared remote console should be
 appropriate for both the paired device and the relay operator.
@@ -37,11 +37,12 @@ node --input-type=module -e '
 '
 ```
 
-On the relay server, run from the checkout after installing dependencies:
+On the relay server, run from the checkout after installing dependencies. Replace
+`REPLACE_WITH_RELAY_KEY_SHA256` with the generated hash, not the raw key:
 
 ```sh
 FABRIC_RELAY_ORIGIN=https://relay.example.com \
-FABRIC_RELAY_HOST_KEY_SHA256=<relayKeySha256> npm run remote:relay
+FABRIC_RELAY_HOST_KEY_SHA256='REPLACE_WITH_RELAY_KEY_SHA256' npm run remote:relay
 ```
 
 Terminate TLS at a reverse proxy on the relay server and pass HTTP and WebSocket
@@ -57,7 +58,7 @@ Docker option from the repository root:
 docker build -f deploy/relay/Dockerfile -t fabric-relay .
 docker run --rm -p 127.0.0.1:8787:8787 \
   -e FABRIC_RELAY_ORIGIN=https://relay.example.com \
-  -e FABRIC_RELAY_HOST_KEY_SHA256=<relayKeySha256> fabric-relay
+  -e FABRIC_RELAY_HOST_KEY_SHA256='REPLACE_WITH_RELAY_KEY_SHA256' fabric-relay
 ```
 
 For local testing only, use `http://127.0.0.1:8787` with the Node command
@@ -124,6 +125,6 @@ code. Use a private tailnet/HTTPS endpoint or your own dedicated TLS reverse
 proxy and authenticate any administrative access independently. Browser pairing
 enables the explicit capability scope, not general administrative access.
 
-### Upgrading from Runtime IDs
+### Upgrading older host configurations
 
-Replace the old runtimeIds allowlist with the corresponding harnesses keys. Preserve only the authorizations you intend to keep. Rebuild the Relay image so it serves the matching browser UI, then restart the host. Use harness and optional harnessModel for direct start RPCs. Desktop pairing configuration is unchanged.
+See the [Host Harness upgrade guide](host-harnesses.md#从旧版升级) before restarting the host. Desktop pairing is separate. Direct start RPCs use `harness` and optionally `harnessModel`.

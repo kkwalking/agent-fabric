@@ -45,8 +45,7 @@ npm start
 ## 使用指南
 
 - [用执行主机上的 Harness，及旧版升级说明](docs/host-harnesses.md)。
-
 - [桌面远程工作台：配对另一台电脑](docs/desktop-remote.md)。使用自建 Relay，无需 VPN。
 - [远程访问：部署自建 Relay 并配对手机浏览器](docs/remote-access.md)。默认关闭，只连接你信任的自建中继。
 - [MCP 派单：让外部 Agent 提交新任务](docs/mcp-delegation.md)。实验功能，默认关闭，仅供受信任的本机客户端使用。
-- [技术参考：架构、CLI、API、打包与测试](docs/technical-reference.md)。
+- [开发与排障：运行、CLI、API 与验证](docs/technical-reference.md)。

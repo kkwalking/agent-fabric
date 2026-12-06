@@ -15,4 +15,4 @@
 
 - Runtime 增删启停已退役。任务用 harness（codex、claude-code、pi、opencode、dsh）和可选 harnessModel（主机报告的精确 ID）。工作区可保存这两个默认值。CLI 用 af harnesses 查看执行主机，af harnesses pi 查模型，af run --harness pi --model 选择模型。
 - 不迁移或删除已有数据库记录。旧任务和输出仍可查阅，但旧 Runtime ID 不再映射为执行权限，也不会触发原生续跑。需要继续的旧任务，请明确选择新 Harness 并发起 Handoff，或新开任务。原生 Harness 中仍可独立找到它自己保存的会话。
-- 在升级启用了 MCP 或手机浏览器 Relay 的主机前，手动把各自的 runtimeIds 改成 harnesses，只填仍应授权的 Harness；workspaceIds 不变。派单客户端改传 harness，并可选传 harnessModel。浏览器 Relay 需重新构建新版镜像，更新浏览器页面。桌面配对文件不用改。
+- 在升级启用了 MCP 或手机浏览器 Relay 的主机前，手动把各自的 runtimeIds 改成 harnesses，只填仍应授权的 Harness；workspaceIds 不变。派单客户端改传 harness，并可选传 harnessModel。浏览器 Relay 需重新构建新版镜像，更新浏览器页面。桌面配对文件不用改。旧版 `remote-access.json` 或 `mcp-delegation.json` 里的字段无效会阻止 Fabric 启动，不只是关闭对应入口。

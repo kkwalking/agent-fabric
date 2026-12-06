@@ -4,7 +4,7 @@
 
 > 实验功能，默认关闭。
 
-外部 Agent 可以把**新的编码任务**交给正在运行的 Agent Fabric，由已配置的 **Codex、Claude Code 或 Pi** Runtime 执行。外部 Agent 不必与执行 Runtime 相同。派单和普通 UI 任务共用 Workspace、Task / Run、取消和恢复机制，不导入调用方会话，也不触发 Handoff。
+外部 Agent 可以把**新的编码任务**交给正在运行的 Agent Fabric，由执行主机上的 **Codex、Claude Code 或 Pi** 执行。调用方可以使用另一种 Harness。派单和普通 UI 任务共用 Workspace、Task / Run、取消和恢复机制，不导入调用方会话，也不触发 Handoff。
 
 默认关闭，仅允许同一台机器上的 CLI 访问。开启步骤：
 
@@ -23,8 +23,8 @@
 
 | 工具 | 用途 |
 | --- | --- |
-| `list_workspaces` | 返回此凭证允许的工作区名称、ID 和可用于派单的 Runtime，不返回宿主机路径。 |
-| `submit_task` | 传入 `workspaceId`、`harness`、`goal` 和唯一 `requestId`，立即返回 Fabric 的 `taskId` / `runId`，后台执行。重试同一提交时复用原 `requestId` 和参数；不同的任务用新 ID。任务记录仍保留时，同键不会重复启动。 |
+| `list_workspaces` | 返回此凭证允许的工作区名称、ID 和可用于派单的 Harness，不返回宿主机路径。 |
+| `submit_task` | 传入 `workspaceId`、`harness`、`goal` 和唯一 `requestId`，可选传 `harnessModel`（精确模型 ID）；不传则由 Harness 决定。提交成功后立即返回 Fabric 的 `taskId` / `runId`，后台执行。重试同一提交时复用原 `requestId` 和参数；不同的任务用新 ID。任务记录仍保留时，同键不会重复启动。 |
 | `get_task` | 按 `runId` 查状态和结果；结束时返回最后一条助手消息（有长度上限）、产物 ID 和可用的错误分类。完整日志在 Fabric 中查看。 |
 | `cancel_task` | 按 `runId` 请求取消；用 `get_task` 确认最终状态，取消不会撤销已经写入工作区的改动。 |
 
@@ -56,8 +56,8 @@ Group findings by priority and include relevant file references.
 
 ### 异步派单与确认表单
 
-- **[Tasks](https://github.com/modelcontextprotocol/ext-tasks)：** `2026-07-28` 客户端在每次相关请求的 `io.modelcontextprotocol/clientCapabilities.extensions` 中声明 `"io.modelcontextprotocol/tasks": {}`。`submit_task` 会返回持久的 MCP Task 句柄；用 `tasks/get` 轮询并取最终 Tool 结果，用 `tasks/cancel` 请求取消。后续请求中 `Mcp-Name` 为 MCP `taskId`。旧客户端及未声明 Tasks 的现代客户端继续得到 Fabric `runId`，用原 Tools 查询和取消；这不是旧版 MCP Tasks 实验。新旧 `submit_task` 共用同一个 `requestId` 幂等键。MCP 句柄按凭证和允许的 Workspace / Runtime 校验；重启不自动重放可能中断的提交，不提供 Task 通知流。
-- **[Elicitation](https://modelcontextprotocol.io/specification/2026-07-28/client/elicitation)：** 现代客户端声明 `elicitation: { "form": {} }` 后可调用 `submit_confirmed_task`，参数同 `submit_task`。表单展示本次工作区、Runtime 和目标，不收集秘密。没有 Tasks 能力时，客户端按标准带 `inputResponses`、`requestState` 和新 JSON-RPC ID 重发原调用；同时声明 Tasks 时，先得到处于 `input_required` 的句柄，从 `tasks/get` 读取表单，再用 `tasks/update` 提交。只在表单 `accept` 且 `confirmed: true` 时启动。拒绝、取消、过期（15 分钟）和篡改都不会启动；已处理的响应不会重复启动。此确认只适用于 `submit_confirmed_task`，不改变原 `submit_task` 的授权方式；两种工具的 `requestId` 独立。
+- **[Tasks](https://github.com/modelcontextprotocol/ext-tasks)：** `2026-07-28` 客户端在每次相关请求的 `io.modelcontextprotocol/clientCapabilities.extensions` 中声明 `"io.modelcontextprotocol/tasks": {}`。`submit_task` 会返回持久的 MCP Task 句柄；用 `tasks/get` 轮询并取最终 Tool 结果，用 `tasks/cancel` 请求取消。后续请求中 `Mcp-Name` 为 MCP `taskId`。旧客户端及未声明 Tasks 的现代客户端继续得到 Fabric `runId`，用原 Tools 查询和取消；这不是旧版 MCP Tasks 实验。新旧 `submit_task` 共用同一个 `requestId` 幂等键。MCP 句柄按凭证和允许的 Workspace / Harness 校验；重启不自动重放可能中断的提交，不提供 Task 通知流。
+- **[Elicitation](https://modelcontextprotocol.io/specification/2026-07-28/client/elicitation)：** 现代客户端声明 `elicitation: { "form": {} }` 后可调用 `submit_confirmed_task`，参数同 `submit_task`。表单展示本次工作区、Harness 和目标，不收集秘密。没有 Tasks 能力时，客户端按标准带 `inputResponses`、`requestState` 和新 JSON-RPC ID 重发原调用；同时声明 Tasks 时，先得到处于 `input_required` 的句柄，从 `tasks/get` 读取表单，再用 `tasks/update` 提交。只在表单 `accept` 且 `confirmed: true` 时启动。拒绝、取消、过期（15 分钟）和篡改都不会启动；已处理的响应不会重复启动。此确认只适用于 `submit_confirmed_task`，不改变原 `submit_task` 的授权方式；两种工具的 `requestId` 独立。
 
 ### 客户端上传（实验）
 
@@ -65,6 +65,6 @@ Group findings by priority and include relevant file references.
 
 工具只返回 `attachmentId` 等元数据。Fabric 管理员可用 REST 管理员凭证从 `GET /api/mcp-attachments/<attachmentId>` 取回原始字节；MCP 凭证不能访问该接口。不会把文件写进工作区、自动传给 Harness 或执行。没有实现 MCP Files 的下载方向。本机协议可用不等于 Claude 生产连接器可用：[Claude 文件传输](https://claude.com/docs/connectors/building/files) 另要求连接器目录、获批域名和合格账号／组织配置。
 
-**安全边界：** 这是受信的本机集成。此凭证可在列出的 Workspace 中启动真实编码 Agent，共享凭证的客户端可查询和取消彼此的派单；工作区许可列表约束可选目录，不是对本机 Runner 的文件系统沙箱。不要反向代理到公网，也不要把含敏感权限的 Runtime 加入许可列表。Fabric 服务须保持运行；连接断开不会取消已接收的任务，服务重启沿用现有的 Run 恢复语义，不承诺自动重放被中断的运行。
+**安全边界：** 这是受信的本机集成。此凭证可在列出的 Workspace 中启动真实编码 Agent，共享凭证的客户端可查询和取消彼此的派单；工作区许可列表约束可选目录，不是对本机 Runner 的文件系统沙箱。不要反向代理到公网，也不要把含敏感权限的 Harness 加入许可列表。Fabric 服务须保持运行；连接断开不会取消已接收的任务，服务重启沿用现有的 Run 恢复语义，不承诺自动重放被中断的运行。
 
-旧版的 runtimeIds 改为 harnesses，只保留原本应授权的 Harness，不扩大权限。submit_task 可选 harnessModel（精确模型 ID）；不传则由 Harness 决定。
+从旧配置升级见[主机 Harness 指南](host-harnesses.md#从旧版升级)。
