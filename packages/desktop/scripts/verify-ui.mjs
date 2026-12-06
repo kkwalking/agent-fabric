@@ -9,7 +9,7 @@
  *
  *   - the rail lists every task under the workspace it belongs to;
  *   - clicking a session opens that task in the main area;
- *   - the rail's "More" panel reaches the pages that no longer have a nav row;
+ *   - the rail opens Settings directly, including native sessions and usage;
  *   - Settings opens, lists its sections, and has the credentials section
  *     (moved out of the top-level nav);
  *   - the interface switches between Chinese and English;
@@ -1585,7 +1585,7 @@ try {
              .map((c) => c.textContent.trim())
              .filter((t) => t.startsWith("Error:"));
            if (errs.length) out.pageErrors.push(p + ": " + errs[0].slice(0, 60));
-           if (!document.querySelector("main h1")) out.pageErrors.push(p + ": no heading");
+           if (!document.querySelector("main h1, main .settings-page-title")) out.pageErrors.push(p + ": no heading");
          }
          return out;
        })()`
@@ -1716,12 +1716,14 @@ try {
            Math.abs(centerY(paneRect) - centerY(pageRect)) < 2);
          const fits = Boolean(paneRect && composerRect && composerRect.width > 0 &&
            composerRect.width <= Math.min(paneRect.width, 680) + 1);
-         return { gate, pills: pills.join(" ‖ "), centeredX, centeredY, fits };
+         const hasExtraCopy = Boolean(page?.querySelector(".new-task-heading p, a[href='/sessions'], .new-task-composer > input"));
+         return { gate, pills: pills.join(" ‖ "), centeredX, centeredY, fits, hasExtraCopy };
        })()`
     );
     check(afterWorkspace.gate === "", `the workspace gate disappears once one exists (${JSON.stringify((afterWorkspace.gate ?? "").slice(0, 60))})`);
     check(afterWorkspace.centeredX && afterWorkspace.centeredY, "the new task composer is centered in the work pane");
     check(afterWorkspace.fits, "the new task composer respects its maximum width and stays inside the pane");
+    check(!afterWorkspace.hasExtraCopy, "the new task page has no subtitle, native sessions prompt, or editable title");
     check(
       /Harness/.test(afterWorkspace.pills ?? ""),
       `the runtime pill is on screen (${JSON.stringify((afterWorkspace.pills ?? "").slice(0, 80))})`
@@ -1732,47 +1734,33 @@ try {
     );
   }
 
-  // 6. The "More" panel reaches the pages that have no nav row.
-  const more = await evaluate(
+  // 6. The sidebar offers Settings directly, with no overflow menu.
+  const railSettings = await evaluate(
     cdp,
-    `(async () => {
-       const trigger = document.querySelector(".rail-menu-trigger");
-       trigger?.click();
-       await new Promise((r) => setTimeout(r, 400));
-       const menu = document.querySelector(".rail-menu");
-       const items = menu ? [...menu.querySelectorAll(".rail-menu-item")].map((b) => b.textContent.trim()) : [];
-       const rect = menu?.getBoundingClientRect();
-       const onScreen = rect ? rect.width > 120 && rect.right <= window.innerWidth + 1 && rect.left >= -1 : false;
-       return { items, onScreen };
+    `(() => {
+       const trigger = document.querySelector(".rail-settings");
+       return { label: trigger?.getAttribute("aria-label"), noOverflow: !document.querySelector(".rail-menu-trigger, .rail-menu") };
      })()`
   );
-  // The overflow menu is a fixed, ordered set of pages. Assert the exact
-  // entries rather than a count: a bare threshold both mis-reports a menu that
-  // legitimately shrank and stays green if one page disappears while another
-  // arrives in its place. Each entry may read in either UI language, since the
-  // language check runs later in this same session.
-  const railMenuEntries = [
-    ["原生会话", "Native sessions"],
-    ["交接", "Handoffs"],
-    ["用量", "Usage"],
-    ["设置", "Settings"],
-  ];
-  check(
-    more.items.length === railMenuEntries.length &&
-      more.items.every((label, i) => railMenuEntries[i].includes(label)),
-    `rail menu lists exactly ${railMenuEntries.length} entries: ${more.items.join(", ")}`
-  );
-  check(more.onScreen, "the rail menu is fully on screen");
+  check(/^(设置|Settings)$/.test(railSettings.label ?? "") && railSettings.noOverflow,
+    "the rail opens Settings directly and has no More menu");
 
   // 7. Settings opens with the supported sections.
   const settings = await evaluate(
     cdp,
     `(async () => {
-       const item = [...document.querySelectorAll(".rail-menu-item")].find((b) => /设置|Settings/i.test(b.textContent));
-       item?.click();
+       document.querySelector(".rail-settings")?.click();
        await new Promise((r) => setTimeout(r, 1200));
        const sections = [...document.querySelectorAll(".settings-nav-cell")].map((b) => b.textContent.trim());
        const panel = Boolean(document.querySelector(".settings-panel"));
+       const embedded = {};
+       for (const [section, selector] of [["sessions", ".native-sessions"], ["usage", ".usage-report"]]) {
+         const cell = [...document.querySelectorAll(".settings-nav-cell")].find((b) => section === "sessions"
+           ? /原生会话|Native sessions/i.test(b.textContent) : /用量|Usage/i.test(b.textContent));
+         cell?.click();
+         await new Promise((r) => setTimeout(r, 1000));
+         embedded[section] = location.pathname === "/settings/" + section && Boolean(document.querySelector(".settings-body " + selector));
+       }
        const trashNav = [...document.querySelectorAll(".settings-nav-cell")]
          .find((b) => /回收站|Trash/i.test(b.textContent));
        if (trashNav) {
@@ -1786,7 +1774,7 @@ try {
        await new Promise((r) => setTimeout(r, 1000));
        return {
          panel,
-         sections,
+         sections, embedded,
          trashNav: Boolean(trashNav),
          trashTitle,
          trashRows,
@@ -1796,6 +1784,8 @@ try {
      })()`
   );
   check(settings.panel, `settings panel opens with ${settings.sections.length} sections: ${settings.sections.join(", ")}`);
+  check(settings.embedded.sessions && settings.embedded.usage, "Native sessions and Usage both render inside Settings");
+  check(!settings.sections.some((label) => /交接|Handoffs/i.test(label)), "Handoffs has no global navigation entry");
   check(!settings.sections.some((s) => /凭据|credential/i.test(s)), `source credentials are gone from settings (${settings.sections.join(", ")})`);
   check(
     !settings.sections.some((s) => /^(自动重试|Automatic retry)$/i.test(s)),
@@ -1896,7 +1886,7 @@ try {
          await new Promise((r) => setTimeout(r, 1200));
          const main = document.querySelector("main");
          return {
-           heading: main?.querySelector("h1")?.textContent?.trim() ?? null,
+           heading: main?.querySelector("h1, .settings-page-title")?.textContent?.trim() ?? null,
            textLen: (main?.innerText ?? "").length,
            // ErrorBox renders a red-bordered .card, not an .error-box, and has no
            // ARIA role: match its text so this check cannot pass vacuously.
@@ -2147,13 +2137,7 @@ try {
     cdp,
     `(async () => {
        const out = { sections: [] };
-       // Opening the panel the way a user does: the rail's "More" trigger, then
-       // the Settings entry inside it. Pushing the URL directly only works
-       // while the panel is already mounted — on the first page it is not.
-       document.querySelector(".rail-menu-trigger")?.click();
-       await new Promise((r) => setTimeout(r, 400));
-       [...document.querySelectorAll(".rail-menu-item")]
-         .find((b) => /设置|Settings/.test((b.textContent ?? "").trim()))?.click();
+       document.querySelector(".rail-settings")?.click();
        const waitForPanel = async () => {
          for (let i = 0; i < 40; i++) {
            if (document.querySelector(".settings-header")) return true;
@@ -2638,36 +2622,31 @@ try {
        return { unwrapped, counts, total: Object.values(counts).reduce((a, b) => a + b, 0) };
      })()`
   );
-  // 9b-1r. The rail's header offers exactly the actions it can perform, and the
-  //        filter toggle says which panel it opens. A "search" button used to
-  //        sit here that only navigated to the task list, and the filter toggle
-  //        wore the same grid glyph as the Kanban button right above it.
+  // The inbox toggle lives next to the sidebar collapse control, not in the workspace header.
   const railActions = await evaluate(
     cdp,
     `(async () => {
-       const buttons = [...document.querySelectorAll(".rail-head-actions button")];
-       const filter = buttons.find((b) => b.getAttribute("aria-controls") === "rail-filters");
-       const out = {
-         count: buttons.length,
-         labels: buttons.map((b) => b.getAttribute("aria-label")),
-         hasSearch: buttons.some((b) => /搜索|Search/i.test(b.getAttribute("aria-label") ?? "")),
-         expandedBefore: filter?.getAttribute("aria-expanded"),
-       };
-       filter?.click();
+       const toggle = document.querySelector(".brand-actions .rail-mode-toggle");
+       const positioned = toggle?.nextElementSibling?.classList.contains("sidebar-toggle");
+       const initial = toggle?.getAttribute("aria-pressed");
+       if (initial === "true") toggle?.click();
+       toggle?.click();
+       await new Promise((r) => setTimeout(r, 700));
+       const pressed = toggle?.getAttribute("aria-pressed");
+       const sections = [...document.querySelectorAll("[data-inbox-section]")].map((el) => el.dataset.inboxSection);
+       const counts = [...document.querySelectorAll("[data-inbox-section] .ws-group-count")].map((el) => Number(el.textContent));
+       const storedInbox = localStorage.getItem("agentfabric.sessionListMode");
+       const noFilter = !document.querySelector("#rail-filters, .rail-head-actions button[aria-controls]");
+       toggle?.click();
        await new Promise((r) => setTimeout(r, 500));
-       out.panel = Boolean(document.getElementById("rail-filters"));
-       out.expandedAfter = filter?.getAttribute("aria-expanded");
-       return out;
+       return { positioned, pressed, sections, counts, noFilter, storedInbox,
+         restored: toggle?.getAttribute("aria-pressed") === "false" && !document.querySelector(".session-inbox") };
      })()`
   );
-  check(
-    railActions.hasSearch === false && railActions.panel === true,
-    `the rail header only offers actions it can perform (${JSON.stringify(railActions.labels)}, panel: ${railActions.panel})`
-  );
-  check(
-    railActions.expandedBefore === "false" && railActions.expandedAfter === "true",
-    `the filter toggle announces the panel it controls (${railActions.expandedBefore} → ${railActions.expandedAfter})`
-  );
+  check(railActions.positioned && railActions.noFilter, "the switch is left of the collapse button and the old filter is gone");
+  check(railActions.pressed === "true" && railActions.sections.join(",") === "pending,running,later,done" &&
+    railActions.counts.length === 4 && railActions.counts.every(Number.isFinite), "the inbox shows its four buckets with counts");
+  check(railActions.storedInbox === "inbox" && railActions.restored, "the inbox preference persists and the same switch restores workspaces");
 
   // 9b-1q. A dialog is announced as one: role, modal, and a name taken from the
   //        text a sighted user can see. The name used to be a copy passed in as

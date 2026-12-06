@@ -101,6 +101,20 @@ export const CONFIG_SCHEMA = {
         },
       },
     },
+    taskTitles: {
+      type: "object",
+      title: "Conversation titles",
+      additionalProperties: false,
+      properties: {
+        enabled: { type: "boolean", default: false },
+        providerId: { type: "string", minLength: 1 },
+        modelId: {
+          type: "string",
+          minLength: 1,
+          description: "Model that receives the start of the first message to name a new workbench conversation. Unset: no additional model request.",
+        },
+      },
+    },
     notifications: {
       type: "object",
       title: "Notifications",

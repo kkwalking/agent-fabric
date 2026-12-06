@@ -31,12 +31,10 @@ export interface Route {
     | "trash"
     | "runs"
     | "run"
-    | "sessions"
     | "agents"
     | "kanban"
     | "handoffs"
     | "handoff"
-    | "usage"
     | "settings";
   id?: string;
   /** Which page of the settings panel; only for `settings`. */
@@ -52,6 +50,8 @@ export type SettingsSection =
   | "llm"
   | "proxy"
   | "notifications"
+  | "sessions"
+  | "usage"
   | "trash"
   | "about";
 
@@ -60,6 +60,8 @@ const SETTINGS_SECTIONS: ReadonlyArray<SettingsSection> = [
   "llm",
   "proxy",
   "notifications",
+  "sessions",
+  "usage",
   "trash",
   "about",
 ];
@@ -73,7 +75,6 @@ const PATH_VIEWS: Record<string, Route["view"]> = {
   "/tasks": "tasks",
   "/trash": "trash",
   "/runs": "runs",
-  "/sessions": "sessions",
   // AGENT_UI_HIDDEN: Agents 页隐藏期间，直接访问 /agents 回落到任务列表；
   // 与 App.tsx 的两处标记一起恢复。
   // "/agents": "agents",
@@ -82,7 +83,6 @@ const PATH_VIEWS: Record<string, Route["view"]> = {
   // dropping an open tab on the task list after the rename.
   "/board": "kanban",
   "/handoffs": "handoffs",
-  "/usage": "usage",
   "/settings": "settings",
 };
 
@@ -107,5 +107,8 @@ export function parsePath(path: string): Route {
   // task list.
   if (parts[0] === "proxy") return { view: "settings", section: "proxy" };
   if (parts[0] === "llm") return { view: "settings", section: "llm" };
+  if (parts.length === 1 && (parts[0] === "sessions" || parts[0] === "usage")) {
+    return { view: "settings", section: parts[0] };
+  }
   return { view: "tasks" };
 }

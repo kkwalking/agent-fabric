@@ -355,6 +355,16 @@ export interface StageOutcome {
 /* Task                                                               */
 /* ------------------------------------------------------------------ */
 
+export type SessionInboxSection = "pending" | "running" | "later" | "done";
+export type SessionInboxAction = "pending" | "later" | "done";
+
+export interface SessionInboxDisposition {
+  state: Exclude<SessionInboxAction, "pending">;
+  at: string;
+  /** The last run (and, for an interactive run, turn) that the user handled. */
+  through: string;
+}
+
 export interface Task {
   id: ID;
   title: string;
@@ -370,6 +380,8 @@ export interface Task {
   timeoutMs?: number;
   policy?: ExecutionPolicy;
   metadata?: Record<string, unknown>;
+  /** User triage, independent of agent execution and Kanban columns. */
+  inboxDisposition?: SessionInboxDisposition;
   /** Execution state projected by the board's session tracking. */
   execution?: TaskExecution;
   /**
@@ -1049,6 +1061,8 @@ export interface AppConfig {
      */
     modelId?: string;
   };
+  /** Optional explicit model for naming new workbench conversations. */
+  taskTitles?: { providerId?: string; modelId?: string; enabled?: boolean };
   notifications?: NotificationConfig;
   /**
    * Providers and their models. The file is the source: saving the LLM page

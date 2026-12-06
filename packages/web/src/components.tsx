@@ -6,7 +6,7 @@ import { navigate } from "./router";
 
 export type IconName =
   | "grid"
-  | "funnel"
+  | "inbox"
   | "play"
   | "history"
   | "cloud"
@@ -57,12 +57,8 @@ const iconPaths: Record<IconName, ReactNode> = {
       <rect x="14" y="14" width="7" height="7" rx="1.5" />
     </>
   ),
-  // A funnel, not a grid: the rail's toggle reveals the workspace *filters*,
-  // and it used to share the grid glyph with the Kanban button directly above it.
-  funnel: (
-    <>
-      <path d="M3 4.5h18l-7 8.5v6.2l-4 1.8v-8z" />
-    </>
+  inbox: (
+    <path d="M3 15l3-10h12l3 10v4H3z M3 15h5l1.5 2h5l1.5-2H21" />
   ),
   play: (
     <>

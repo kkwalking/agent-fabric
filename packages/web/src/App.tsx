@@ -5,7 +5,8 @@ import type { MessageKey } from "./i18n";
 import { navigate, parsePath, usePath, type Route, type SettingsSection } from "./router";
 import { BrandMark } from "./brand";
 import { WorkspaceTaskList } from "./views/WorkspaceTaskList";
-import { RailMenu } from "./views/RailMenu";
+import { invalidateApiCache } from "./api";
+import { notifyTasksChanged } from "./appEvents";
 
 /**
  * Every view is its own chunk: the shell (sidebar, router) is what a page load
@@ -27,11 +28,9 @@ const RunDetailView = load(() => import("./views/Runs"), "RunDetailView");
 const TasksView = load(() => import("./views/Tasks"), "TasksView");
 const TrashView = load(() => import("./views/Trash"), "TrashView");
 const NewTaskView = load(() => import("./views/NewTask"), "NewTaskView");
-const SessionsView = load(() => import("./views/Sessions"), "SessionsView");
 const TaskThreadView = load(() => import("./views/TaskThread"), "TaskThreadView");
 const HandoffsView = load(() => import("./views/Handoffs"), "HandoffsView");
 const HandoffDetailView = load(() => import("./views/Handoffs"), "HandoffDetailView");
-const UsageView = load(() => import("./views/Usage"), "UsageView");
 // The settings panel is its own chunk: it is opened deliberately, and it is
 // the only view that writes the configuration file.
 const SettingsPanel = load(() => import("./views/Settings"), "SettingsView");
@@ -50,9 +49,7 @@ const VIEW_IMPORTERS: Array<() => Promise<unknown>> = [
   () => import("./views/NewTask"),
   () => import("./views/Runs"),
   () => import("./views/Llm"),
-  () => import("./views/Sessions"),
   () => import("./views/Handoffs"),
-  () => import("./views/Usage"),
 ];
 
 /**
@@ -195,13 +192,28 @@ function useSettingsReturn(open: boolean): { close: () => void } {
       const target = where.current;
       // Never navigate back into the panel, and never request the page already
       // showing: `navigate` ignores that, which would leave the panel up.
-      const safe = target && !target.startsWith("/settings") ? target : "/tasks";
+      const safe = target && parsePath(target).view !== "settings" ? target : "/tasks";
       navigate(safe);
     },
   };
 }
 
 export function App() {
+  useEffect(() => {
+    const stream = new EventSource("/api/tasks/title-events/stream");
+    stream.onopen = () => {
+      // Catch up after an event missed during a remote connection drop.
+      invalidateApiCache();
+      notifyTasksChanged();
+    };
+    stream.onmessage = ({ data }) => {
+      const { taskId } = JSON.parse(data) as { taskId: string };
+      invalidateApiCache();
+      notifyTasksChanged({ taskId });
+    };
+    return () => stream.close();
+  }, []);
+
   const language = useLanguageState();
   const t = language.t;
   const path = usePath();
@@ -228,9 +240,14 @@ export function App() {
     setSettingsOpen(parsed.view === "settings");
     writeSettingsOpen(parsed.view === "settings");
   }, [parsed.view]);
-  // The rail's filter row.
-  const [filtersOpen, setFiltersOpen] = useState(false);
-  const [filterPinnedOnly, setFilterPinnedOnly] = useState(false);
+  const [inboxMode, setInboxMode] = useState(() => {
+    try { return window.localStorage.getItem("agentfabric.sessionListMode") === "inbox"; }
+    catch { return false; }
+  });
+  useEffect(() => {
+    try { window.localStorage.setItem("agentfabric.sessionListMode", inboxMode ? "inbox" : "workspace"); }
+    catch { /* A preference must not break the sidebar. */ }
+  }, [inboxMode]);
   const [newWorkspaceOpen, setNewWorkspaceOpen] = useState(false);
   const [sidebarCollapsed, setSidebarCollapsed] = useState<boolean>(() => {
     try {
@@ -397,6 +414,15 @@ export function App() {
           {!sidebarCollapsed && (
             <span className="brand-actions">
               <button
+                className="icon-btn rail-mode-toggle"
+                title={t(inboxMode ? "sidebar.showWorkspaces" : "sidebar.showInbox")}
+                aria-label={t("sidebar.inbox")}
+                aria-pressed={inboxMode}
+                onClick={() => setInboxMode((mode) => !mode)}
+              >
+                <Icon name={inboxMode ? "folder" : "inbox"} size={16} />
+              </button>
+              <button
                 className="icon-btn sidebar-toggle"
                 title={t("nav.collapse")}
                 aria-label={t("nav.collapse")}
@@ -409,9 +435,7 @@ export function App() {
           )}
         </div>
 
-        {/* The rail is the app's primary navigation: Tasks, grouped by the
-            workspace they run in. Everything else is behind `RailMenu`, and the
-            main area shows a Task or the new-task form. */}
+        {/* The rail is the app's primary navigation for sessions and Kanban. */}
         {!sidebarCollapsed && (
           <>
             {/* The one action every session starts with, given the weight it has
@@ -434,21 +458,8 @@ export function App() {
               <span>{t("nav.kanban")}</span>
             </button>
             <div className="rail-head">
-              <span className="rail-head-title">{t("sidebar.workspaces")}</span>
+              <span className="rail-head-title">{t(inboxMode ? "sidebar.inbox" : "sidebar.workspaces")}</span>
               <span className="rail-head-actions">
-                {/* No search button: it navigated to the full task list, which
-                    is not search. The task list is reachable from the overflow
-                    menu, where the other destinations live. */}
-                <button
-                  className="icon-btn"
-                  title={t("sidebar.filter")}
-                  aria-label={t("sidebar.filter")}
-                  aria-expanded={filtersOpen}
-                  aria-controls="rail-filters"
-                  onClick={() => setFiltersOpen((open) => !open)}
-                >
-                  <Icon name="funnel" size={15} />
-                </button>
                 {/* The one action that creates a workspace, given a `+` like
                     the reference UI. New tasks start from the full-width
                     新会话 button above; this entry point belongs to the
@@ -463,18 +474,10 @@ export function App() {
                 </button>
               </span>
             </div>
-            <nav className="rail-scroll" aria-label={t("sidebar.workspaces")}>
-              {filtersOpen && (
-                <div className="rail-filters" id="rail-filters">
-                  <label>
-                    <input type="checkbox" checked={filterPinnedOnly} onChange={(e) => setFilterPinnedOnly(e.target.checked)} />
-                    {t("sidebar.filterPinned")}
-                  </label>
-                </div>
-              )}
+            <nav className="rail-scroll" aria-label={t(inboxMode ? "sidebar.inbox" : "sidebar.workspaces")}>
               <WorkspaceTaskList
                 activeTaskId={route.view === "task" ? route.id : undefined}
-                pinnedOnly={filterPinnedOnly}
+                mode={inboxMode ? "inbox" : "workspace"}
               />
             </nav>
           </>
@@ -512,7 +515,16 @@ export function App() {
           </div>
         )}
 
-        <RailMenu currentPath={path} />
+        <button
+          className={`nav-item rail-settings ${route.view === "settings" ? "active" : ""}`}
+          onClick={() => navigate("/settings")}
+          aria-current={route.view === "settings" ? "page" : undefined}
+          aria-label={t("nav.settings")}
+          title={t("nav.settings")}
+        >
+          <Icon name="gear" size={15} />
+          <span>{t("nav.settings")}</span>
+        </button>
       </aside>
       {/* The divider between the two panes. It is only meaningful while the rail
           is expanded: the collapsed rail is a fixed icon column, so its width is
@@ -552,12 +564,10 @@ export function App() {
         {route.view === "task-lifecycle" && route.id && <TaskLifecycleView key={route.id} taskId={route.id} />}
         {route.view === "runs" && <RunsView />}
         {route.view === "run" && route.id && <RunDetailView key={route.id} runId={route.id} />}
-        {route.view === "sessions" && <SessionsView />}
         {/* AGENT_UI_HIDDEN: 与上面侧边栏的 Agents 导航一起恢复。 */}
         {route.view === "kanban" && <KanbanView />}
         {route.view === "handoffs" && <HandoffsView />}
         {route.view === "handoff" && route.id && <HandoffDetailView key={route.id} handoffId={route.id} />}
-        {route.view === "usage" && <UsageView />}
         {/* The settings panel is a modal over whatever view is behind it, so
             closing it returns to where the user was instead of a blank page. */}
         {route.view === "settings" && (

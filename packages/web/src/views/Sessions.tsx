@@ -34,7 +34,7 @@ export function workspaceLabels(workspaces: any[], fallback = "workspace"): Map<
 }
 
 /**
- * Sessions (/sessions): local harness thread discovery (v6 §6/§11, v7
+ * Sessions (/settings/sessions): local harness thread discovery (v6 §6/§11, v7
  * §9/§11) on its own page. Work that started in an external harness on
  * this machine — Claude Code sessions, Codex threads — is listed per
  * harness tab and adopted on demand: reading a thread never re-runs the
@@ -66,10 +66,7 @@ export function SessionsView() {
   const labels = workspaceLabels(workspaceList, t("sessions.filter.workspaceFallback"));
 
   return (
-    <div className="new-task">
-      <h1>{t("sessions.title")}</h1>
-      <p className="sub">{t("sessions.subtitle")}</p>
-
+    <div className="native-sessions">
       <div className="tab-bar">
         {HARNESS_THREAD_SOURCES.map((src) => (
           <button

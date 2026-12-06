@@ -34,6 +34,60 @@ const API_FORMATS: Array<{ value: string; label: string }> = [
   { value: "custom", label: "自定义" },
 ];
 
+interface TaskTitleConfig {
+  enabled?: boolean;
+  providerId?: string;
+  modelId?: string;
+}
+
+function TaskTitleModelSetting({ models, providers }: { models: ModelRow[]; providers: ProviderRow[] }) {
+  const t = useT();
+  const config = useAsync<{ taskTitles?: TaskTitleConfig }>((force) => get("/api/config", undefined, force), []);
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const available = models.flatMap((model) => {
+    const provider = providers.find((p) => p.id === model.providerId);
+    return model.enabled && provider?.enabled && provider.type !== "custom"
+      ? [{ model, provider, key: JSON.stringify([provider.id, model.id]) }] : [];
+  });
+  const selected = config.data?.taskTitles;
+  const current = selected?.enabled
+    ? JSON.stringify([selected.providerId, selected.modelId]) : "";
+
+  async function save(key: string) {
+    const match = available.find((row) => row.key === key);
+    setSaving(true);
+    setError(null);
+    try {
+      await put("/api/config", { taskTitles: match
+        ? { enabled: true, providerId: match.provider.id, modelId: match.model.id }
+        : { enabled: false } });
+      config.reload();
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  return (
+    <div className="card">
+      <label className="row">
+        <span className="grow">{t("llm.taskTitleModel")}</span>
+        <select value={current} disabled={!config.data || saving} onChange={(event) => void save(event.target.value)}>
+          <option value="">{t("llm.taskTitleModel.off")}</option>
+          {current && !available.some((row) => row.key === current) &&
+            <option value={current} disabled>{t("llm.taskTitleModel.unavailable")}</option>}
+          {available.map(({ model, provider, key }) =>
+            <option key={key} value={key}>{provider.name} · {model.alias ?? model.name}</option>)}
+        </select>
+      </label>
+      <p className="sub">{t("llm.taskTitleModel.info")}</p>
+      <ErrorBox message={error ?? config.error} />
+    </div>
+  );
+}
+
 const formatLabel = (value?: string) => API_FORMATS.find((f) => f.value === value)?.label ?? value ?? "-";
 
 /* ------------------------------------------------------------------ */
@@ -112,6 +166,7 @@ export function LlmView({ embedded = false }: { embedded?: boolean } = {}) {
         <p className="sub">{t("llm.subtitle")}</p>
       )}
       <ErrorBox message={error} />
+      <TaskTitleModelSetting models={models.data ?? []} providers={providers.data ?? []} />
 
       {(providers.data ?? []).length === 0 ? (
         <div className="card muted">{providers.loading ? t("common.loading") : t("llm.empty")}</div>

@@ -1,4 +1,5 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import type { SessionInboxAction, SessionInboxSection } from "../../../core/src/types";
 import { del, fmtDateTime, fmtRelative, get, patch, put } from "../api";
 import {
   TASKS_CHANGED_EVENT,
@@ -28,6 +29,9 @@ import { navigate } from "../router";
  */
 const INITIAL_VISIBLE = 6;
 const EXPAND_STEP = 10;
+const INBOX_SECTIONS = ["pending", "running", "later", "done"] as const;
+const INBOX_RUN_EVENTS = new Set(["run.started", "run.phase", "run.completed", "run.failed", "run.cancelled", "run.timeout"]);
+const INBOX_ACTIONS = ["pending", "later", "done"] as const;
 
 /**
  * Pinned sessions, kept in this browser.
@@ -61,6 +65,8 @@ interface TaskRow {
   workspaceId?: string;
   createdAt?: string;
   metadata?: { lastActivityAt?: string };
+  inboxStatus?: SessionInboxSection;
+  inboxAt?: string;
 }
 
 interface WorkspaceRow {
@@ -77,6 +83,7 @@ interface Group {
   tasks: TaskRow[];
   /** Newest activity in the group, for ordering the groups themselves. */
   latest: number;
+  inboxStatus?: SessionInboxSection;
 }
 
 /**
@@ -122,7 +129,7 @@ function tooltipFor(key: string, byId: Map<string, WorkspaceRow>): string {
 
 /** Sorts by the newest sign of life a Task has: last activity, else creation. */
 function taskTime(task: TaskRow): number {
-  for (const raw of [task.metadata?.lastActivityAt, task.createdAt]) {
+  for (const raw of [task.inboxAt, task.metadata?.lastActivityAt, task.createdAt]) {
     if (!raw) continue;
     const time = Date.parse(raw);
     if (!Number.isNaN(time)) return time;
@@ -132,16 +139,15 @@ function taskTime(task: TaskRow): number {
 
 /** The timestamp shown next to a row, in the same order as `taskTime`. */
 function taskStamp(task: TaskRow): string | undefined {
-  return task.metadata?.lastActivityAt ?? task.createdAt;
+  return task.inboxAt ?? task.metadata?.lastActivityAt ?? task.createdAt;
 }
 
 export function WorkspaceTaskList({
   activeTaskId,
-  pinnedOnly = false,
+  mode = "workspace",
 }: {
   activeTaskId?: string;
-  /** Show only sessions this browser has pinned. */
-  pinnedOnly?: boolean;
+  mode?: "workspace" | "inbox";
 } = {}) {
   const t = useT();
   const [tasks, setTasks] = useState<TaskRow[]>([]);
@@ -164,6 +170,11 @@ export function WorkspaceTaskList({
   const [renameDraft, setRenameDraft] = useState("");
   const [confirmDeleteTask, setConfirmDeleteTask] = useState<TaskRow | null>(null);
   const [rowError, setRowError] = useState<string | null>(null);
+  const [movingTaskId, setMovingTaskId] = useState<string | null>(null);
+  const listPath = mode === "inbox" ? "/api/session-inbox" : "/api/tasks";
+  const requestVersion = useRef(0);
+  const desiredPath = useRef(listPath);
+  desiredPath.current = listPath;
   const menuRootRef = useRef<HTMLDivElement | null>(null);
 
   // A click anywhere outside the open menu closes it; Escape does too. The
@@ -196,35 +207,71 @@ export function WorkspaceTaskList({
    * labels and the grouping, which come from `/api/workspaces`. Refreshing only
    * the tasks left the old label on screen after a rename.
    */
-  const reload = async () => {
-    const [taskRows, workspaceRows] = await Promise.all([
-      get<TaskRow[]>("/api/tasks", undefined, true).catch(() => null),
-      get<WorkspaceRow[]>("/api/workspaces", undefined, true).catch(() => null),
-    ]);
-    if (taskRows) setTasks(taskRows);
-    if (workspaceRows) setWorkspaces(workspaceRows);
+  const reload = useCallback(async (force = true) => {
+    if (desiredPath.current !== listPath) return;
+    const version = ++requestVersion.current;
+    try {
+      const [taskRows, workspaceRows] = await Promise.all([
+        get<TaskRow[]>(listPath, undefined, force),
+        get<WorkspaceRow[]>("/api/workspaces", undefined, force),
+      ]);
+      if (version !== requestVersion.current || desiredPath.current !== listPath) return;
+      setTasks(taskRows);
+      setWorkspaces(workspaceRows);
+      setError(null);
+    } catch (error) {
+      if (version === requestVersion.current && desiredPath.current === listPath) setError(error instanceof Error ? error.message : String(error));
+    }
+  }, [listPath]);
+
+  useEffect(() => {
+    setMenuTaskId(null);
+    setGroupMenuKey(null);
+  }, [mode]);
+  useEffect(() => {
+    void reload(mode === "inbox");
+    const changed = () => { void reload(); };
+    window.addEventListener(TASKS_CHANGED_EVENT, changed);
+    window.addEventListener(WORKSPACES_CHANGED_EVENT, changed);
+    return () => {
+      ++requestVersion.current;
+      window.removeEventListener(TASKS_CHANGED_EVENT, changed);
+      window.removeEventListener(WORKSPACES_CHANGED_EVENT, changed);
+    };
+  }, [activeTaskId, mode, reload]);
+
+  useEffect(() => {
+    if (mode !== "inbox") return;
+    const stream = new EventSource("/api/events/stream");
+    let timer: number | undefined;
+    const refresh = () => {
+      if (timer !== undefined) return;
+      timer = window.setTimeout(() => { timer = undefined; void reload(); }, 180);
+    };
+    stream.onopen = refresh; // Also catches up after a reconnect.
+    stream.onmessage = ({ data }) => {
+      if (INBOX_RUN_EVENTS.has((JSON.parse(data) as { type: string }).type)) refresh();
+    };
+    stream.addEventListener("inbox-changed", refresh);
+    return () => {
+      stream.close();
+      if (timer !== undefined) window.clearTimeout(timer);
+    };
+  }, [mode, reload]);
+
+  const moveInInbox = async (task: TaskRow, state: SessionInboxAction) => {
+    setMenuTaskId(null);
+    setMovingTaskId(task.id);
+    setRowError(null);
+    try {
+      await patch(`/api/tasks/${task.id}/inbox`, { state });
+    } catch (e) {
+      setRowError(e instanceof Error ? e.message : String(e));
+    } finally {
+      await reload();
+      setMovingTaskId(null);
+    }
   };
-
-  // Creating a workspace in the rail dialog must make its (empty) group appear
-  // here immediately; no navigation should be needed to see the result.
-  useEffect(() => {
-    const onWorkspacesChanged = () => {
-      void reload();
-    };
-    window.addEventListener(WORKSPACES_CHANGED_EVENT, onWorkspacesChanged);
-    return () => window.removeEventListener(WORKSPACES_CHANGED_EVENT, onWorkspacesChanged);
-  }, []);
-
-  // A board card's first start creates its Task; deleting a card soft-deletes
-  // it. Neither is a navigation, so without this the rail kept its old list
-  // until the user switched views. The board announces those writes.
-  useEffect(() => {
-    const onTasksChanged = () => {
-      void reload();
-    };
-    window.addEventListener(TASKS_CHANGED_EVENT, onTasksChanged);
-    return () => window.removeEventListener(TASKS_CHANGED_EVENT, onTasksChanged);
-  }, []);
 
   const togglePinned = (id: string) => {
     setPinned((prev) => {
@@ -314,41 +361,29 @@ export function WorkspaceTaskList({
     }
   };
 
-  useEffect(() => {
-    let cancelled = false;
-    // Both lists come from the cached GET layer, so remounting this component
-    // (every navigation) does not cost a round trip.
-    Promise.all([
-      get<TaskRow[]>("/api/tasks"),
-      get<WorkspaceRow[]>("/api/workspaces"),
-    ])
-      .then(([taskRows, workspaceRows]) => {
-        if (cancelled) return;
-        setTasks(taskRows ?? []);
-        setWorkspaces(workspaceRows ?? []);
-        setError(null);
-      })
-      .catch((e: unknown) => {
-        if (!cancelled) setError(e instanceof Error ? e.message : String(e));
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [activeTaskId]);
-
   const workspacesById = useMemo(() => new Map(workspaces.map((w) => [w.id, w])), [workspaces]);
 
   const groups = useMemo<Group[]>(() => {
+    const sortTasks = (a: TaskRow, b: TaskRow) =>
+      Number(pinned.has(b.id)) - Number(pinned.has(a.id)) || taskTime(b) - taskTime(a);
+    if (mode === "inbox") {
+      const buckets = new Map<SessionInboxSection, TaskRow[]>(INBOX_SECTIONS.map((state) => [state, []]));
+      for (const task of tasks) if (task.inboxStatus) buckets.get(task.inboxStatus)?.push(task);
+      return INBOX_SECTIONS.map((state) => {
+        const rows = buckets.get(state)!.sort(sortTasks);
+        return {
+          key: `inbox:${state}`, inboxStatus: state, label: t(`sidebar.inbox.${state}`), tasks: rows,
+          latest: rows.length ? taskTime(rows[0]) : 0,
+        };
+      });
+    }
     const byId = workspacesById;
     const buckets = new Map<string, TaskRow[]>();
     // A workspace exists as a record before it has sessions. Showing it with a
     // zero count is what makes "New workspace" in the header visibly do
     // something, and gives the group menu a place to rename/delete it.
-    if (!pinnedOnly) {
-      for (const workspace of byId.values()) buckets.set(workspace.id, []);
-    }
-    const shown = tasks.filter((task) => (pinnedOnly ? pinned.has(task.id) : true));
-    for (const task of shown) {
+    for (const workspace of byId.values()) buckets.set(workspace.id, []);
+    for (const task of tasks) {
       const key = folderFor(task);
       const bucket = buckets.get(key);
       if (bucket) bucket.push(task);
@@ -357,12 +392,7 @@ export function WorkspaceTaskList({
     const built: Group[] = [];
     for (const [key, bucket] of buckets) {
       // Pinned sessions float to the top of their workspace, then recency.
-      bucket.sort((a, b) => {
-        const pinA = pinned.has(a.id) ? 1 : 0;
-        const pinB = pinned.has(b.id) ? 1 : 0;
-        if (pinA !== pinB) return pinB - pinA;
-        return taskTime(b) - taskTime(a);
-      });
+      bucket.sort(sortTasks);
       built.push({
         key,
         label: folderLabel(key, byId, t("sidebar.noWorkspace"), t("sidebar.missingWorkspace")),
@@ -378,7 +408,7 @@ export function WorkspaceTaskList({
       return b.latest - a.latest;
     });
     return built;
-  }, [tasks, workspacesById, pinned, pinnedOnly, t]);
+  }, [tasks, workspacesById, pinned, mode, t]);
 
   if (error) {
     return (
@@ -391,20 +421,20 @@ export function WorkspaceTaskList({
   if (groups.length === 0) {
     return (
       <div className="ws-tree-empty">
-        {tasks.length === 0 ? t("sidebar.noTasks") : t("sidebar.noMatches")}
+        {t("sidebar.noTasks")}
       </div>
     );
   }
 
   return (
-    <div className="ws-tree">
+    <div className={`ws-tree${mode === "inbox" ? " session-inbox" : ""}`}>
       {rowError && (
         <div className="ws-tree-error" role="alert" onClick={() => setRowError(null)} title={t("sidebar.dismiss")}>
           {rowError}
         </div>
       )}
       {groups.map((group) => {
-        const isCollapsed = collapsed[group.key] ?? false;
+        const isCollapsed = collapsed[group.key] ?? (group.inboxStatus === "later" || group.inboxStatus === "done");
         // A workspace opens with its first few sessions; each "show more" adds
         // another page of ten. A workspace smaller than one page shows all of it.
         const limit = shown[group.key] ?? INITIAL_VISIBLE;
@@ -416,7 +446,7 @@ export function WorkspaceTaskList({
         // A retired volume is read-only history: it can be expanded, never mutated.
         const editable = group.key !== "" && workspacesById.get(group.key)?.type !== "volume";
         return (
-          <section className="ws-group" key={group.key || "(none)"}>
+          <section className="ws-group" key={group.key || "(none)"} data-inbox-section={group.inboxStatus}>
             <div
               ref={groupMenuOpen ? groupMenuRef : undefined}
               className={`ws-group-head ${isCollapsed ? "collapsed" : ""} ${groupMenuOpen ? "menu-open" : ""}`}
@@ -438,18 +468,20 @@ export function WorkspaceTaskList({
                     when the group is expanded, closed when collapsed. A
                     separate chevron beside it was a second arrow saying the
                     same thing. */}
-                <Icon name={isCollapsed ? "folder" : "folderOpen"} size={14} className="ws-group-folder" />
+                {group.inboxStatus
+                  ? <Icon name="chevron" size={13} className={`inbox-chevron${isCollapsed ? "" : " expanded"}`} />
+                  : <Icon name={isCollapsed ? "folder" : "folderOpen"} size={14} className="ws-group-folder" />}
                 <span className="ws-group-name">{group.label}</span>
                 <span className="ws-group-count">{group.tasks.length}</span>
               </button>
-              <button
+              {!group.inboxStatus && <button
                 className="ws-group-more"
                 aria-label={t("sidebar.groupActions")}
                 title={t("sidebar.groupActions")}
                 onClick={() => setGroupMenuKey((open) => (open === group.key ? null : group.key))}
               >
                 <Icon name="more" size={14} />
-              </button>
+              </button>}
               {groupMenuOpen && (
                 <div className="ws-task-menu ws-group-menu" role="menu">
                   <button role="menuitem" onClick={() => {
@@ -485,6 +517,9 @@ export function WorkspaceTaskList({
               const isPinned = pinned.has(task.id);
               const menuOpen = menuTaskId === task.id;
               const stamp = taskStamp(task);
+              const context = group.inboxStatus
+                ? folderLabel(folderFor(task), workspacesById, t("sidebar.noWorkspace"), t("sidebar.missingWorkspace"))
+                : undefined;
               return (
                 <div
                   key={task.id}
@@ -494,9 +529,11 @@ export function WorkspaceTaskList({
                   <button
                     className="ws-task"
                     onClick={() => navigate(`/tasks/${task.id}`)}
-                    title={`${task.title}\n${fmtDateTime(stamp)}`}
+                    title={[task.title, context, fmtDateTime(stamp)].filter(Boolean).join("\n")}
+                    aria-current={task.id === activeTaskId ? "page" : undefined}
                   >
                     <span className="ws-task-title">{task.title}</span>
+                    {context && <span className="ws-task-context">{context}</span>}
                   </button>
                   {isPinned && (
                     <span className="ws-pin" title={t("sidebar.pinned")}>
@@ -514,6 +551,14 @@ export function WorkspaceTaskList({
                   </button>
                   {menuOpen && (
                     <div className="ws-task-menu" role="menu">
+                      {group.inboxStatus && group.inboxStatus !== "running" && INBOX_ACTIONS
+                        .filter((state) => state !== group.inboxStatus)
+                        .map((state) => (
+                          <button key={state} role="menuitem" disabled={movingTaskId !== null}
+                            data-inbox-action={state} onClick={() => void moveInInbox(task, state)}>
+                            {t(`sidebar.inbox.move.${state}`)}
+                          </button>
+                        ))}
                       <button role="menuitem" onClick={() => { setMenuTaskId(null); togglePinned(task.id); }}>
                         <Icon name="star" size={13} />
                         {isPinned ? t("sidebar.unpin") : t("sidebar.pin")}

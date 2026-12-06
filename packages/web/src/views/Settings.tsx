@@ -4,6 +4,8 @@ import { ErrorBox, Field, Icon, Modal, type IconName } from "../components";
 import { useI18n } from "../i18n-react";
 import { LlmView } from "./Llm";
 import { TrashView } from "./Trash";
+import { SessionsView } from "./Sessions";
+import { UsageView } from "./Usage";
 import { LANGUAGES, type Language, type MessageKey } from "../i18n";
 import type { SettingsSection } from "../router";
 
@@ -37,6 +39,8 @@ const SECTIONS: SectionDef[] = [
   { id: "llm", label: "settings.nav.llm", icon: "cpu" },
   { id: "proxy", label: "settings.nav.proxy", icon: "cloud" },
   { id: "notifications", label: "settings.nav.notifications", icon: "bell" },
+  { id: "sessions", label: "nav.sessions", icon: "terminal" },
+  { id: "usage", label: "nav.usage", icon: "chart" },
   { id: "trash", label: "settings.nav.trash", icon: "archive" },
   { id: "about", label: "settings.nav.about", icon: "cpu" },
 ];
@@ -94,6 +98,7 @@ export function SettingsView({ section, onSection, onClose }: SettingsProps) {
   const [applying, setApplying] = useState(false);
   const [applyNote, setApplyNote] = useState<string | null>(null);
   const navRef = useRef<HTMLButtonElement | null>(null);
+  const panelRef = useRef<HTMLDivElement | null>(null);
   // Shown when closing with unsaved edits: the edits are not thrown away by a
   // stray Escape or a click outside the dialog.
   const [dirty, setDirty] = useState(false);
@@ -127,7 +132,7 @@ export function SettingsView({ section, onSection, onClose }: SettingsProps) {
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       // Escape first dismisses the unsaved-changes question, if it is open.
-      if (e.key === "Escape") {
+      if (e.key === "Escape" && !panelRef.current?.querySelector(".modal-overlay")) {
         setConfirmClose((asking) => {
           if (asking) return false;
           requestClose();
@@ -216,12 +221,13 @@ export function SettingsView({ section, onSection, onClose }: SettingsProps) {
   };
 
   const current = SECTIONS.find((s) => s.id === section) ?? SECTIONS[0];
+  const dataSection = current.id === "sessions" || current.id === "usage";
 
   return (
     <DirtyContext.Provider value={setDirty}>
     <div className="settings-overlay" role="dialog" aria-modal="true" aria-label={t("settings.title")}>
       <div className="settings-mask" onClick={requestClose} />
-      <div className="settings-panel">
+      <div className="settings-panel" ref={panelRef}>
         <nav className="settings-nav" aria-label={t("settings.title")}>
           <div className="settings-nav-title">{t("settings.title")}</div>
           <div className="settings-nav-list">
@@ -274,8 +280,22 @@ export function SettingsView({ section, onSection, onClose }: SettingsProps) {
           </header>
 
           <div className="settings-body">
-            {error && <ErrorBox message={error} />}
-            {!config && !error && <div className="settings-loading" role="status" />}
+            {!dataSection && error && <ErrorBox message={error} />}
+            {!dataSection && !config && !error && <div className="settings-loading" role="status" />}
+            {current.id === "sessions" && (
+              <section className="settings-page settings-page-wide" aria-labelledby="settings-data-title">
+                <h2 id="settings-data-title" className="settings-page-title">{t("sessions.title")}</h2>
+                <p className="settings-page-desc">{t("sessions.subtitle")}</p>
+                <SessionsView />
+              </section>
+            )}
+            {current.id === "usage" && (
+              <section className="settings-page settings-page-wide" aria-labelledby="settings-data-title">
+                <h2 id="settings-data-title" className="settings-page-title">{t("usage.title")}</h2>
+                <p className="settings-page-desc">{t("usage.subtitle")}</p>
+                <UsageView />
+              </section>
+            )}
             {config && current.id === "general" && <GeneralSection config={config} />}
             {/* Providers and models live in the same file as the other pages
                 (its `providers` section), so they are a section here rather

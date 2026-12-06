@@ -2,7 +2,7 @@ import { useEffect, useState } from "react";
 import { get, post } from "../api";
 import { ErrorBox, Icon, useAsync } from "../components";
 import { checksHarnessAuth, HarnessAuthHint, HarnessModelPicker, useHostHarnesses } from "../components/HostHarnessPicker";
-import { WORKSPACES_CHANGED_EVENT } from "../appEvents";
+import { notifyRunsChanged, WORKSPACES_CHANGED_EVENT } from "../appEvents";
 import { useI18n } from "../i18n-react";
 import { navigate } from "../router";
 
@@ -14,7 +14,6 @@ export function NewTaskView() {
   const workspaces = useAsync<WorkspaceRow[]>((force) => get("/api/workspaces", undefined, force), []);
   const harnesses = useHostHarnesses();
   const [prompt, setPrompt] = useState("");
-  const [title, setTitle] = useState("");
   const [workspaceChoice, setWorkspaceChoice] = useState("");
   const [choice, setChoice] = useState("");
   const [model, setModel] = useState<string | undefined>();
@@ -37,9 +36,10 @@ export function NewTaskView() {
     setBusy(true); setError(null);
     try {
       const result = await post<{ task: { id: string } }>("/api/runs", {
-        prompt: prompt.trim(), title: title.trim() || undefined, workspaceId: workspace.id,
+        prompt: prompt.trim(), titleMode: "auto", workspaceId: workspace.id,
         harness: selected.id, harnessModel: selectedModel || null,
       });
+      notifyRunsChanged({ taskId: result.task.id });
       navigate(`/tasks/${result.task.id}`);
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e)); setBusy(false);
@@ -49,7 +49,6 @@ export function NewTaskView() {
   return <div className="new-task">
     <header className="new-task-heading">
       <h1>{t("newtask.title")}</h1>
-      <p className="sub">{zh ? "在当前执行主机的工作区里，用这台机器上的 Harness 和模型开始任务。" : "Start a task with a Harness and model on the current execution host."}</p>
     </header>
     <ErrorBox message={error ?? workspaces.error ?? harnesses.error} />
     {!workspaces.loading && !workspace && <ErrorBox message={t("newtask.missingWorkspace")} />}
@@ -58,7 +57,6 @@ export function NewTaskView() {
     <div className="composer new-task-composer">
       <textarea rows={3} autoFocus placeholder={t("newtask.prompt.placeholder")} value={prompt}
         onChange={(e) => setPrompt(e.target.value)} onKeyDown={(e) => { if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) void submit(); }} />
-      <input placeholder={t("newtask.title.placeholder")} value={title} onChange={e => setTitle(e.target.value)} />
       <div className="composer-bar">
         {workspace && <select className="pill" value={workspace.id} title={t("newtask.workspace.title")}
           onChange={e => { setWorkspaceChoice(e.target.value); setChoice(""); setModel(undefined); }}>
@@ -78,8 +76,5 @@ export function NewTaskView() {
         </button>
       </div>
     </div>
-    <p className="sub sessions-pointer">{t("newtask.sessions")}{" "}
-      <a href="/sessions" onClick={e => { e.preventDefault(); navigate("/sessions"); }}>{t("newtask.sessions.link")}</a>
-    </p>
   </div>;
 }

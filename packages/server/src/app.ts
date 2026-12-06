@@ -1,3 +1,5 @@
+import { provisionalTaskTitle, TaskTitleJobs } from "./taskTitles.js";
+import { moveSessionInInbox, sessionInboxRows } from "./sessionInbox.js";
 import { isHostHarness } from "@agentfabric/core";
 import { hostHarnesses, hostModels, installed } from "./hostHarnesses.js";
 import express, { type Express, type NextFunction, type Request, type RequestHandler, type Response } from "express";
@@ -41,6 +43,7 @@ import {
   type NewTaskInput,
   type ContinueTaskInput,
   type Run,
+  type KanbanSession,
   type Task,
   type WorkspaceLock,
   KanbanService,
@@ -527,6 +530,15 @@ export async function createServer(options: ServerOptions): Promise<ServerHandle
   const secrets = new SecretService(store);
   const profiles = new ProfileService(store);
   const tasks = new TaskService(store);
+  const taskTitleStreams = new Set<Response>();
+  const titleJobs = new TaskTitleJobs({
+    config: () => store.config(), tasks, models, providers, secrets,
+    updated: (taskId) => {
+      const frame = `data: ${JSON.stringify({ taskId })}\n\n`;
+      for (const res of taskTitleStreams) res.write(frame);
+    },
+  });
+  const inboxChanges = new Set<(taskId: string) => void>();
   const artifacts = new ArtifactService(store);
   const usage = new UsageService(store);
   const handoffs = new HandoffService(store);
@@ -1009,7 +1021,37 @@ export async function createServer(options: ServerOptions): Promise<ServerHandle
   // Live tasks by default; `?deleted=true` serves the recoverable-deleted
   // list (Trash). A deleted task is invisible to task-scoped reads and
   // actions until restored.
+  app.get("/api/tasks/title-events/stream", (req, res) => {
+    sseHeaders(res);
+    taskTitleStreams.add(res);
+    const heartbeat = setInterval(() => res.write(": ping\n\n"), 15000);
+    reqClose(req, res, () => {
+      clearInterval(heartbeat);
+      taskTitleStreams.delete(res);
+    });
+  });
   app.get("/api/tasks", (req, res) => ok(res, tasks.list({ deleted: req.query.deleted === "true" })));
+  const executingInboxRun = (): ((run: Run) => boolean) => {
+    const boardRuns = new Set(store.list<KanbanSession>("kanbanSessions")
+      .filter((row) => row.status === "starting" || row.status === "running").map((row) => row.runId));
+    return (run) => runs.isExecuting(run.id) || boardRuns.has(run.id);
+  };
+  app.get("/api/session-inbox", (_req, res) =>
+    ok(res, sessionInboxRows(tasks.list({ deleted: false }), runs.list(), executingInboxRun())));
+
+  app.patch("/api/tasks/:id/inbox", ah(async (req, res) => {
+    try {
+      const state: unknown = req.body?.state;
+      if (state !== "pending" && state !== "later" && state !== "done") {
+        throw new DomainError("config-invalid", "Inbox state must be pending, later, or done");
+      }
+      await moveSessionInInbox(store, req.params.id, state, executingInboxRun());
+      for (const publish of inboxChanges) publish(req.params.id);
+      ok(res, { ok: true });
+    } catch (e) {
+      failDomain(res, e);
+    }
+  }));
   app.get("/api/tasks/:id", (req, res) => {
     const t = tasks.getLive(req.params.id);
     t ? ok(res, t) : fail(res, new Error("Task not found"), 404);
@@ -1019,6 +1061,7 @@ export async function createServer(options: ServerOptions): Promise<ServerHandle
   app.delete(
     "/api/tasks/:id",
     ah(async (req, res) => {
+      titleJobs.cancel(req.params.id);
       const t = await tasks.softDelete(req.params.id);
       t ? ok(res, t) : fail(res, new Error("Task not found"), 404);
     })
@@ -1062,6 +1105,7 @@ export async function createServer(options: ServerOptions): Promise<ServerHandle
       if (Object.keys(patch).length === 0) {
         return fail(res, new DomainError("config-invalid", "PATCH /api/tasks/:id accepts { title, workspaceId }"), 400);
       }
+      if (patch.title !== undefined) titleJobs.cancel(req.params.id);
       const t = await tasks.update(req.params.id, patch);
       t ? ok(res, t) : fail(res, new Error("Task not found"), 404);
     })
@@ -1209,9 +1253,21 @@ export async function createServer(options: ServerOptions): Promise<ServerHandle
   app.get("/api/runs", (_req, res) => ok(res, runs.list()));
   app.post("/api/runs", async (req, res) => {
     try {
-      const body = req.body as NewTaskInput;
+      const { titleMode, ...body } = req.body as NewTaskInput & { titleMode?: unknown };
       assertNoContainerRunOptions(body);
-      ok(res, await runs.submit(body), 201);
+      if (titleMode !== undefined && titleMode !== "auto") {
+        throw new DomainError("config-invalid", 'titleMode must be "auto" when provided');
+      }
+      const autoTitle = titleMode === "auto" && body.title === undefined;
+      if (autoTitle) {
+        if (typeof body.prompt !== "string" || !body.prompt.trim()) {
+          throw new DomainError("config-invalid", "A first message is required");
+        }
+        body.title = provisionalTaskTitle(body.prompt);
+      }
+      const result = await runs.submit(body);
+      ok(res, result, 201);
+      if (autoTitle) titleJobs.start(result.task);
     } catch (e) {
       failDomain(res, e);
     }
@@ -1262,10 +1318,15 @@ export async function createServer(options: ServerOptions): Promise<ServerHandle
     const unsubscribe = bus.onAll((evt) => {
       res.write(`data: ${JSON.stringify(evt)}\n\n`);
     });
+    const publishInbox = (taskId: string) => {
+      res.write(`event: inbox-changed\ndata: ${JSON.stringify({ taskId })}\n\n`);
+    };
+    inboxChanges.add(publishInbox);
     const heartbeat = setInterval(() => res.write(": ping\n\n"), 15000);
     reqClose(req, res, () => {
       clearInterval(heartbeat);
       unsubscribe();
+      inboxChanges.delete(publishInbox);
     });
   });
 
@@ -1857,6 +1918,8 @@ export async function createServer(options: ServerOptions): Promise<ServerHandle
     stopDesktop?.();
     clearInterval(purgeTimer);
     mcpFiles?.close();
+    titleJobs.stop();
+    for (const res of taskTitleStreams) res.end();
     if (onLog) console.log = consoleLog;
     // Board PTYs are host processes too; kill them before anything else can
     // return early. Their records stay non-terminal and the next boot marks

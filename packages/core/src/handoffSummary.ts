@@ -708,10 +708,8 @@ export function createHttpCompletionFn(
   };
 
   return async (req) => {
-    const controller = new AbortController();
-    const onOuterAbort = () => controller.abort();
-    req.signal?.addEventListener("abort", onOuterAbort, { once: true });
-    const timeout = setTimeout(() => controller.abort(), HANDOFF_SUMMARY_TIMEOUT_MS);
+    const timeout = AbortSignal.timeout(HANDOFF_SUMMARY_TIMEOUT_MS);
+    const signal = req.signal ? AbortSignal.any([timeout, req.signal]) : timeout;
 
     let url: string;
     let body: Record<string, unknown>;
@@ -761,13 +759,10 @@ export function createHttpCompletionFn(
         method: "POST",
         headers,
         body: JSON.stringify(body),
-        signal: controller.signal,
+        signal,
       });
     } catch (err) {
       return { text: "", stopReason: "error", errorMessage: String(err) };
-    } finally {
-      clearTimeout(timeout);
-      req.signal?.removeEventListener("abort", onOuterAbort);
     }
     if (!res.ok) {
       return {

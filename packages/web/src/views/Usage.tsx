@@ -113,10 +113,7 @@ export function UsageView() {
   if (!data) return <div className="muted">{t("common.loading")}</div>;
 
   return (
-    <div>
-      <h1>{t("usage.title")}</h1>
-      <p className="sub">{t("usage.subtitle")}</p>
-
+    <div className="usage-report">
       <div className="grid">
         <div className="stat"><div className="num">{data.runs}</div><div className="lbl">{t("usage.stat.runs")}</div></div>
         <div className="stat"><div className="num">{data.inputTokens.toLocaleString()}</div><div className="lbl">{t("usage.stat.inputTokens")}</div></div>
