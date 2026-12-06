@@ -1806,31 +1806,18 @@ try {
     `Trash opens inside Settings (${JSON.stringify(settings.trashTitle)})`
   );
 
-  // 7b. The Harness CLI page shows what detection found on this machine — the
-  //     whole point of the page: the app's PATH is launchd's, so a CLI installed
-  //     by npm/bun/nvm/Homebrew is invisible to `which` and the board used to
-  //     report "no agent CLI installed" on a machine full of them.
-  const harnessPage = await evaluate(
+  check(!settings.sections.includes("Local Harness"), "Settings no longer lists Local Harness");
+  // Old settings URLs fall back to General, as for any missing section.
+  const retiredHarnessPage = await evaluate(
     cdp,
     `(async () => {
        history.pushState({}, "", "/settings/harness");
        window.dispatchEvent(new PopStateEvent("popstate"));
-       await new Promise((r) => setTimeout(r, 2500));
-       return {
-         // One line under each CLI field: its resolved path + version, or "not found".
-         states: [...document.querySelectorAll(".settings-page .settings-field-hint")]
-           .map((el) => (el.textContent ?? "").trim())
-           .filter(Boolean),
-         recheck: [...document.querySelectorAll(".settings-body button")]
-           .some((b) => /重新检测|Detect again/.test(b.textContent)),
-       };
+       await new Promise((r) => setTimeout(r, 800));
+       return document.querySelector(".settings-page-title")?.textContent?.trim();
      })()`
   );
-  check(
-    harnessPage.states.length >= 3,
-    `the Harness CLI page reports detection for ${harnessPage.states.length} CLI(s): ${harnessPage.states.slice(0, 3).join(" | ")}`
-  );
-  check(harnessPage.recheck, "the Harness CLI page can detect again");
+  check(/^(通用|General)$/i.test(retiredHarnessPage ?? ""), "the former Harness settings URL opens General");
 
   // 8. Language switch: the shell and the rail both follow it.
   //    The switch lives in Settings → General (a segmented control), not in the
@@ -3449,14 +3436,14 @@ try {
          return originalFetch(input, init);
        };
        try {
-         history.pushState({}, "", "/settings/harness");
+         history.pushState({}, "", "/settings/proxy");
          window.dispatchEvent(new PopStateEvent("popstate"));
          await new Promise((r) => setTimeout(r, 1400));
-         const input = document.querySelector('.settings-page input[placeholder="opencode"]');
+         const input = document.querySelector('.settings-page input[placeholder="127.0.0.1"]');
          const initialValue = input?.value;
          const setValue = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, "value").set;
          if (input) {
-           setValue.call(input, initialValue + "-verify-save");
+           setValue.call(input, initialValue === "127.0.0.2" ? "127.0.0.3" : "127.0.0.2");
            input.dispatchEvent(new Event("input", { bubbles: true }));
          }
          await new Promise((r) => setTimeout(r, 500));

@@ -54,7 +54,7 @@ export function NewTaskView() {
     <ErrorBox message={error ?? workspaces.error ?? harnesses.error} />
     {!workspaces.loading && !workspace && <ErrorBox message={t("newtask.missingWorkspace")} />}
     {!harnesses.loading && !harnesses.error && !available.some(row => row.installed) &&
-      <div className="board-hint warn">{zh ? "这台执行主机上没有可选的 Harness。请先安装 CLI，再到设置 → Harness 检查。" : "No Harness is installed on this host. Install a CLI and check Settings → Harness."}</div>}
+      <div className="board-hint warn">{zh ? "这台执行主机上没有可选的 Harness。请在这台主机上安装所需的 CLI。" : "No Harness is available on this host. Install the required CLI on this machine."}</div>}
     <div className="composer new-task-composer">
       <textarea rows={3} autoFocus placeholder={t("newtask.prompt.placeholder")} value={prompt}
         onChange={(e) => setPrompt(e.target.value)} onKeyDown={(e) => { if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) void submit(); }} />

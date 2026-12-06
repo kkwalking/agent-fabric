@@ -4512,17 +4512,9 @@ button.stat.clickable:hover {
   font-size: var(--fs-xs);
   line-height: 1.55;
 }
-/* A hint reporting something the user has to act on: a CLI found in a folder
-   the terminal's PATH lacks. */
-.settings-warn {
-  color: var(--signal-yellow);
-}
 .settings-field-hint {
   margin: -2px 0 14px;
   word-break: break-all;
-}
-.settings-field-hint .settings-warn {
-  margin-top: 2px;
 }
 .settings-field-row {
   display: flex;

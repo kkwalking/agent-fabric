@@ -640,8 +640,8 @@ export async function createServer(options: ServerOptions): Promise<ServerHandle
   /**
    * Where each harness CLI is on this machine.
    *
-   * The Settings page shows this under the CLI path overrides, and the board's
-   * agent chips are built from the same detection. It exists because the honest
+   * This endpoint is available for host diagnostics. The board and task
+   * Harness selectors use the same host detection. It exists because the honest
    * answer is not `which <name>`: a Dock-launched app has launchd's PATH, so a
    * CLI installed by npm/bun/nvm/Homebrew is missing from it while being
    * perfectly runnable — the case where the board used to claim "本机没有安装任何

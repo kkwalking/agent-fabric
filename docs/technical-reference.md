@@ -13,7 +13,7 @@ Agent Fabric 把 **工作区、任务和执行记录**放在同一个工作台�
 
 ## 从源码运行和打包
 
-使用 Node.js 24。安装需要的 Harness CLI，并在目标执行主机上确认 CLI 可运行；在「设置 → Harness」查看路径和可用的登录检查。
+使用 Node.js 24。安装需要的 Harness CLI，并在目标执行主机上确认 CLI 可运行；检测失败时见[主机 Harness 指南](host-harnesses.md)。
 
 ```sh
 npm install
