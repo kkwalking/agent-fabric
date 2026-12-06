@@ -249,14 +249,14 @@ export function fmtTokens(n?: number): string {
 }
 
 /**
- * Relative time for list views: "3m ago" / "2h ago" / a date beyond a week.
+ * Use compact mode for narrow lists that need relative labels even for older dates.
  *
  * Takes the translator rather than reading a global one, because every list
  * view that shows a timestamp has to follow the UI language — an English
  * "2h ago" inside a Chinese page is exactly the bug this signature prevents.
  * The clock ticker that keeps these labels fresh lives in this module too.
  */
-export function fmtRelative(t: Translate, iso?: string): string {
+export function fmtRelative(t: Translate, iso?: string, { compact = false } = {}): string {
   if (!iso) return "-";
   const at = Date.parse(iso);
   if (Number.isNaN(at)) return "-";
@@ -264,7 +264,9 @@ export function fmtRelative(t: Translate, iso?: string): string {
   if (diff < 60_000) return t("rel.justNow");
   if (diff < 3_600_000) return t("rel.minutesAgo", { n: Math.floor(diff / 60_000) });
   if (diff < 86_400_000) return t("rel.hoursAgo", { n: Math.floor(diff / 3_600_000) });
-  if (diff < 7 * 86_400_000) return t("rel.daysAgo", { n: Math.floor(diff / 86_400_000) });
+  if (compact || diff < 7 * 86_400_000) {
+    return t(compact ? "rel.compactDaysAgo" : "rel.daysAgo", { n: Math.floor(diff / 86_400_000) });
+  }
   return fmtDateTime(iso);
 }
 

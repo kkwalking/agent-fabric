@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { del, fmtRelative, get, patch, put } from "../api";
+import { del, fmtDateTime, fmtRelative, get, patch, put } from "../api";
 import {
   TASKS_CHANGED_EVENT,
   WORKSPACES_CHANGED_EVENT,
@@ -484,6 +484,7 @@ export function WorkspaceTaskList({
             {!isCollapsed && visible.map((task) => {
               const isPinned = pinned.has(task.id);
               const menuOpen = menuTaskId === task.id;
+              const stamp = taskStamp(task);
               return (
                 <div
                   key={task.id}
@@ -493,7 +494,7 @@ export function WorkspaceTaskList({
                   <button
                     className="ws-task"
                     onClick={() => navigate(`/tasks/${task.id}`)}
-                    title={task.title}
+                    title={`${task.title}\n${fmtDateTime(stamp)}`}
                   >
                     <span className="ws-task-title">{task.title}</span>
                   </button>
@@ -502,7 +503,7 @@ export function WorkspaceTaskList({
                       <Icon name="star" size={12} />
                     </span>
                   )}
-                  <span className="ws-task-time">{fmtRelative(t, taskStamp(task))}</span>
+                  <span className="ws-task-time">{fmtRelative(t, stamp, { compact: true })}</span>
                   <button
                     className="ws-task-more"
                     aria-label={t("sidebar.rowActions")}
