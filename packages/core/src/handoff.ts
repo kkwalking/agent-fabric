@@ -195,7 +195,12 @@ export function buildAssistedHandoffContent(input: AssistedHandoffInput): Handof
 export function renderHandoffBody(handoff: Handoff): string {
   const c = handoff.content;
   const bundle = c.contextBundle;
-  const lines: string[] = [
+  const delta = Boolean(handoff.generation?.parkedThroughRunId);
+  const lines: string[] = delta ? [
+    `You are resuming your own native session in ${handoff.toRuntimeName ?? "this harness"}.`,
+    `Another agent (${handoff.fromRuntimeName ?? handoff.fromRuntimeKind ?? "previous agent"}) worked on the task while you were away.`,
+    `This handoff contains only work since your last recorded turn. Keep your existing session history and use these updates and the shared workspace to continue.`,
+  ] : [
     `You are continuing an existing task on a new agent harness (${handoff.toRuntimeName ?? "new runtime"}).`,
     `A previous agent (${handoff.fromRuntimeName ?? handoff.fromRuntimeKind ?? "previous runtime"}) already worked on it.`,
     `There is NO shared session between you and the previous agent — work from the handoff below and the shared workspace.`,
@@ -219,7 +224,9 @@ export function renderHandoffBody(handoff: Handoff): string {
       order.push(
         bundle.checkpoint
           ? `"# Recent working context" — the final stretch of the previous session, verbatim. It happened AFTER the checkpoint: where status, progress, blockers or next steps conflict with the checkpoint, the LATER context here wins — work it shows as done IS done and must not be redone; blockers it shows as resolved ARE resolved.`
-          : `"# Recent working context" — the previous session's trajectory, carried over verbatim. Nothing older was kept separately, so this IS the whole history.`
+          : delta
+            ? `"# Recent working context" — recorded work since your last native turn, carried over verbatim.`
+            : `"# Recent working context" — the previous session's trajectory, carried over verbatim. Nothing older was kept separately, so this IS the whole history.`
       );
     }
     if (bundle.frontier) {

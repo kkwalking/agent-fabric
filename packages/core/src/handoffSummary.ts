@@ -1120,7 +1120,7 @@ export interface HandoffSummaryInput {
   previousSummary?: string;
   /** Optional custom focus (pi: customInstructions). */
   customInstructions?: string;
-  complete: CompletionFn;
+  complete?: CompletionFn;
   /** Handoff context budget knobs (see `HandoffBudgetSettings`). */
   settings?: HandoffBudgetSettings;
   /**
@@ -1315,6 +1315,13 @@ export async function generateHandoffSummary(input: HandoffSummaryInput): Promis
 
   // 2. Summarize exactly what was NOT carried verbatim.
   const summaryTurns = unretainedTurns(turns, collected, selection);
+  // With no checkpoint writer, distinguish missing user-visible context from
+  // infrastructure events and private thinking that the handoff never carries.
+  // If any normalized item was omitted, we still require a real checkpoint.
+  const handoffEventIds = complete ? undefined : new Set(collected.items.flatMap((item) => item.eventIds));
+  const turnsNeedingCheckpoint = handoffEventIds
+    ? summaryTurns.filter((turn) => turn.userPrompt?.trim() || turn.events.some((event) => handoffEventIds.has(event.id)))
+    : summaryTurns;
   // Items that were only PARTIALLY retained still need checkpoint coverage, so
   // their events reach the summarizer in full rather than under the summary
   // cap (v9 §4).
@@ -1352,12 +1359,13 @@ export async function generateHandoffSummary(input: HandoffSummaryInput): Promis
   const usage = { inputTokens: 0, outputTokens: 0 };
 
   try {
-    if (summaryTurns.length > 0) {
+    if (turnsNeedingCheckpoint.length > 0) {
+      if (!complete) throw new Error("the context needs summarization, but no summarization model is configured");
       // The running checkpoint carries the previous one forward between
       // chunks (pi's iterative update), so the last chunk's answer is the
       // complete state index.
       let running = input.previousSummary;
-      for (const chunk of chunkTurns(summaryTurns, task, budgetChars, partialEventIds)) {
+      for (const chunk of chunkTurns(turnsNeedingCheckpoint, task, budgetChars, partialEventIds)) {
         if (signal.aborted) throw new Error(abortMessage());
         let conversationText = serializeRunChain(chunk, task, partialEventIds);
         if (budgetChars > 0 && handoffTextCost(conversationText, charsPerToken) > budgetChars) {

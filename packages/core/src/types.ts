@@ -579,6 +579,8 @@ export interface HandoffGeneration {
   providerName?: string;
   /** Why this model was chosen (audit only); absent with the model itself. */
   modelSource?: HandoffModelSource;
+  /** A return-to-Harness delta starts after this turn already in its native history. */
+  parkedThroughRunId?: ID;
   /** Runs the checkpoint covers, oldest first. */
   coveredRunIds?: ID[];
   /** Wall-clock time the summarization took. */

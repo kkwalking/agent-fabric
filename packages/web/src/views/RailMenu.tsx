@@ -8,7 +8,7 @@ import { navigate } from "../router";
  * The rail's overflow menu.
  *
  * With the task tree occupying the rail, the pages that are not Tasks have no
- * room of their own: Runtimes, Native sessions, Handoffs and the System pages
+ * room of their own: Native sessions, Handoffs and the System pages
  * live here instead of in the main area. Kanban is not in this list — it has
  * its own row directly under 新会话. They are still real routes — the panel
  * navigates like any other entry, it just does not hold a permanent row in the
@@ -27,7 +27,6 @@ const RESOURCE_ENTRIES: Entry[] = [
 ];
 
 const SYSTEM_ENTRIES: Entry[] = [
-  { path: "/runs", label: "nav.runs", icon: "play" },
   { path: "/usage", label: "nav.usage", icon: "chart" },
   { path: "/settings", label: "nav.settings", icon: "gear" },
 ];

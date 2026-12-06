@@ -5322,3 +5322,56 @@ button.switch-link {
   padding: 0;
   font: inherit;
 }
+
+.composer-combination {
+  max-width: min(52vw, 360px);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.combination-note {
+  padding: 0 12px 9px;
+  color: var(--ink-muted);
+  font-size: var(--fs-sm);
+}
+.combination-dialog,
+.combination-dialog label {
+  display: grid;
+  gap: 9px;
+  min-width: 0;
+}
+.combination-dialog label.combination-fresh {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.combination-dialog select {
+  width: 100%;
+}
+
+.combination-filters {
+  display: grid;
+  grid-template-columns: minmax(0, 2fr) minmax(0, 1fr);
+  gap: 8px;
+}
+.combination-filters input { min-width: 0; }
+.combination-options {
+  display: grid;
+  gap: 4px;
+  max-height: min(42vh, 320px);
+  overflow-y: auto;
+}
+.combination-option {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 6px;
+  overflow-wrap: anywhere;
+  text-align: left;
+}
+.combination-option small { color: var(--ink-muted); }
+.combination-option[aria-pressed="true"] {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+}

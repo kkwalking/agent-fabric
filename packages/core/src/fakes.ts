@@ -31,6 +31,7 @@ if (args[0] === "--version") { console.log("1.0.0"); process.exit(0); }
 if (args[0] === "--list-models") {
   console.log("provider  model               context");
   console.log("local     pi-fixture-model    64000");
+  if (process.env.FAKE_PI_SECOND_MODEL) console.log("local     pi-next-model       64000");
   process.exit(0);
 }
 

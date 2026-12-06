@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { isRetiredRuntime, type Runtime } from "../../../core/src/types";
-import { useHostHarnesses, HarnessModelPicker, HarnessAuthHint, checksHarnessAuth } from "../components/HostHarnessPicker";
+import { useHostHarnesses, HarnessAuthHint, checksHarnessAuth, type HostHarnessRow } from "../components/HostHarnessPicker";
 import { get, post, subscribeSSE, fmtCostShort, fmtDuration, fmtTime, fmtTokens, ApiError } from "../api";
 import { ErrorBox, Icon, Modal, StatusBadge, useAsync, AppLink } from "../components";
 import { AcpChat } from "../components/AcpChat";
@@ -118,8 +118,7 @@ export function TaskThreadView({ taskId }: { taskId: string }) {
   const [pendingHandoff, setPendingHandoff] = useState<PendingHandoff | null>(null);
   /** Composer runtime preselection requested from outside (quota flow aim). */
   const [runtimeRequest, setRuntimeRequest] = useState<{ id: string; n: number } | null>(null);
-  /** Handoff confirmation dialog; `aimRuntimeId` re-aims the composer after confirming (quota flow). */
-  const [handoffDialog, setHandoffDialog] = useState<{ aimRuntimeId?: string } | null>(null);
+  const [handoffDialog, setHandoffDialog] = useState(false);
   const scrollRef = useRef<HTMLDivElement>(null);
   const stickBottom = useRef(true);
   /**
@@ -132,7 +131,7 @@ export function TaskThreadView({ taskId }: { taskId: string }) {
     stickBottom.current = true;
   }, [taskId]);
   const composerPromptRef = useRef<HTMLTextAreaElement>(null);
-  const composerRuntimeRef = useRef<HTMLSelectElement>(null);
+  const composerRuntimeRef = useRef<HTMLButtonElement>(null);
   /** Handoff opened in the quick-view modal (from the ready banner). */
   const [viewHandoffId, setViewHandoffId] = useState<string | null>(null);
   /** Banner-side handle: the Cancel button aborts the pre-generation request. */
@@ -346,11 +345,10 @@ export function TaskThreadView({ taskId }: { taskId: string }) {
     }
   };
 
-  // "Continue with Pi / OpenCode" (v6 §10): open the handoff confirmation,
-  // then re-aim the composer at that harness once confirmed — handoff
-  // generation itself stays harness-agnostic.
+  // The quota shortcut opens the same combination picker. No handoff
+  // is generated until the user sends a message with that selection.
   const handoffViaRuntime = (harness: string) => {
-    setHandoffDialog({ aimRuntimeId: harness });
+    setRuntimeRequest((prev) => ({ id: harness, n: (prev?.n ?? 0) + 1 }));
   };
 
   // Cross-harness escape hatches offered when the current harness cannot
@@ -367,14 +365,12 @@ export function TaskThreadView({ taskId }: { taskId: string }) {
 
   // Confirmed handoff: generate the context summary as a standalone action —
   // it binds no harness. Once ready it waits in the thread and the next
-  // message (any harness) consumes it as the sole context. `aimRuntimeId`
-  // optionally re-aims the composer afterwards (quota escape hatch).
-  const confirmHandoff = (aimRuntimeId?: string) => {
-    setHandoffDialog(null);
+  // message (any harness) consumes it as the sole context.
+  const confirmHandoff = () => {
+    setHandoffDialog(false);
     if (!thread) return;
     setHandoffError(null);
     setPendingHandoff({ stage: "generating", baseRuns: thread.runs.length, cancellable: true });
-    if (aimRuntimeId) setRuntimeRequest((prev) => ({ id: aimRuntimeId, n: (prev?.n ?? 0) + 1 }));
     const controller = new AbortController();
     handoffAbortRef.current = controller;
     post<{ id?: string }>(`/api/tasks/${taskId}/handoff`, {}, controller.signal)
@@ -458,7 +454,7 @@ export function TaskThreadView({ taskId }: { taskId: string }) {
                     onClick={() => {
                       setMetaMenuOpen(false);
                       focusComposer();
-                      composerRuntimeRef.current?.focus();
+                      composerRuntimeRef.current?.click();
                     }}
                   >
                     <Icon name="refresh" size={13} /> {t("thread.switchRuntime")}
@@ -529,9 +525,9 @@ export function TaskThreadView({ taskId }: { taskId: string }) {
               runtimeKinds={runtimeKinds}
               providers={providerList}
               onContinue={focusComposer}
-              onSwitchRuntime={() => { focusComposer(); composerRuntimeRef.current?.focus(); }}
+              onSwitchRuntime={() => { focusComposer(); composerRuntimeRef.current?.click(); }}
               onHandoffRequest={handoffViaRuntime}
-              onHandoff={() => setHandoffDialog({})}
+              onHandoff={() => setHandoffDialog(true)}
               onViewHandoff={setViewHandoffId}
               handoffDisabled={Boolean(pendingHandoff) || Boolean(armedHandoff)}
               switchTargets={switchTargets}
@@ -617,10 +613,13 @@ export function TaskThreadView({ taskId }: { taskId: string }) {
 
       {/* ---------- Continue composer (v5 §17/§18) ---------- */}
       <Composer
+        key={taskId}
         taskId={taskId}
         live={isLive}
         liveRunId={liveRun?.id}
         previousRuntimeId={lastTurn?.run.harness}
+        previousRunId={lastTurn?.run.id}
+        previousModelLabel={lastModelLabel ?? undefined}
         previousRunStatus={lastTurn?.run.status}
         promptRef={composerPromptRef}
         runtimeRef={composerRuntimeRef}
@@ -635,8 +634,8 @@ export function TaskThreadView({ taskId }: { taskId: string }) {
       {/* ---------- Handoff confirmation (the only trigger of generation) ---------- */}
       {handoffDialog && (
         <HandoffConfirmModal
-          onConfirm={() => confirmHandoff(handoffDialog.aimRuntimeId)}
-          onClose={() => setHandoffDialog(null)}
+          onConfirm={confirmHandoff}
+          onClose={() => setHandoffDialog(false)}
         />
       )}
 
@@ -846,7 +845,7 @@ function TurnView({
   return (
     <article className="turn">
       {/* Handoff divider between harnesses (v5 §20/§21) */}
-      {run.continuity === "handoff" && turn.previousHandoff && (
+      {turn.previousHandoff && (
         <HandoffBanner handoff={turn.previousHandoff} />
       )}
 
@@ -944,6 +943,7 @@ function TurnView({
                 <StatusBadge status={run.status} />
                 <span>{run.runtimeName ?? "—"}</span>
                 {turnModelLabel && <span>{turnModelLabel}</span>}
+                <button className="small turn-run" onClick={() => navigate(`/runs/${run.id}`)}>{t("thread.viewRun")}</button>
                 {run.usage?.durationMs != null && <span>{fmtDuration(run.usage.durationMs)}</span>}
                 {run.usage && (
                   <span>{t("thread.tokens", { n: fmtTokens((run.usage.inputTokens ?? 0) + (run.usage.outputTokens ?? 0)) })}</span>
@@ -989,7 +989,10 @@ function HandoffBanner({ handoff }: { handoff: any }) {
   return (
     <div className="handoff-banner">
       <div className="handoff-line">
-        <span className="handoff-mark">⇄ {t("thread.handoff")}</span>
+        <span className="handoff-mark">⇄ {handoff.fromHarness && handoff.toHarness && handoff.fromHarness !== handoff.toHarness
+          ? `${handoff.fromRuntimeName ?? handoff.fromHarness} → ${handoff.toRuntimeName ?? handoff.toHarness}`
+          : t("thread.handoff")}</span>
+        {handoff.generation?.parkedThroughRunId && <span className="muted">{t("thread.deltaHandoff")}</span>}
         {degraded ? (
           <span className="handoff-degraded" title={handoff.generation?.detail ?? undefined}>
             {t("thread.handoffDegraded")}
@@ -1267,6 +1270,8 @@ function Composer({
   live,
   liveRunId,
   previousRuntimeId,
+  previousRunId,
+  previousModelLabel,
   previousRunStatus,
   promptRef,
   runtimeRef,
@@ -1279,10 +1284,12 @@ function Composer({
   live: boolean;
   liveRunId?: string;
   previousRuntimeId?: string;
+  previousRunId?: string;
+  previousModelLabel?: string;
   /** Latest run's status: the resume/handoff preview changes when a run finishes. */
   previousRunStatus?: string;
   promptRef: React.RefObject<HTMLTextAreaElement>;
-  runtimeRef: React.RefObject<HTMLSelectElement>;
+  runtimeRef: React.RefObject<HTMLButtonElement>;
   /** External runtime preselection (quota flow aim) — applied directly, no confirmation attached. */
   runtimeRequest?: { id: string; n: number } | null;
   onStop: (runId: string) => void;
@@ -1297,40 +1304,31 @@ function Composer({
   // opening another view, reloading): losing a half-written follow-up is the
   // one thing a user cannot undo. Stored per task, dropped on submit.
   const [prompt, setPrompt] = useState(() => readDraft(taskId));
-  /**
-   * Set once a handoff has been generated for the prompt currently in the box.
-   *
-   * `generateThenSubmit` does two things the server does not make idempotent:
-   * it generates a handoff (a new record and a model call) and then submits.
-   * If the submit fails, the old code asked again on retry and generated a
-   * *second* handoff for the same message. With this flag the retry goes
-   * straight to the submit it was trying to do.
-   */
-  const [handoffReady, setHandoffReady] = useState(false);
-  useEffect(() => {
-    setPrompt(readDraft(taskId));
-    // Same reused-component problem as the scroll ref: a handoff generated for
-    // the previous task's message must not make this task's first send skip the
-    // one it needs.
-    setHandoffReady(false);
-  }, [taskId]);
-  useEffect(() => {
-    writeDraft(taskId, prompt);
-  }, [taskId, prompt]);
-  const [runtimeChoice, setRuntimeChoice] = useState("");
-  const [runtimeTouched, setRuntimeTouched] = useState(false);
-  const [modelChoice, setModelChoice] = useState("");
-  useEffect(() => { setModelChoice(""); setRuntimeChoice(""); setRuntimeTouched(false); }, [taskId]);
+  useEffect(() => { writeDraft(taskId, prompt); }, [taskId, prompt]);
+  const [choice, setChoice] = useState<Combination | null>(() => readCombination(taskId));
+  const [picker, setPicker] = useState<Combination | null>(null);
+  const inspectedHarness = picker?.harness || choice?.harness;
+  const routePreview = useAsync<{ parkedResumeAvailable?: boolean }>(
+    () => inspectedHarness
+      ? get(`/api/tasks/${taskId}/continue-options?harness=${encodeURIComponent(inspectedHarness)}`, undefined, true)
+      : Promise.resolve({}),
+    [taskId, inspectedHarness, previousRunId, previousRunStatus, handoffState]
+  );
+  const parked = !routePreview.loading && !routePreview.error && Boolean(routePreview.data?.parkedResumeAvailable);
+  const select = (next: Combination | null) => {
+    setChoice(next);
+    writeCombination(taskId, next);
+  };
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   /** Model summary unavailable: the user must accept a degraded context or cancel. */
-  const [degradedError, setDegradedError] = useState<string | null>(null);
+  const [degradedError, setDegradedError] = useState<{ message: string; forceHandoff: boolean } | null>(null);
   /** Send was gated: a handoff must be generated explicitly before this message. */
   const [handoffGate, setHandoffGate] = useState(false);
 
   const runtimeList = (runtimes.data ?? []).filter(row => row.installed);
   const inSelectable = (id?: string) => Boolean(id && runtimeList.some((r) => r.id === id));
-  const explicitRuntimeId = runtimeTouched && inSelectable(runtimeChoice) ? runtimeChoice : undefined;
+  const explicitRuntimeId = choice && inSelectable(choice.harness) ? choice.harness : undefined;
   // Resume vs Handoff preview for the selected runtime (v5 §18/§19).
   // Untouched, the preview (and the submit below) use the task's default
   // chain; the resolved target runtime is preselected visibly.
@@ -1349,7 +1347,7 @@ function Composer({
     options.data?.runtimeSelectionRequired ||
     (!explicitRuntimeId && previousRuntimeId && !inSelectable(previousRuntimeId)) ||
     (targetHarness && !inSelectable(targetHarness)) ||
-    (runtimeTouched && !explicitRuntimeId)
+    (choice && !explicitRuntimeId)
   );
   // Only an explicit user choice can replace an unavailable runtime, even
   // with an armed handoff. Wait for the initial preview before defaulting.
@@ -1359,82 +1357,52 @@ function Composer({
       : undefined
   );
   const effectiveRuntimeId = effectiveRuntime?.id ?? "";
-  // External preselection (post-handoff aim, v6 §10 "Continue with X"):
-  // apply it directly — harness choice carries no confirmation of its own.
   useEffect(() => {
-    if (!runtimeRequest) return;
-    selectRuntime(runtimeRequest.id);
+    if (runtimeRequest && inSelectable(runtimeRequest.id)) {
+      setPicker({ harness: runtimeRequest.id, model: "" });
+    }
+    // Only a new request or newly loaded catalog can open the picker.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [runtimeRequest?.n]);
+  }, [runtimeRequest, runtimes.data]);
 
-  // Harness choice is fully independent of handoff: switching never starts,
-  // confirms, or cancels one — it only re-aims the next submit. Whether that
-  // submit resumes or continues from an armed handoff is decided server-side.
-  const selectRuntime = (nextId: string) => {
-    if (!inSelectable(nextId) || nextId === effectiveRuntimeId) return;
-    setRuntimeChoice(nextId);
-    setRuntimeTouched(true);
-    setModelChoice("");
+  const switching = Boolean(choice && previousRunId && effectiveRuntimeId &&
+    effectiveRuntimeId !== previousRuntimeId);
+  const modelLabelForChoice = choice
+    ? choice.model || t(((!switching && options.data?.resumeAvailable) || (switching && parked && !choice.fresh))
+      ? "thread.keepSessionModel" : "thread.harnessDefault")
+    : previousModelLabel ?? t(options.data?.resumeAvailable ? "thread.keepSessionModel" : "thread.harnessDefault");
+  const openPicker = () => {
+    setPicker(choice ?? { harness: effectiveRuntimeId || runtimeList[0]?.id || "", model: "" });
   };
-  /** POST /continue with the composer's current selections. */
-  const postContinue = (allowDegraded: boolean) =>
-    post(`/api/tasks/${taskId}/continue`, {
-      prompt: prompt.trim(),
-      harness: effectiveRuntimeId,
-      harnessModel: modelChoice || undefined,
-      // Set only after the user explicitly accepts a degraded context.
-      allowDegradedHandoff: allowDegraded || undefined,
-    });
 
-  const submit = async (allowDegraded = false) => {
+  const submit = async (allowDegraded = false, forceHandoff = false) => {
     if (!prompt.trim() || busy || live || !effectiveRuntime) return;
     setBusy(true);
     setError(null);
     try {
-      await postContinue(allowDegraded);
+      await post(`/api/tasks/${taskId}/continue`, {
+        prompt: prompt.trim(),
+        harness: effectiveRuntimeId,
+        harnessModel: choice?.model || undefined,
+        fromRunId: previousRunId,
+        ...(forceHandoff ? { mode: "handoff" }
+          : switching ? { mode: "switch", ...(choice?.fresh ? { freshSession: true } : {}) } : {}),
+        allowDegradedHandoff: allowDegraded || undefined,
+      });
       setPrompt("");
+      select(null);
       setDegradedError(null);
+      setHandoffGate(false);
       onSubmitted();
     } catch (e) {
-      // The server owns the resume-vs-handoff decision: the preview shown
-      // here can be a stale snapshot (e.g. taken while the previous run was
-      // still starting, before its native session ref existed), so the client
-      // must never refuse to send on its own. The server refuses with
-      // `handoff-required` when a handoff genuinely does not exist yet —
-      // then we ask, generate, and send.
       if (e instanceof ApiError && e.code === "handoff-required") {
         setHandoffGate(true);
       } else if (e instanceof ApiError && e.allowDegraded) {
-        // The model summary is unavailable: do not silently degrade — ask.
-        setDegradedError(e.message);
+        setDegradedError({ message: e.message, forceHandoff });
       } else {
         setError(e instanceof Error ? e.message : String(e));
+        if (e instanceof ApiError && e.code === "task-state-invalid") onSubmitted();
       }
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  /** Explicit gate confirmed: generate the handoff, then send the message. */
-  const generateThenSubmit = async () => {
-    setHandoffGate(false);
-    if (busy || live || !effectiveRuntime) return;
-    setBusy(true);
-    setError(null);
-    try {
-      if (!handoffReady) {
-        await post(`/api/tasks/${taskId}/handoff`, {});
-        // The handoff exists now. Anything that fails from here on must not
-        // send the user back through generation.
-        setHandoffReady(true);
-        onSubmitted();
-      }
-      await postContinue(false);
-      setPrompt("");
-      setHandoffReady(false);
-      onSubmitted();
-    } catch (e) {
-      setError(e instanceof Error ? e.message : String(e));
     } finally {
       setBusy(false);
     }
@@ -1454,16 +1422,16 @@ function Composer({
           thenSubmit
           targetName={effectiveRuntime?.name}
           onClose={() => setHandoffGate(false)}
-          onConfirm={() => void generateThenSubmit()}
+          onConfirm={() => { setHandoffGate(false); void submit(false, true); }}
         />
       )}
       {degradedError && (
         <DegradedHandoffModal
-          message={degradedError}
+          message={degradedError.message}
           onClose={() => setDegradedError(null)}
           onConfirm={() => {
             setDegradedError(null);
-            void submit(true);
+            void submit(true, degradedError.forceHandoff);
           }}
         />
       )}
@@ -1473,15 +1441,9 @@ function Composer({
           rows={2}
           placeholder={live ? t("thread.placeholderLive") : t("thread.placeholderIdle")}
           value={prompt}
-          onChange={(e) => {
-            setPrompt(e.target.value);
-            // Editing the message means the generated handoff no longer
-            // describes what the user is about to send: the next send must be
-            // allowed to generate a fresh one.
-            if (handoffReady) setHandoffReady(false);
-          }}
+          onChange={(e) => setPrompt(e.target.value)}
           onKeyDown={(e) => {
-            if (e.key !== "Enter") return;
+            if (e.key !== "Enter" || e.nativeEvent.isComposing || e.keyCode === 229) return;
             // Enter sends, Shift+Enter breaks the line — what a chat composer
             // is expected to do, and what this textarea looked like it did
             // (it only sent on Cmd/Ctrl+Enter, so a typed message silently did
@@ -1493,21 +1455,19 @@ function Composer({
           }}
         />
         <div className="composer-bar">
-          <select
+          <button
             ref={runtimeRef}
-            className="pill"
-            value={effectiveRuntimeId}
-            onChange={(e) => selectRuntime(e.target.value)}
-            title={t("thread.runtimeTitle")}
-            disabled={runtimeList.length === 0}
+            type="button"
+            className="pill composer-combination"
+            onClick={openPicker}
+            aria-haspopup="dialog"
+            title={t("thread.chooseCombination")}
+            disabled={busy || runtimeList.length === 0}
           >
-            {!effectiveRuntimeId && <option value="" disabled>{t("resources.select")}</option>}
-            {runtimeList.map((r) => (
-              <option key={r.id} value={r.id}>{r.name} ({r.kind})</option>
-            ))}
-          </select>
-          {effectiveRuntimeId && <HarnessModelPicker key={effectiveRuntimeId} harness={effectiveRuntimeId} value={modelChoice} onChange={setModelChoice} resume={options.data?.resumeAvailable} disabled={live} />}
-          {effectiveRuntimeId && checksHarnessAuth(effectiveRuntimeId) && <HarnessAuthHint key={effectiveRuntimeId} harness={effectiveRuntimeId} />}
+            {effectiveRuntime ? `${effectiveRuntime.name} · ${modelLabelForChoice}` : t("thread.chooseCombination")} ▾
+          </button>
+          {choice && <button className="small" type="button" onClick={() => select(null)} disabled={busy}
+            title={t("thread.undoCombination")}>{t("thread.undoCombination")}</button>}
           {live && liveRunId && (
             <button className="small danger" onClick={() => onStop(liveRunId)} title={t("thread.stopTitle")}>
               <Icon name="stop" size={11} /> {t("thread.stop")}
@@ -1517,7 +1477,113 @@ function Composer({
             {busy ? <span className="spinner" /> : <Icon name="arrowUp" size={16} />}
           </button>
         </div>
+        {choice && !effectiveRuntime && <div className="combination-note" role="status">{t("thread.combinationUnavailable")}</div>}
+        {choice && effectiveRuntime && <div className="combination-note" role="status">
+          {t(switching
+            ? choice.fresh ? "thread.freshSessionPending" : parked ? "thread.returnToHarness" : "thread.switchOnSend"
+            : "thread.modelOnSend")}
+        </div>}
       </div>
+      {picker && (
+        <Modal title={t("thread.chooseCombination")} onClose={() => setPicker(null)}>
+          <div className="combination-dialog">
+            <p className="muted">{t("thread.combinationHint")}</p>
+            <CombinationCatalog harnesses={runtimeList} value={picker}
+              currentHarness={previousRuntimeId} onChange={setPicker} />
+            {inSelectable(picker.harness) && checksHarnessAuth(picker.harness) &&
+              <HarnessAuthHint key={picker.harness} harness={picker.harness} />}
+            {parked && <label className="combination-fresh">
+              <input type="checkbox" checked={Boolean(picker.fresh)}
+                onChange={(e) => setPicker({ ...picker, fresh: e.target.checked })} />
+              {t("thread.freshSession")}
+            </label>}
+            <div className="modal-actions">
+              <button onClick={() => setPicker(null)}>{t("common.cancel")}</button>
+              <button className="primary" disabled={!inSelectable(picker.harness)} onClick={() => {
+                select(picker);
+                setPicker(null);
+                promptRef.current?.focus();
+              }}>{t("thread.useNextMessage")}</button>
+            </div>
+          </div>
+        </Modal>
+      )}
     </div>
   );
+}
+
+type Combination = { harness: string; model: string; fresh?: boolean };
+type CatalogModel = { value: string; label: string; group?: string };
+
+function CombinationCatalog({ harnesses, value, currentHarness, onChange }: {
+  harnesses: HostHarnessRow[];
+  value: Combination;
+  currentHarness?: string;
+  onChange: (value: Combination) => void;
+}) {
+  const t = useT();
+  const [search, setSearch] = useState("");
+  const [filter, setFilter] = useState("");
+  const catalog = useAsync(async () => Promise.all(harnesses.map(async (harness) => {
+    try {
+      const models = await get<CatalogModel[]>(`/api/harnesses/${encodeURIComponent(harness.id)}/models`);
+      return { harness, models, error: false };
+    } catch {
+      return { harness, models: [] as CatalogModel[], error: true };
+    }
+  })), [harnesses.map(harness => harness.id).join(",")]);
+  // Expose a default per Harness even if enumeration isn't available. A
+  // concrete model appears only alongside a Harness that reports that ID.
+  const catalogByHarness = new Map(catalog.data?.map(row => [row.harness.id, row]));
+  const rows = harnesses.flatMap(harness => {
+    const entry = catalogByHarness.get(harness.id);
+    return [
+      { harness, model: "", label: t(harness.id === currentHarness ? "thread.keepSessionModel" : "thread.harnessDefault"), group: "",
+        missing: Boolean(entry?.error) },
+      ...(entry?.models ?? []).map(model => ({ harness, model: model.value, label: model.label, group: model.group ?? "", missing: false })),
+    ];
+  }).filter(row =>
+    (!filter || row.harness.id === filter) &&
+    `${row.label} ${row.model} ${row.group} ${row.harness.name} ${row.harness.id}`.toLocaleLowerCase()
+      .includes(search.trim().toLocaleLowerCase())
+  );
+  return <>
+    <div className="combination-filters">
+      <input autoFocus aria-label={t("thread.searchCombinations")} placeholder={t("thread.searchCombinations")}
+        value={search} onChange={e => setSearch(e.target.value)} />
+      <select className="pill" aria-label={t("thread.filterHarness")} value={filter} onChange={e => setFilter(e.target.value)}>
+        <option value="">{t("thread.allHarnesses")}</option>
+        {harnesses.map(h => <option key={h.id} value={h.id}>{h.name}</option>)}
+      </select>
+    </div>
+    <div className="combination-options" aria-label={t("thread.chooseCombination")}>
+      {rows.map(({ harness, model, label, group, missing }) => {
+        const selected = value.harness === harness.id && value.model === model;
+        return <button key={JSON.stringify([harness.id, model])} type="button" aria-pressed={selected}
+          data-harness={harness.id} data-model={model} className="combination-option"
+          onClick={() => onChange({ harness: harness.id, model, fresh: value.harness === harness.id && value.fresh })}>
+          <strong>{label}</strong>
+          <small>{[harness.name, group || (missing ? t("thread.modelCatalogFailed") : "")].filter(Boolean).join(" · ")}</small>
+        </button>;
+      })}
+    </div>
+    {catalog.loading && <small role="status">{t("thread.loadingCombinations")}</small>}
+    {!catalog.loading && rows.length === 0 && <small role="status">{t("thread.noCombinations")}</small>}
+  </>;
+}
+const combinationKey = (taskId: string) => `af.composer.combination.${taskId}`;
+
+function readCombination(taskId: string): Combination | null {
+  try {
+    const value = JSON.parse(window.localStorage.getItem(combinationKey(taskId)) ?? "null");
+    if (typeof value?.harness === "string" && typeof value.model === "string") return value;
+  } catch { /* A draft is optional. */ }
+  return null;
+}
+
+function writeCombination(taskId: string, value: Combination | null): void {
+  try {
+    if (value) window.localStorage.setItem(combinationKey(taskId), JSON.stringify(value));
+    else window.localStorage.removeItem(combinationKey(taskId));
+  } catch { /* The selection is still usable in this window. */ }
 }

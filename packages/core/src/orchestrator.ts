@@ -308,7 +308,11 @@ export interface ContinueTaskInput {
   harnessModel?: string;
   modelId?: ID;
   /** Force `resume` or `handoff`; default `auto` decides by harness + capability. */
-  mode?: "auto" | "resume" | "handoff";
+  mode?: "auto" | "resume" | "handoff" | "switch";
+  /** Conversation turn the user saw when confirming a combination switch. */
+  fromRunId?: ID;
+  /** Start a fresh target session instead of resuming a compatible parked one. */
+  freshSession?: boolean;
   /** Extra user notes folded into the handoff (spec v1 §7 User-provided). */
   userNotes?: string;
   /**
@@ -345,6 +349,7 @@ export interface ContinueOptions {
   currentRuntime?: { id: ID; name: string; kind: string };
   targetRuntime?: { id: ID; name: string; kind: string; capabilities: RuntimeCapability };
   resumeAvailable: boolean;
+  parkedResumeAvailable?: boolean;
   /** A retired execution choice cannot default to a host runtime. */
   runtimeSelectionRequired?: boolean;
   suggestedMode: "resume" | "handoff";
@@ -380,6 +385,7 @@ export class RunService {
   private executionExtras = new Map<string, RunExecutionExtras>();
   /** In-flight handoff generations keyed by the previous run and its degradation policy, so the UI pre-generate and a racing continue share one result. */
   private handoffGenerations = new Map<string, Promise<Handoff>>();
+  private continuingTasks = new Set<ID>();
   /**
    * Local harness thread sources (v6 §6–§8): read existing harness-native
    * threads (e.g. Codex threads created outside AgentFabric) for
@@ -443,14 +449,22 @@ export class RunService {
    * the right branch (v11 §11).
    */
   async createRunForTask(task: Task, spec: RunSpec): Promise<Run> {
-    const harness = spec.harness ?? task.harness;
-    const runtime = harness ? this.harnesses().get(harness) : undefined;
-    if (!runtime) throw new DomainError("runtime-unavailable", "Choose a Harness before retrying.");
-    this.assertRuntimeUsable(runtime);
-    await this.harnesses().validateLaunch?.(runtime.kind, validateNativeModel(Object.hasOwn(spec, "harnessModel") ? spec.harnessModel : (spec.harness === undefined || spec.harness === task.harness ? task.harnessModel : undefined)));
-    const workspaceId = spec.workspaceId ?? task.workspaceId;
-    if (workspaceId) this.workspaceService().requireUsable(workspaceId);
-    return this.createRunFromTask(task, spec);
+    if (this.continuingTasks.has(task.id)) {
+      throw new DomainError("task-busy", "A message is already being sent for this task.");
+    }
+    this.continuingTasks.add(task.id);
+    try {
+      const harness = spec.harness ?? task.harness;
+      const runtime = harness ? this.harnesses().get(harness) : undefined;
+      if (!runtime) throw new DomainError("runtime-unavailable", "Choose a Harness before retrying.");
+      this.assertRuntimeUsable(runtime);
+      await this.harnesses().validateLaunch?.(runtime.kind, validateNativeModel(Object.hasOwn(spec, "harnessModel") ? spec.harnessModel : (spec.harness === undefined || spec.harness === task.harness ? task.harnessModel : undefined)));
+      const workspaceId = spec.workspaceId ?? task.workspaceId;
+      if (workspaceId) this.workspaceService().requireUsable(workspaceId);
+      return await this.createRunFromTask(task, spec);
+    } finally {
+      this.continuingTasks.delete(task.id);
+    }
   }
 
   /**
@@ -577,6 +591,22 @@ export class RunService {
     input: ContinueTaskInput,
     options?: { signal?: AbortSignal; requireNativeResume?: boolean; nativeRunId?: ID }
   ): Promise<ContinueResult> {
+    if (this.continuingTasks.has(taskId)) {
+      throw new DomainError("task-busy", "A message is already being sent for this task.");
+    }
+    this.continuingTasks.add(taskId);
+    try {
+      return await this.sendContinuation(taskId, input, options);
+    } finally {
+      this.continuingTasks.delete(taskId);
+    }
+  }
+
+  private async sendContinuation(
+    taskId: ID,
+    input: ContinueTaskInput,
+    options?: { signal?: AbortSignal; requireNativeResume?: boolean; nativeRunId?: ID }
+  ): Promise<ContinueResult> {
     const task = this.taskService().get(taskId);
     if (!task) throw new Error(`Task not found: ${taskId}`);
     if (!input.prompt?.trim()) throw new Error("prompt is required to continue a task");
@@ -586,6 +616,16 @@ export class RunService {
 
     const previousRuns = this.forTask(taskId);
     const previousRun = previousRuns[previousRuns.length - 1];
+    if (previousRuns.some((run) => this.isExecuting(run.id) ||
+        run.status === "pending" || run.status === "starting" || run.status === "running")) {
+      throw new DomainError("task-busy", "Wait for the current turn before sending the next message.");
+    }
+    const switching = input.mode === "switch";
+    if ((input.fromRunId !== undefined && input.fromRunId !== previousRun?.id) ||
+        (switching && (!input.harness || !previousRun || !input.fromRunId ||
+          input.harness === previousRun.harness || options?.requireNativeResume))) {
+      throw new DomainError("task-state-invalid", "The conversation changed or the selected Harness is already active. Review it before sending again.");
+    }
     const target = await this.pickTargetRuntime(task, input.harness);
     this.assertRuntimeUsable(target);
     const requestedModel = validateNativeModel(input.harnessModel);
@@ -627,7 +667,8 @@ export class RunService {
       throw new DomainError("runtime-unavailable", "This session ran in a retired container. Use a handoff to start a new session.");
     }
     const resumePossible =
-      sameHarness && Boolean(resumable && resumeGate?.compatible) && !forcedHandoff && !handoffArmed;
+      sameHarness && Boolean(resumable && resumeGate?.compatible) && !forcedHandoff && !handoffArmed &&
+      !this.failedParkedResume(previousRun);
 
     if (resumePossible) {
       /* ---------------- Resume: same harness, native session ---------------- */
@@ -665,6 +706,11 @@ export class RunService {
       throw new DomainError("resume-unavailable", "This operation requires a compatible native session; no handoff was started.");
     }
 
+    // A parked session already has everything through its last native turn.
+    // Only carry the intervening turns; never treat this as a full checkpoint.
+    const parkedThrough = switching && input.freshSession !== true && resumable && resumeGate?.compatible && !handoffArmed
+      ? this.parkedThrough(previousRuns, target.id, resumable)
+      : undefined;
     /* ---------------- Handoff: semantic work handoff, new native session ---------------- */
     const handoff = await this.prepareHandoff(
       task,
@@ -673,11 +719,17 @@ export class RunService {
       target,
       input,
       "continuation",
-      options?.signal
+      options?.signal,
+      parkedThrough?.id
     );
+    options?.signal?.throwIfAborted();
+    if (this.forTask(taskId).at(-1)?.id !== previousRun?.id) {
+      throw new DomainError("task-state-invalid", "The conversation advanced while preparing the handoff. Review it before sending again.");
+    }
     const rendered = renderHandoffPrompt(handoff, input.prompt);
     const run = await this.createRunFromTask(task, {
-      continuity: "handoff",
+      continuity: parkedThrough ? "resume" : "handoff",
+      runtimeSessionRefId: parkedThrough ? resumable?.id : undefined,
       inputInstruction: rendered,
       userPrompt: input.prompt,
       harness: target.id,
@@ -705,14 +757,27 @@ export class RunService {
       }
     }
     void this.executeContained(run.id);
-    const reason = forcedHandoff
+    const reason = parkedThrough
+      ? `Resume: returned to ${target.name} with a handoff covering only the work since its last native turn.`
+      : forcedHandoff
       ? `Handoff requested explicitly.`
       : handoffArmed
         ? `Handoff: a generated handoff context is pending — this turn starts a new session seeded with it as the only context, regardless of harness.`
         : sameHarness
           ? `Handoff: ${target.name} cannot natively resume (${resumeGate && !resumeGate.compatible ? resumeGate.reason : resumable ? "native resume not permitted" : "no resumable session reference found"}); a new native session is created and continues from the handoff.`
           : `Handoff: switching harness ${previousRuntime?.name ?? previousRuntime?.kind ?? "(unknown)"} → ${target.name} (${target.kind}); sessions are not migrated across harnesses — the new harness starts its own new native session from the handoff.`;
-    return { task, run, continuity: "handoff", handoff, explanation: reason };
+    return { task, run, continuity: parkedThrough ? "resume" : "handoff", handoff,
+      runtimeSessionRef: parkedThrough ? resumable : undefined, explanation: reason };
+  }
+
+  private failedParkedResume(run?: Run): boolean {
+    return Boolean(run && run.status !== "completed" && run.previousHandoffId &&
+      this.handoffService().get(run.previousHandoffId)?.generation?.parkedThroughRunId);
+  }
+
+  private parkedThrough(previousRuns: Run[], harness: ID, ref: RuntimeSessionRef): Run | undefined {
+    return previousRuns.find((run) => run.id === ref.runId && run.status === "completed" &&
+      run.harness === harness && run.runtimeSessionRefId === ref.id);
   }
 
   /** Preview the resume/handoff decision for a task (used by UI/CLI). */
@@ -748,7 +813,8 @@ export class RunService {
       ? `Runtime "${target?.name}" used retired container execution. Choose a supported runtime.`
       : runtimeSelectionRequired ? "The previous run has no supported execution target. Choose a Harness."
       : workspace?.type === "volume" ? "This task uses a retired container workspace. Choose a local directory." : undefined;
-    const resumeAvailable = !unavailable && Boolean(sameHarness && resumable && resumeGate?.compatible) && !handoffReady;
+    const resumeAvailable = !unavailable && Boolean(sameHarness && resumable && resumeGate?.compatible) && !handoffReady &&
+      !this.failedParkedResume(previousRun);
     const suggestedMode: "resume" | "handoff" = resumeAvailable ? "resume" : "handoff";
 
     const explanation = handoffReady
@@ -771,6 +837,9 @@ export class RunService {
       currentRuntime: previousRuntime ? { id: previousRuntime.id, name: previousRuntime.name, kind: previousRuntime.kind } : undefined,
       targetRuntime: target ? { id: target.id, name: target.name, kind: target.kind, capabilities: caps } : undefined,
       resumeAvailable,
+      parkedResumeAvailable: Boolean(!unavailable && !sameHarness && !handoffReady &&
+        previousRun && !previousRetired && target && resumable && resumeGate?.compatible &&
+        this.parkedThrough(previousRuns, target.id, resumable)),
       runtimeSelectionRequired: runtimeSelectionRequired || undefined,
       suggestedMode,
       suggestedContinuity: resumeAvailable ? "resume" : previousRun ? "handoff" : "new",
@@ -889,7 +958,7 @@ export class RunService {
    * again.
    */
   private latestHandoffFrom(runId: ID): Handoff | undefined {
-    return this.handoffService().list({ runId })[0];
+    return this.handoffService().list({ runId }).find((handoff) => !handoff.generation?.parkedThroughRunId);
   }
 
   /** Low-level event write used by lease callbacks (outside a run ctx). */
@@ -1089,7 +1158,8 @@ export class RunService {
     target: Runtime | undefined,
     input: ContinueTaskInput,
     trigger: HandoffTrigger,
-    signal?: AbortSignal
+    signal?: AbortSignal,
+    parkedThroughRunId?: ID
   ): Promise<Handoff> {
     const handoffService = this.handoffService();
 
@@ -1119,23 +1189,30 @@ export class RunService {
     // Reuse the newest handoff already generated from this run instead of
     // summarizing it again — a pre-generated (armed or targeted) handoff is
     // exactly this run's cached summary.
-    let handoff = this.latestHandoffFrom(previousRun.id);
     const notes = input.userNotes?.trim();
+    let handoff = parkedThroughRunId
+      ? handoffService.list({ runId: previousRun.id }).find((h) =>
+          h.generation?.parkedThroughRunId === parkedThroughRunId && h.toHarness === target?.id &&
+          h.userNotes === notes && (h.generation.method !== "heuristic" || input.allowDegradedHandoff === true))
+      : this.latestHandoffFrom(previousRun.id);
+    if (input.mode === "switch" && handoff?.generation?.method === "heuristic" &&
+        !handoff.awaitingNextTurn && input.allowDegradedHandoff !== true) handoff = undefined;
 
     if (!handoff) {
       // Handoff vs context compaction: a handoff crosses from one native
       // session to another and is an explicit user action. Sending a
       // message must never trigger one as a side effect, so the only
       // implicit paths are resume and consuming an existing handoff
-      // (handled above). Anything else is refused for the client to ask.
-      if (input.mode !== "handoff") throw new HandoffRequiredError();
+      // (handled above). Sending with an explicit switch selection also
+      // authorizes this one handoff; a regular send still cannot generate one.
+      if (input.mode !== "handoff" && input.mode !== "switch") throw new HandoffRequiredError();
       // Concurrent callers (UI pre-generate + a racing continue) share one
       // generation so only one summary is produced and one record stored.
       // The degradation policy AND the notes are part of the key: two callers
       // with different notes need different budgets, and a caller that accepts
       // a digest must not inherit a strict caller's rejection (and vice versa).
       const allowDegraded = input.allowDegradedHandoff === true;
-      const key = `${previousRun.id}:${allowDegraded ? "degraded" : "strict"}:${notes ?? ""}`;
+      const key = JSON.stringify([previousRun.id, parkedThroughRunId, target?.id, input.harnessModel, allowDegraded, notes]);
       let pending = this.handoffGenerations.get(key);
       if (!pending) {
         pending = this.generateAndStoreHandoff(
@@ -1147,7 +1224,9 @@ export class RunService {
           allowDegraded,
           trigger,
           notes,
-          signal
+          signal,
+          parkedThroughRunId,
+          input.mode === "switch"
         );
         this.handoffGenerations.set(key, pending);
         pending.catch(() => {}).finally(() => this.handoffGenerations.delete(key));
@@ -1182,7 +1261,9 @@ export class RunService {
     allowDegraded: boolean,
     trigger: HandoffTrigger,
     userNotes: string | undefined,
-    signal?: AbortSignal
+    signal?: AbortSignal,
+    parkedThroughRunId?: ID,
+    allowVerbatimWithoutModel = false
   ): Promise<Handoff> {
     const handoffService = this.handoffService();
     const artifacts = this.artifactService().list(previousRun.id);
@@ -1195,7 +1276,9 @@ export class RunService {
       artifacts,
       allowDegraded,
       userNotes,
-      signal
+      signal,
+      parkedThroughRunId,
+      allowVerbatimWithoutModel
     );
     // The generation's provenance is written once and carried by both the
     // record and the `handoff.generated` event, so the handoff page and the
@@ -1203,6 +1286,7 @@ export class RunService {
     const generation: HandoffGeneration = {
       method: generated.method,
       trigger,
+      ...(parkedThroughRunId ? { parkedThroughRunId } : {}),
       ...(generated.detail ? { detail: generated.detail } : {}),
       ...(generated.chunks ? { chunks: generated.chunks } : {}),
       ...(generated.model ? { modelId: generated.model.id, modelName: generated.model.name } : {}),
@@ -1236,7 +1320,9 @@ export class RunService {
     });
     // The run keeps pointing at the handoff generated from it (the run
     // inspector shows it); decisions never read it back (see `armedHandoff`).
-    await this.store.update<Run>("runs", previousRun.id, { generatedHandoffId: handoff.id, updatedAt: now() });
+    if (!parkedThroughRunId) {
+      await this.store.update<Run>("runs", previousRun.id, { generatedHandoffId: handoff.id, updatedAt: now() });
+    }
     return handoff;
   }
 
@@ -1716,7 +1802,9 @@ export class RunService {
     artifacts: Artifact[],
     allowDegraded: boolean,
     userNotes: string | undefined,
-    signal?: AbortSignal
+    signal?: AbortSignal,
+    parkedThroughRunId?: ID,
+    allowVerbatimWithoutModel = false
   ): Promise<{
     content: HandoffContent;
     method: "context-bundle" | "heuristic";
@@ -1737,7 +1825,9 @@ export class RunService {
     const chain = this.forTask(task.id);
     const lastIndex = chain.findIndex((r) => r.id === previousRun.id);
     const covered = lastIndex >= 0 ? chain.slice(0, lastIndex + 1) : [previousRun];
-    const { previousSummary, fromIndex } = this.handoffCheckpointAnchor(covered);
+    const { previousSummary, fromIndex } = parkedThroughRunId
+      ? { previousSummary: undefined, fromIndex: covered.findIndex((run) => run.id === parkedThroughRunId) + 1 }
+      : this.handoffCheckpointAnchor(covered);
     // The runs the checkpoint actually covers — recorded on the handoff so
     // the record can be audited ("what is inside this context?") without
     // re-deriving the anchor from the chain later.
@@ -1797,7 +1887,15 @@ export class RunService {
         : "first-enabled";
     const model = modelId ? this.modelService().get(modelId) : undefined;
     const provider = model ? this.providerService().get(model.providerId) : undefined;
-    if (!model || !provider || !provider.enabled || (configuredModelId !== undefined && !model.enabled)) {
+    const apiKey = provider?.apiKeySecretId
+      ? this.secretService().getWithValue(provider.apiKeySecretId)?.value : undefined;
+    // The fresh-store OpenAI examples have no credentials. Do not send an
+    // unauthenticated request to them just to hand off a short conversation.
+    const placeholder = allowVerbatimWithoutModel && !configuredModelId && !apiKey &&
+      provider?.baseUrl?.replace(/\/$/, "") === "https://api.openai.com/v1";
+    const summarizer = model && provider?.enabled && (!configuredModelId || model.enabled) && !placeholder
+      ? { model, provider, apiKey } : undefined;
+    if (!summarizer && (!allowVerbatimWithoutModel || configuredModelId)) {
       const detail = !configuredModelId
         ? "no enabled model/provider for summarization"
         : model
@@ -1809,11 +1907,6 @@ export class RunService {
         detail
       );
     }
-    let apiKey: string | undefined;
-    if (provider.apiKeySecretId) {
-      apiKey = this.secretService().getWithValue(provider.apiKeySecretId)?.value;
-    }
-
     try {
       // Where the target window came from (v10 §23), resolved beside it.
       const targetWindow = this.handoffTargetContextWindow(task, target, targetModelId, model);
@@ -1826,12 +1919,12 @@ export class RunService {
         workspace,
         runtimeName: previousRuntime?.name,
         previousSummary,
-        complete: this.completionFactory({ provider, model, apiKey }),
+        complete: summarizer && this.completionFactory(summarizer),
         modelMaxTokens:
-          typeof model.parameters?.maxTokens === "number" ? model.parameters.maxTokens : undefined,
+          typeof model?.parameters?.maxTokens === "number" ? model.parameters.maxTokens : undefined,
         // The summarizer's window bounds the checkpoint call only...
         modelContextWindow:
-          typeof model.parameters?.contextWindow === "number" ? model.parameters.contextWindow : undefined,
+          typeof model?.parameters?.contextWindow === "number" ? model.parameters.contextWindow : undefined,
         // ...while the handoff body is budgeted against the model that will
         // READ it. Unknown → the task's configured model → the summarizer's
         // (still a configured window, never a guess from the model name).
@@ -1854,8 +1947,8 @@ export class RunService {
         chunks: result.chunks,
         // A bundle whose whole covered history fit verbatim needs no model:
         // there is no checkpoint to attribute, and none was written.
-        ...(result.chunks > 0 || result.checkpoint
-          ? { model, providerName: provider.name, modelSource }
+        ...((result.chunks > 0 || result.checkpoint) && summarizer
+          ? { model: summarizer.model, providerName: summarizer.provider.name, modelSource }
           : {}),
         coveredRunIds,
         durationMs: Date.now() - startedAt,
@@ -1949,7 +2042,7 @@ export class RunService {
       // the anchor and make the next handoff re-cover runs it already has.
       const checkpoint = this.handoffService()
         .list({ runId: chain[i].id })
-        .find((h) => h.content.contextBundle?.checkpoint)?.content.contextBundle?.checkpoint;
+        .find((h) => !h.generation?.parkedThroughRunId && h.content.contextBundle?.checkpoint)?.content.contextBundle?.checkpoint;
       if (checkpoint) return { previousSummary: checkpoint, fromIndex: i + 1 };
     }
     return { fromIndex: 0 };
