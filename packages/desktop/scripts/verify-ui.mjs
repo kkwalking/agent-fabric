@@ -446,9 +446,59 @@ function writeFixture(dir) {
 if (!emptyMode) writeFixture(dataDir);
 const profileDir = mkdtempSync(join(tmpdir(), "af-verify-profile-"));
 const port = await freePort();
-// UI verification must never invoke a user's paid Codex account.
+// UI verification must never invoke a user's paid Codex account. The stand-in
+// answers every probe the app makes: `--version`, `login status`, and the
+// app-server JSON-RPC handshake (initialize / thread list / thread read, all
+// empty). Answering `--version` alone made thread discovery fail on the
+// Sessions page, which the no-error-on-any-page check rightly refused to
+// ignore. Anything else still exits 1: actions that would execute a model are
+// disabled in the fixture, and the check should see that as a failure.
 const fakeCodex = join(dataDir, "verify-codex");
-writeFileSync(fakeCodex, '#!/bin/sh\nif [ "$1" = "--version" ]; then echo "codex-cli 1.0.0"; exit 0; fi\nprintf "UI fixture: execution intentionally disabled\\n" >&2\nexit 1\n', { mode: 0o700 });
+writeFileSync(fakeCodex, `#!${process.execPath}
+const args = process.argv.slice(2);
+if (args[0] === "--version") {
+  console.log("codex-cli 1.0.0");
+  process.exit(0);
+}
+if (args[0] === "login") {
+  console.log("Logged in using ChatGPT (UI fixture)");
+  process.exit(0);
+}
+if (args[0] !== "app-server") {
+  process.stderr.write("UI fixture: execution intentionally disabled\\n");
+  process.exit(1);
+}
+let buffer = "";
+process.stdin.setEncoding("utf8");
+process.stdin.on("data", (chunk) => {
+  buffer += chunk;
+  let newline;
+  while ((newline = buffer.indexOf("\\n")) >= 0) {
+    const line = buffer.slice(0, newline).trim();
+    buffer = buffer.slice(newline + 1);
+    if (!line) continue;
+    let message;
+    try {
+      message = JSON.parse(line);
+    } catch {
+      continue;
+    }
+    if (message.id === undefined) continue;
+    let result = {};
+    if (message.method === "initialize") {
+      result = { userAgent: "codex-cli/1.0.0 (agent-fabric ui fixture)" };
+    } else if (message.method === "thread/list") {
+      result = { data: [], nextCursor: null };
+    } else if (message.method === "thread/turns/list") {
+      result = { data: [], nextCursor: null };
+    } else if (message.method === "thread/read") {
+      result = { thread: { id: (message.params && message.params.threadId) || "", turns: [] } };
+    }
+    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: message.id, result }) + "\\n");
+  }
+});
+process.stdin.on("end", () => process.exit(0));
+`, { mode: 0o700 });
 const env = { ...process.env, AGENTFABRIC_DATA_DIR: dataDir, AGENTFABRIC_CODEX_BIN: fakeCodex };
 // The app is an Electron binary: an inherited ELECTRON_RUN_AS_NODE turns it
 // into a plain Node process with no window to inspect.
@@ -1680,7 +1730,22 @@ try {
        return { items, onScreen };
      })()`
   );
-  check(more.items.length >= 6, `rail menu lists ${more.items.length} entries: ${more.items.join(", ")}`);
+  // The overflow menu is a fixed, ordered set of pages. Assert the exact
+  // entries rather than a count: a bare threshold both mis-reports a menu that
+  // legitimately shrank and stays green if one page disappears while another
+  // arrives in its place. Each entry may read in either UI language, since the
+  // language check runs later in this same session.
+  const railMenuEntries = [
+    ["原生会话", "Native sessions"],
+    ["交接", "Handoffs"],
+    ["用量", "Usage"],
+    ["设置", "Settings"],
+  ];
+  check(
+    more.items.length === railMenuEntries.length &&
+      more.items.every((label, i) => railMenuEntries[i].includes(label)),
+    `rail menu lists exactly ${railMenuEntries.length} entries: ${more.items.join(", ")}`
+  );
   check(more.onScreen, "the rail menu is fully on screen");
 
   // 7. Settings opens with the supported sections.
