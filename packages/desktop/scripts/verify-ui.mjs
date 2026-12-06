@@ -1702,10 +1702,26 @@ try {
            .find((t) => /工作区|workspace/i.test(t)) ?? "";
          const pills = [...document.querySelectorAll("main select.pill")]
            .map((s) => [...s.options].map((o) => o.textContent).join(" | "));
-         return { gate, pills: pills.join(" ‖ ") };
+         const pane = document.querySelector("main.new-task-main");
+         const page = pane?.querySelector(".new-task");
+         const composer = page?.querySelector(".new-task-composer");
+         const paneRect = pane?.getBoundingClientRect();
+         const pageRect = page?.getBoundingClientRect();
+         const composerRect = composer?.getBoundingClientRect();
+         const centerX = (rect) => (rect.left + rect.right) / 2;
+         const centerY = (rect) => (rect.top + rect.bottom) / 2;
+         const centeredX = Boolean(paneRect && composerRect &&
+           Math.abs(centerX(paneRect) - centerX(composerRect)) < 2);
+         const centeredY = Boolean(paneRect && pageRect &&
+           Math.abs(centerY(paneRect) - centerY(pageRect)) < 2);
+         const fits = Boolean(paneRect && composerRect && composerRect.width > 0 &&
+           composerRect.width <= Math.min(paneRect.width, 680) + 1);
+         return { gate, pills: pills.join(" ‖ "), centeredX, centeredY, fits };
        })()`
     );
     check(afterWorkspace.gate === "", `the workspace gate disappears once one exists (${JSON.stringify((afterWorkspace.gate ?? "").slice(0, 60))})`);
+    check(afterWorkspace.centeredX && afterWorkspace.centeredY, "the new task composer is centered in the work pane");
+    check(afterWorkspace.fits, "the new task composer respects its maximum width and stays inside the pane");
     check(
       /Harness/.test(afterWorkspace.pills ?? ""),
       `the runtime pill is on screen (${JSON.stringify((afterWorkspace.pills ?? "").slice(0, 80))})`

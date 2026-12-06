@@ -40,7 +40,7 @@ npm run build
 npm start
 ```
 
-打开 [http://localhost:7377](http://localhost:7377)，添加一个本机目录作为工作区，选一个可用的 Agent，再创建第一个任务。macOS 用户也可以在构建后用 `npm run desktop` 打开桌面版。
+打开 [http://localhost:7377](http://localhost:7377)，添加一个本机目录作为工作区。在「新会话」的居中输入框里写下任务，选好工作区和 Agent 后发送。macOS 用户也可以在构建后用 `npm run desktop` 打开桌面版。
 
 ## 使用指南
 

@@ -2327,16 +2327,41 @@ button.stat.clickable:hover {
 
 /* ---------- New task ---------- */
 
+/* Center within the work pane, not the whole window. When there is not
+   enough height, the auto margins collapse and .main can scroll from the top. */
+.main.new-task-main {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  max-width: none;
+  overflow-x: hidden;
+  padding: clamp(16px, 4vh, 40px) clamp(12px, 3vw, 36px);
+}
 .new-task {
-  max-width: 760px;
+  flex: 0 0 auto;
+  width: min(100%, 680px);
+  margin: auto;
 }
-/* The composer's prompt is the only textarea that gets the tall treatment;
-   nested ones (the validation override) size themselves. */
+.new-task-heading {
+  margin-bottom: 24px;
+  text-align: center;
+}
+.new-task-heading h1 {
+  font-size: var(--fs-display);
+  margin-bottom: 6px;
+}
+.new-task-heading .sub {
+  margin: 0;
+}
+.new-task-composer {
+  margin-bottom: 14px;
+}
 .new-task-composer > textarea {
-  min-height: 110px;
+  min-height: 64px;
 }
-.new-task-composer input {
-  margin: 8px 0 10px;
+.new-task-composer .pill {
+  max-width: min(100%, 240px);
+  text-overflow: ellipsis;
 }
 /* Collapsible task-owned decisions (branch; validation override). They live
    inside the composer, so the inputs keep its borderless treatment but need
@@ -2508,9 +2533,8 @@ button.stat.clickable:hover {
 }
 
 .sessions-pointer {
-  margin-top: 26px;
-  border-top: 1px solid var(--line);
-  padding-top: 14px;
+  margin: 0;
+  text-align: center;
   font-size: var(--fs-sm);
 }
 .sessions-pointer a {

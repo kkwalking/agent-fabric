@@ -535,7 +535,7 @@ export function App() {
           onDoubleClick={() => setSidebarWidth(SIDEBAR_WIDTH_DEFAULT)}
         />
       )}
-      <main className={`main ${fullBleed ? "fullbleed" : ""}`}>
+      <main className={`main${fullBleed ? " fullbleed" : ""}${route.view === "new-task" ? " new-task-main" : ""}`}>
         {/* One boundary for whichever view chunk is loading; the fallback is
             deliberately quiet so a fast chunk swap does not flash a message. */}
         <Suspense fallback={<div className="view-loading" role="status" aria-live="polite" />}>

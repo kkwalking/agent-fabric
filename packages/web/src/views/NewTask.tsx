@@ -47,14 +47,16 @@ export function NewTaskView() {
   };
 
   return <div className="new-task">
-    <h1>{t("newtask.title")}</h1>
-    <p className="sub">{zh ? "在当前执行主机的工作区里，用这台机器上的 Harness 和模型开始任务。" : "Start a task with a Harness and model on the current execution host."}</p>
+    <header className="new-task-heading">
+      <h1>{t("newtask.title")}</h1>
+      <p className="sub">{zh ? "在当前执行主机的工作区里，用这台机器上的 Harness 和模型开始任务。" : "Start a task with a Harness and model on the current execution host."}</p>
+    </header>
     <ErrorBox message={error ?? workspaces.error ?? harnesses.error} />
     {!workspaces.loading && !workspace && <ErrorBox message={t("newtask.missingWorkspace")} />}
     {!harnesses.loading && !harnesses.error && !available.some(row => row.installed) &&
       <div className="board-hint warn">{zh ? "这台执行主机上没有可选的 Harness。请先安装 CLI，再到设置 → Harness 检查。" : "No Harness is installed on this host. Install a CLI and check Settings → Harness."}</div>}
     <div className="composer new-task-composer">
-      <textarea rows={5} autoFocus placeholder={t("newtask.prompt.placeholder")} value={prompt}
+      <textarea rows={3} autoFocus placeholder={t("newtask.prompt.placeholder")} value={prompt}
         onChange={(e) => setPrompt(e.target.value)} onKeyDown={(e) => { if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) void submit(); }} />
       <input placeholder={t("newtask.title.placeholder")} value={title} onChange={e => setTitle(e.target.value)} />
       <div className="composer-bar">
