@@ -90,10 +90,21 @@ export interface HarnessThreadFilter {
  * Implementations must use the harness's official thread interfaces —
  * never its internal file formats.
  */
+export interface ScopedHarnessThreadLookup {
+  /** Exactly one selector, checked again at the adapter boundary. */
+  sessionId?: string;
+  sessionPath?: string;
+  /** The host-approved workspace path, not an arbitrary caller path. */
+  workspacePath: string;
+  signal?: AbortSignal;
+}
+
 export interface LocalHarnessThreadSource {
   readonly kind: RuntimeKind;
   listThreads(filter?: HarnessThreadFilter): Promise<HarnessThreadSummary[]>;
   readThread(threadId: string): Promise<HarnessThreadDetail>;
+  /** Native inventory lookup with an exact workspace scope; unrestricted readers cannot substitute. */
+  readScopedThread?(lookup: ScopedHarnessThreadLookup): Promise<HarnessThreadDetail>;
 }
 
 /** Input for adopting an existing harness-native thread (v6 §8). */

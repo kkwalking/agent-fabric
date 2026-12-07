@@ -1,3 +1,5 @@
+import { realpath } from "node:fs/promises";
+import { isAbsolute } from "node:path";
 import { hostHarnessCatalog, validateNativeModel, type HarnessCatalog } from "./hostHarnesses.js";
 import { Store, newId } from "./store.js";
 import { DomainError } from "./errors.js";
@@ -35,7 +37,7 @@ import {
   HANDOFF_GENERATION_BUDGET_MS,
   type CompletionFn,
 } from "./handoffSummary.js";
-import { HandoffService, buildAssistedHandoffContent, renderHandoffPrompt } from "./handoff.js";
+import { HandoffService, buildAssistedHandoffContent, renderHandoffBody, renderHandoffPrompt } from "./handoff.js";
 import { addUsage, emptyUsage, estimateCost } from "./cost.js";
 import { buildProxyEnv } from "./proxy.js";
 import { resolveRunConfig, type ResolvedRunConfig } from "./policy.js";
@@ -181,6 +183,7 @@ export interface RunSpec {
   continuity?: RunContinuity;
   previousHandoffId?: ID;
   runtimeSessionRefId?: ID;
+  mcpContinuation?: Run["mcpContinuation"];
   /** Initial lifecycle phase, when the producer records one. */
   phase?: RunPhase;
 }
@@ -373,6 +376,16 @@ export type CompletionFactory = (opts: {
   model: Model;
   apiKey?: string;
 }) => CompletionFn;
+
+interface ContinueExecutionOptions {
+  signal?: AbortSignal;
+  requireNativeResume?: boolean;
+  nativeRunId?: ID;
+  mcpContinuation?: NonNullable<Run["mcpContinuation"]> & {
+    expectedSessionRefId: ID;
+    originalMessage: string;
+  };
+}
 
 export class RunService {
   private controllers = new Map<string, { controller: AbortController; reason: "cancel" | "timeout" | "policy" }>();
@@ -589,7 +602,7 @@ export class RunService {
   async continueTask(
     taskId: string,
     input: ContinueTaskInput,
-    options?: { signal?: AbortSignal; requireNativeResume?: boolean; nativeRunId?: ID }
+    options?: ContinueExecutionOptions
   ): Promise<ContinueResult> {
     if (this.continuingTasks.has(taskId)) {
       throw new DomainError("task-busy", "A message is already being sent for this task.");
@@ -605,7 +618,7 @@ export class RunService {
   private async sendContinuation(
     taskId: ID,
     input: ContinueTaskInput,
-    options?: { signal?: AbortSignal; requireNativeResume?: boolean; nativeRunId?: ID }
+    options?: ContinueExecutionOptions
   ): Promise<ContinueResult> {
     const task = this.taskService().get(taskId);
     if (!task) throw new Error(`Task not found: ${taskId}`);
@@ -633,6 +646,22 @@ export class RunService {
     const adapter = this.registry.get(target.kind);
     const caps = effectiveCapabilities(adapter, target);
 
+    const mcp = options?.mcpContinuation;
+    if (mcp) {
+      // validateLaunch may have awaited a host model/auth probe. Re-check the
+      // live task and workspace immediately before committing a resumed run.
+      const current = this.taskService().getLive(taskId);
+      const currentRun = this.forTask(taskId).at(-1);
+      if (!options?.requireNativeResume || !options.nativeRunId || input.mode !== "resume" ||
+          !input.fromRunId || !input.workspaceId || current?.workspaceId !== input.workspaceId ||
+          current.secretIds?.length || Object.keys(current.env ?? {}).length || current.metadata?.board ||
+          (current.metadata?.delegationOwner !== undefined && current.metadata.delegationOwner !== mcp.owner) ||
+          currentRun?.workspaceId !== input.workspaceId || currentRun.harness !== target.id ||
+          currentRun.id !== input.fromRunId || currentRun.runtimeSessionRefId !== mcp.expectedSessionRefId) {
+        throw new DomainError("task-state-invalid", "The conversation changed. Review it before sending again.");
+      }
+    }
+
     // Apply the agent profile's defaults (env/secrets/policy/model),
     // overridable by the explicit continuation input.
     const profile = input.profileId ? this.profileService().get(input.profileId) : undefined;
@@ -657,6 +686,9 @@ export class RunService {
       ? evaluateResumeCompatibility(resumable, target, caps, workspaceId, this.isRetiredSession(resumable))
       : undefined;
     const armed = this.armedHandoff(taskId);
+    if (mcp && (armed || resumable?.id !== mcp.expectedSessionRefId)) {
+      throw new DomainError("resume-unavailable", "The conversation has no compatible native session or has a pending handoff.");
+    }
     // An explicitly requested handoff (the standalone Handoff action) is
     // harness-independent: the next turn consumes it as the *sole* context —
     // even on the same harness, where a native resume would otherwise win.
@@ -676,7 +708,8 @@ export class RunService {
       const run = await this.createRunFromTask(task, {
         continuity: "resume",
         inputInstruction: input.prompt,
-        userPrompt: input.prompt,
+        userPrompt: mcp?.originalMessage ?? input.prompt,
+        mcpContinuation: mcp && { owner: mcp.owner, fingerprint: mcp.fingerprint },
         harness: target.id,
         harnessModel: requestedModel,
         modelId,
@@ -1078,6 +1111,7 @@ export class RunService {
       userPrompt: extra.userPrompt ?? (extra.inputInstruction ? undefined : fallbackInstruction ?? task.prompt),
       systemInstructions: extra.systemInstructions,
       continuity: extra.continuity ?? "new",
+      mcpContinuation: extra.mcpContinuation,
       previousHandoffId: extra.previousHandoffId,
       runtimeSessionRefId: extra.runtimeSessionRefId,
       profileId: extra.profileId,
@@ -1430,6 +1464,113 @@ export class RunService {
   /** Reads an existing harness-native thread (v6 §7) — no model request. */
   async readHarnessThread(kind: string, threadId: string): Promise<HarnessThreadDetail> {
     return this.threadSource(kind).readThread(threadId);
+  }
+
+  /** Build a scoped handoff without importing, launching or arming a session. */
+  async exportNativeHandoff(
+    { workspaceId, harness, sessionId, sessionPath, targetHarness }: {
+      workspaceId: ID; harness: string; sessionId?: string; sessionPath?: string; targetHarness?: string;
+    },
+    { signal }: { signal?: AbortSignal } = {},
+  ): Promise<{ handoffText: string }> {
+    signal?.throwIfAborted();
+    if (Boolean(sessionId) === Boolean(sessionPath) ||
+        (sessionId !== undefined && !/^[A-Za-z0-9][A-Za-z0-9._-]{0,255}$/.test(sessionId)) ||
+        (sessionPath !== undefined && (!isAbsolute(sessionPath) || sessionPath.length > 4096 || sessionPath.includes("\0")))) {
+      throw new DomainError("config-invalid", "Supply one native session ID or absolute transcript path.");
+    }
+    const workspace = this.workspaceService().requireUsable(workspaceId);
+    if (workspace.type !== "local" || !workspace.path) throw new DomainError("workspace-unavailable", "A local workspace is required.");
+    const runtime = this.harnesses().get(harness);
+    if (!runtime?.enabled || isRetiredRuntime(runtime)) throw new DomainError("runtime-unavailable", "The source harness is unavailable.");
+    const adapter = this.threadSources[runtime.kind];
+    if (!adapter?.readScopedThread) throw new DomainError("runtime-unavailable", "The source harness does not support scoped session reads.");
+    const target = targetHarness ? this.harnesses().get(targetHarness) : undefined;
+    if (targetHarness && (!target?.enabled || isRetiredRuntime(target))) {
+      throw new DomainError("runtime-unavailable", "The target harness is unavailable.");
+    }
+
+    const notFound = () => new DomainError("task-not-found", "No matching session is available in the selected workspace.");
+    let detail: HarnessThreadDetail;
+    try {
+      detail = await adapter.readScopedThread({ sessionId, sessionPath, workspacePath: workspace.path, signal });
+      if (!detail.id || (sessionId && detail.id !== sessionId) ||
+        !detail.cwd || !isAbsolute(detail.cwd) || await realpath(detail.cwd) !== await realpath(workspace.path)) throw notFound();
+    } catch {
+      signal?.throwIfAborted();
+      throw notFound();
+    }
+    signal?.throwIfAborted();
+    const grouped = groupHarnessThreadTurns(detail);
+    if (!grouped.some((turn) => turn.userText?.trim() || turn.items.some((item) => item.kind === "agent-message" && item.text.trim()))) throw notFound();
+
+    // Never let a newly enabled external client send history to a provider
+    // that the operator did not explicitly select for Handoff.
+    const config = this.store.config();
+    const modelId = config.handoff?.modelId;
+    const model = modelId ? this.modelService().get(modelId) : undefined;
+    const provider = model?.enabled ? this.providerService().get(model.providerId) : undefined;
+    const apiKey = provider?.apiKeySecretId
+      ? this.secretService().getWithValue(provider.apiKeySecretId)?.value
+      : config.providers?.find((entry) => entry.id === provider?.id)?.apiKey;
+    const complete = model?.enabled && provider?.enabled && provider.type !== "custom"
+      ? this.completionFactory({ model, provider, apiKey }) : undefined;
+
+    // Transient renderer inputs, not Fabric records or IDs. Raw tool
+    // parameters/results and internal reasoning are not part of the export.
+    const stamp = now();
+    const redactor = new SecretRedactor([apiKey, ...(config.providers ?? []).map((entry) => entry.apiKey)]);
+    const scrub = (text: string) => redactor.redact(text);
+    const prompt = scrub(grouped.find((turn) => turn.userText?.trim())?.userText || "Continue the native session's work.");
+    const task: Task = { id: "native-session", title: "Native session", prompt, createdAt: stamp };
+    const run: Run = {
+      id: "native-session-snapshot", taskId: task.id, taskTitle: task.title, status: "completed",
+      harness, runtimeName: runtime.name, artifactIds: [], eventCount: 0, createdAt: stamp, updatedAt: stamp,
+    };
+    let seq = 0;
+    const turns = grouped.map((turn, index) => {
+      const runId = `native-turn-${index + 1}`;
+      const events = turn.items.flatMap((item) => {
+        if (item.kind !== "agent-message" && item.kind !== "file-change" && item.kind !== "tool-call") return [];
+        const safe = item.kind === "agent-message" ? { ...item, text: scrub(item.text) } :
+          item.kind === "file-change" ? { ...item, path: scrub(item.path) } :
+          { ...item, tool: scrub(item.tool), arguments: undefined, result: undefined };
+        return this.importItemEvents(safe).map((row): RunEvent => ({
+          id: `native-event-${++seq}`, runId, timestamp: item.timestamp ?? stamp,
+          type: row.type as EventType, seq, data: row.data, level: row.level as LogLevel | undefined,
+        }));
+      });
+      return {
+        runId, events, userPrompt: turn.userText ? scrub(turn.userText) : undefined,
+        userPromptProvenance: "harness-reported" as const,
+      };
+    });
+    const budget = this.handoffTargetContextWindow(task, target, undefined, model);
+    try {
+      const result = await generateHandoffSummary({
+        task, run, events: turns.flatMap((turn) => turn.events), turns, artifacts: [],
+        workspace: { ...workspace, path: "." }, runtimeName: runtime.name, complete,
+        modelMaxTokens: typeof model?.parameters?.maxTokens === "number" ? model.parameters.maxTokens : undefined,
+        modelContextWindow: typeof model?.parameters?.contextWindow === "number" ? model.parameters.contextWindow : undefined,
+        targetContextWindow: budget.window, contextWindowSource: budget.source,
+        taskPromptProvenance: "harness-reported", signal, timeoutMs: HANDOFF_GENERATION_BUDGET_MS,
+      });
+      result.content.previousRunResult = "Read-only snapshot of a native conversation; no Agent Fabric run was launched.";
+      const handoffText = scrub(renderHandoffBody({
+        id: "native-export", taskId: task.id, fromRunId: run.id, fromHarness: harness,
+        fromRuntimeKind: runtime.kind, fromRuntimeName: runtime.name,
+        toHarness: target?.id, toRuntimeKind: target?.kind, toRuntimeName: target?.name,
+        source: "agentfabric", content: result.content, artifactIds: [], createdAt: stamp,
+      }));
+      if (Buffer.byteLength(handoffText) > 512 * 1024) throw new HandoffUnavailableError("the exported handoff exceeds the response limit");
+      return { handoffText };
+    } catch (error) {
+      if (error instanceof HandoffUnavailableError) throw error;
+      signal?.throwIfAborted();
+      throw new HandoffUnavailableError(complete
+        ? "the configured model could not generate an exportable checkpoint"
+        : "the session needs a checkpoint; configure an explicit Handoff model");
+    }
   }
 
   /**

@@ -435,6 +435,8 @@ export interface Run {
   taskId: ID;
   taskTitle: string;
   status: RunStatus;
+  /** Ownership and request fingerprint for a scoped MCP continuation. */
+  mcpContinuation?: { owner: string; fingerprint: string };
   /**
    * What this Run is for (v12 §4.1). Absent = a development run, which is
    * what every pre-v12 run is. `validation` = the judge run of one round;

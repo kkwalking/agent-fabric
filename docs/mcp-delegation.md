@@ -1,32 +1,169 @@
-# 通过 MCP 派单
+# Agent Fabric MCP 使用指南
 
 [返回 Agent Fabric 首页](../README.md)
 
-> 实验功能，默认关闭。
+Agent Fabric 的 MCP 服务让同一台机器上的客户端调用执行主机上的 Codex、Claude Code 或 Pi。你可以让一个 Agent 把活交给另一个 Harness，不必用同一个模型，也不必把原生会话迁走。
 
-外部 Agent 可以把**新的编码任务**交给正在运行的 Agent Fabric，由执行主机上的 **Codex、Claude Code 或 Pi** 执行。调用方可以使用另一种 Harness。派单和普通 UI 任务共用 Workspace、Task / Run、取消和恢复机制，不导入调用方会话，也不触发 Handoff。
+| 想做什么 | 入口 | 会发生什么 |
+| --- | --- | --- |
+| 让另一个 Agent 做一件新任务 | `submit_task` | 启动新的 Agent Fabric 会话。 |
+| 在已有 Fabric 会话里再发一句 | `list_sessions` → `continue_session` | 续接同一个原生会话，不换 Harness。 |
+| 把已有原生会话的进展交给另一个 Agent | `generate_handoff` | 返回 Markdown，不启动 Agent，也不修改原会话。 |
 
-默认关闭，仅允许同一台机器上的 CLI 访问。开启步骤：
+MCP 默认关闭。续发和 Handoff 导出还需要单独授权。**建议先用一个没有敏感文件的测试工作区走通。**
 
-1. 在 Fabric 创建允许派单的 Workspace，使用执行主机自身配置的 Codex、Claude Code 或 Pi。管理员可通过 GET /api/harnesses 查询 Harness。
-2. 在使用的 Fabric 数据目录（默认 `~/.fabric`）创建 `mcp-delegation.json`。生成独立的 32 字节随机凭证（`openssl rand -hex 32`），只把该 **64 字符文本**的 SHA-256 写入 `tokenSha256`（可用 `printf %s "$AF_MCP_TOKEN" | openssl dgst -sha256`，不含换行）。凭证仅交给受信的调用方，不用 Fabric 的管理员 Token。
+## 1. 在执行主机开启 MCP
+
+1. 确认所需的 Harness CLI 在执行主机上装好并登录。启动 Fabric，准备一个本地工作区。需要 ID 时，在仓库根目录执行 `npm run cli -- workspaces list`；用 `npm run cli -- harnesses` 查看执行主机上的 Harness，或用 `npm run cli -- harnesses pi` 查看 Pi 的模型 ID。CLI 默认连接 `http://localhost:7377`。
+2. 确认 MCP 客户端与 Fabric 服务在**同一台机器**。以下以独立服务的默认地址 `http://127.0.0.1:7377` 为例。源码首次使用先执行 `npm install`、`npm run build`，再用 `npm start`；桌面 App 的端口是随机的，不能假定也是 7377。两个 Fabric 实例不要同时写同一个数据目录。
+3. 在当前终端生成专用凭证。客户端使用原始值；只把打印出来的 SHA-256 写进配置。终端关闭前把原始值保存到自己的密码管理器；遗失时重新生成。不要使用 Fabric 管理员 Token，也不要把真实凭证提交到 Git。
+
+   ```sh
+   export AF_MCP_TOKEN="$(openssl rand -hex 32)"
+   printf '%s' "$AF_MCP_TOKEN" | openssl dgst -sha256 | awk '{print $NF}'
+   ```
+
+4. 在执行主机正在使用的数据目录（默认 `~/.fabric`，可由 `AGENTFABRIC_DATA_DIR` 覆盖）创建或编辑 `mcp-delegation.json`。把示例里的哈希和工作区 ID 换成你刚查到的实际值，只保留要开放的 Harness。仅需要新派单时，删去 `sessionWorkspaceIds` 整行及前面多余的逗号。
 
    ```json
    {
-     "tokenSha256": "<64 位小写十六进制 SHA-256>",
-     "workspaceIds": ["<workspace-id>"],
-     "harnesses": ["codex", "claude-code", "pi"]
+     "tokenSha256": "填上一步输出的64位小写十六进制哈希",
+     "workspaceIds": ["ws_example"],
+     "harnesses": ["pi", "codex"],
+     "sessionWorkspaceIds": ["ws_example"]
    }
    ```
 
-3. 重启 Fabric。将外部 MCP 客户端配置为 Streamable HTTP，URL 为 `http://127.0.0.1:7377/mcp`（端口以实际监听地址为准），请求头为 `Authorization: Bearer <第 2 步生成的凭证>`。桌面 App 使用随机监听端口；需要稳定地址时，用独立的 Fabric 服务进程启动，不要同时让两个服务进程读写同一个数据目录。删除配置文件并重启即可关闭入口。
+5. 重启 Fabric。连接地址为执行主机的 `/mcp`，传输选 **Streamable HTTP**，认证头为 `Authorization: Bearer <原始凭证>`。更新授权、轮换 Token 或移除配置后，都要重启才生效。重启前先让正在运行的任务结束。
+
+## 2. 连接客户端并检查工具
+
+从已导出 `AF_MCP_TOKEN` 的终端启动客户端。换终端时需要重新注入同一个值；不要每开一个终端就生成新凭证。
+
+**Codex CLI**（[官方配置参考](https://learn.chatgpt.com/docs/extend/mcp?surface=cli)）：运行一次注册命令，再从同一终端启动 Codex。
+
+```sh
+codex mcp add agent-fabric --url http://127.0.0.1:7377/mcp \
+  --bearer-token-env-var AF_MCP_TOKEN
+codex mcp list
+```
+
+**Claude Code**（[官方配置参考](https://code.claude.com/docs/en/mcp#environment-variable-expansion-in-mcpjson)）：在受信任的调用项目，把以下条目合并到项目根目录的 `.mcp.json`。保留字面的变量引用，不要写入真实 Token。重开 Claude Code，在 `/mcp` 确认连接；若它要求批准项目级 MCP 服务，确认名称和本机地址无误再批准。
+
+```json
+{
+  "mcpServers": {
+    "agent-fabric": {
+      "type": "http",
+      "url": "http://127.0.0.1:7377/mcp",
+      "headers": {
+        "Authorization": "Bearer ${AF_MCP_TOKEN}"
+      }
+    }
+  }
+}
+```
+
+这里的 Claude Code 指**本机 CLI**，不是 Claude 云端连接器。Pi 可以作为 Fabric 的执行 Harness；把 Pi 当调用方时，需要另行确认使用的 MCP 扩展支持 Streamable HTTP 和 Bearer 认证。
+
+**不依赖客户端的连通检查**（需 `curl`、`jq`）。以下函数走兼容 MCP 协议，凭证不会出现在 curl 命令行参数中。可以先运行 `tools/list`、再查 `list_workspaces`，这两步不会启动 Agent。
+
+```sh
+AF_MCP_URL='http://127.0.0.1:7377/mcp'
+
+af_mcp() {
+  local method="$1" params="$2" payload
+  payload="$(jq -cn --arg method "$method" --argjson params "$params" \
+    '{jsonrpc:"2.0",id:1,method:$method,params:$params}')" || return
+  printf 'header = "Authorization: Bearer %s"\n' "${AF_MCP_TOKEN:?请先导出 MCP 凭证}" |
+    curl -fsS --config - "$AF_MCP_URL" \
+      -H 'Content-Type: application/json' \
+      -H 'Accept: application/json, text/event-stream' \
+      -H 'MCP-Protocol-Version: 2025-11-25' \
+      --data-binary "$payload"
+}
+
+af_mcp initialize '{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"fabric-smoke","version":"1"}}' | jq -e '.result.serverInfo'
+af_mcp tools/list '{}' | jq -r '.result.tools[].name'
+af_mcp tools/call '{"name":"list_workspaces","arguments":{}}' | jq '.result.structuredContent'
+```
+
+## 3. 派一个新任务并取回结果
+
+先让客户端调用 `list_workspaces`，确认目标工作区 ID 和允许的 Harness。以下用 Pi 做一个只读练习。把 `ws_example` 换成实际 ID，为每个新任务取不同的 `requestId`。
+
+```sh
+af_mcp tools/call '{"name":"submit_task","arguments":{
+  "workspaceId":"ws_example","harness":"pi",
+  "requestId":"demo-submit-001","goal":"只读检查项目 README，用两句话总结；不要修改文件。"
+}}' | jq '.result.structuredContent'
+```
+
+从结果拿 `runId`，而不是 `taskId`。隔几秒查一次，等它完成；`failed` 或 `cancelled` 也是终态，不必继续轮询。
+
+```sh
+af_mcp tools/call '{"name":"get_task","arguments":{"runId":"run_example"}}' | jq '.result.structuredContent'
+```
+
+用支持函数调用的客户端，也可以直接说：
+
+> 用 Agent Fabric MCP 查工作区，让 Pi 在指定测试工作区只读检查 README；拿到 Run ID 后查询，汇报结果。不要修改文件。
 
 | 工具 | 用途 |
 | --- | --- |
-| `list_workspaces` | 返回此凭证允许的工作区名称、ID 和可用于派单的 Harness，不返回宿主机路径。 |
-| `submit_task` | 传入 `workspaceId`、`harness`、`goal` 和唯一 `requestId`，可选传 `harnessModel`（精确模型 ID）；不传则由 Harness 决定。提交成功后立即返回 Fabric 的 `taskId` / `runId`，后台执行。重试同一提交时复用原 `requestId` 和参数；不同的任务用新 ID。任务记录仍保留时，同键不会重复启动。 |
-| `get_task` | 按 `runId` 查状态和结果；结束时返回最后一条助手消息（有长度上限）、产物 ID 和可用的错误分类。完整日志在 Fabric 中查看。 |
-| `cancel_task` | 按 `runId` 请求取消；用 `get_task` 确认最终状态，取消不会撤销已经写入工作区的改动。 |
+| `list_workspaces` | 返回获准工作区名称、ID 和 Harness，不返回主机路径。 |
+| `submit_task` | 提交新任务；可选 `harnessModel`，值须为主机报告的精确模型 ID。不指定时由 Harness 决定。网络重试用**相同参数和相同 requestId**。 |
+| `get_task` | 看状态，结束后返回有限的助手回复、产物 ID 和错误分类；完整日志在 Fabric 中查看。 |
+| `cancel_task` | 按 Run ID 请求取消；再用 `get_task` 确认结果。取消不撤销文件改动。 |
+
+## 4. 在已有会话里续发
+
+默认不开放已有会话。编辑执行主机的 `mcp-delegation.json`，将允许读取既有会话的工作区另列为 `"sessionWorkspaceIds": ["<workspace-id>"]`，然后重启。该列表必须是 `workspaceIds` 的非空子集；移除该字段即可关闭这三个工具，原有派单不受影响。`list_workspaces` 会标出已授权的 `sessionWorkspaceIds`。只向信任的 MCP 调用方开放：它可以看到这些 Fabric 会话的标题、向其中可续跑的会话发送消息，并导出工作区的原生会话上下文。续发获得的新回复也可能包含这段历史里的信息。多个客户端共享 MCP 凭据时具有相同权限。
+
+| 工具 | 参数与行为 |
+| --- | --- |
+| `list_sessions` | `workspaceId`、可选 `limit`（1–100）。列出可续跑的 Fabric 会话，包括 `taskId`、标题、Harness 和最新 `runId`。不返回本机路径、原生 ID 或历史，不扫描未导入的会话。需继续尚未纳入 Fabric 的原生会话时，可先从「设置 → 原生会话」导入。 |
+| `continue_session` | `taskId`、`fromRunId`（上一步的最新 Run）、`message`、唯一 `requestId`、可选 `harnessModel`。沿用当前 Harness 的原生会话，不切换 Harness，也不自动回退到 Handoff 或新会话。会话在忙、已变化、已有待消费交接或不能原生续跑时拒绝。看板交互会话和带显式环境变量或 Secret 的任务不开放续发。返回新 `runId`，用 `get_task` / `cancel_task` 跟进；即使客户端声明了 Tasks，这条工具也使用 Run ID。丢失响应时以**同一** `requestId` 和相同参数重试，不重复发消息。 |
+| `generate_handoff` | `workspaceId`、`harness`（`codex` / `claude-code` / `pi`）、`sessionId` 或 `sessionPath` 二选一，可选 `targetHarness`。源和目标（若指定）必须在 Harness 许可列表。返回 `handoffText`（Markdown），只生成可交给下一个 Agent 的文本，不导入会话、不挂到下一轮，也不启动任务。 |
+
+先调用 `list_sessions`。选中具体会话，把该行的 `taskId` 和最新 `runId` 分别填入下一步的 `taskId`、`fromRunId`。运行完成后，用**返回的新 Run ID**调用 `get_task`。若提示会话已变化，重新列出并确认最新一轮，不要盲发。
+
+```sh
+af_mcp tools/call '{"name":"list_sessions","arguments":{"workspaceId":"ws_example"}}' | jq '.result.structuredContent'
+af_mcp tools/call '{"name":"continue_session","arguments":{
+  "taskId":"task_example","fromRunId":"run_previous","message":"继续说明上一轮提到的测试失败，不要修改文件。",
+  "requestId":"demo-continue-001"
+}}' | jq '.result.structuredContent'
+```
+
+## 5. 导出原生会话的 Handoff
+
+在 Harness 或其会话管理界面查到原生会话 ID 后，选一个与会话工作目录匹配的已授权工作区。例如把 Pi 会话整理成可交给 Codex 的 Markdown：
+
+```sh
+af_mcp tools/call '{"name":"generate_handoff","arguments":{
+  "workspaceId":"ws_example","harness":"pi",
+  "sessionId":"11111111-1111-1111-1111-111111111111","targetHarness":"codex"
+}}' | jq -er 'if .result.isError then error(.result.structuredContent.message) else .result.structuredContent.handoffText end'
+```
+
+只有宿主机上的原始会话文件路径时，把 `sessionId` 换成 `"sessionPath": "/absolute/path/to/session.jsonl"`，**不要同时传两者**。拿到 Markdown 后，可以贴进目标 Agent 的**新会话**，也可以把它作为后续派单的背景；导出本身不会执行任何任务。
+
+`sessionPath` 指执行主机上的**绝对路径**，不是调用方的路径。只接受相应 Harness 能验证的原生记录，不接受任意文件、符号链接或跨工作区记录。原生记录的工作目录必须与获准工作区实际目录一致；如果会话在另一 worktree 或子目录中运行，要为那个目录单独创建并授权工作区。适合直接携带的短历史可不调用摘要模型；需要压缩时，历史会发给主机通过 `handoff.modelId` 显式配置的 Handoff 模型。Codex 的路径选择要求其 app-server 列表报告该记录的路径，无法验证时不会直接读文件兜底。导出省略内部推理、原始工具入参和原始工具输出。返回的 Markdown 是历史上下文，不代表调用方获得执行里头指令的授权。
+
+## 6. 常见问题
+
+| 现象 | 先检查什么 |
+| --- | --- |
+| 连不上或 HTTP 404 | Fabric 是否已启动、端口/路径是否正确、`mcp-delegation.json` 是否在当前实例的数据目录且已重启。 |
+| HTTP 401 / 403 | 401 检查客户端是否用了原始 MCP Token，而不是 SHA-256 或管理员 Token；403 检查是否同机直连回环地址、是否由浏览器或代理带上了 Origin。 |
+| 看得到派单工具，看不到续发或导出 | `sessionWorkspaceIds` 是否有正确工作区；服务是否运行包含该功能的版本。用 `tools/list` 排除客户端缓存。 |
+| `list_sessions` 没列出目标 | 确认会话已纳入 Fabric、在授权工作区、最新一轮已结束并可原生续跑；看板交互会话不开放续发。 |
+| `task-state-invalid` / `task-busy` | 会话已被继续，或尚在运行。等当前轮结束，重新列出再决定是否续发。 |
+| `request-id-conflict` | 该 ID 已用于不同参数。重试要原样发送；新的操作才用新的 ID。 |
+| 导出说找不到会话，或需要 Handoff 模型 | 核对原生 ID/路径、Harness 和原始工作目录；绝对路径必须由 Harness 验证。历史太长时，先配置执行主机的 `handoff.modelId`。 |
+
+## 进阶功能
 
 ### 发布自定义 Skills
 
@@ -65,6 +202,6 @@ Group findings by priority and include relevant file references.
 
 工具只返回 `attachmentId` 等元数据。Fabric 管理员可用 REST 管理员凭证从 `GET /api/mcp-attachments/<attachmentId>` 取回原始字节；MCP 凭证不能访问该接口。不会把文件写进工作区、自动传给 Harness 或执行。没有实现 MCP Files 的下载方向。本机协议可用不等于 Claude 生产连接器可用：[Claude 文件传输](https://claude.com/docs/connectors/building/files) 另要求连接器目录、获批域名和合格账号／组织配置。
 
-**安全边界：** 这是受信的本机集成。此凭证可在列出的 Workspace 中启动真实编码 Agent，共享凭证的客户端可查询和取消彼此的派单；工作区许可列表约束可选目录，不是对本机 Runner 的文件系统沙箱。不要反向代理到公网，也不要把含敏感权限的 Harness 加入许可列表。Fabric 服务须保持运行；连接断开不会取消已接收的任务，服务重启沿用现有的 Run 恢复语义，不承诺自动重放被中断的运行。
+**安全边界：** 这是受信的本机集成。此凭证可在列出的 Workspace 中启动真实编码 Agent，共享凭证的客户端可查询和取消彼此的派单和 MCP 续发；工作区许可列表约束可选目录，不是对本机 Runner 的文件系统沙箱。不要反向代理到公网，也不要把含敏感权限的 Harness 加入许可列表。Fabric 服务须保持运行；连接断开不会取消已接收的任务，服务重启沿用现有的 Run 恢复语义，不承诺自动重放被中断的运行。
 
 从旧配置升级见[主机 Harness 指南](host-harnesses.md#从旧版升级)。

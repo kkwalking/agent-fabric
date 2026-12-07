@@ -14,7 +14,8 @@
   "scripts": {
     "build": "tsc -p tsconfig.json",
     "typecheck": "tsc -p tsconfig.json --noEmit",
-    "cli": "tsx src/index.ts"
+    "cli": "tsx src/index.ts",
+    "test": "node --test test/*.test.mjs"
   },
   "dependencies": {
     "commander": "^12.1.0"

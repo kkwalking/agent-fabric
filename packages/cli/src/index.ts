@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { Argument, Command, Option } from "commander";
+import { Command, Option } from "commander";
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { ApiClient } from "./client.js";
@@ -447,28 +447,8 @@ function buildProgram(): Command {
         return;
       }
       if (action === "show") {
-        const [task, taskRuns, taskHandoffs] = await Promise.all([
-          c.get<Record<string, unknown>>(`/api/tasks/${id}`),
-          c.get<Record<string, unknown>[]>(`/api/tasks/${id}/runs`),
-          c.get<Record<string, unknown>[]>(`/api/handoffs?taskId=${id}`),
-        ]);
-        if (json(cmd)) return console.log(pretty({ task, runs: taskRuns, handoffs: taskHandoffs }));
+        const task = await c.get<Record<string, unknown>>(`/api/tasks/${id}`);
         console.log(pretty(task));
-        console.log("\nruns:");
-        console.log(table(taskRuns.map((r) => ({
-          id: r.id,
-          status: r.status,
-          continuity: r.continuity ?? "new",
-          runtime: r.runtimeName ?? "-",
-          handoff: r.previousHandoffId ? "<-" : (r.generatedHandoffId ? "->" : ""),
-          createdAt: r.createdAt,
-        }))));
-        console.log("\nhandoffs:");
-        console.log(table(taskHandoffs.map((h) => ({
-          id: h.id,
-          source: h.source,
-          createdAt: h.createdAt,
-        }))));
         return;
       }
       if (action === "options") {
@@ -499,191 +479,9 @@ function buildProgram(): Command {
       throw new Error(`unknown action: ${action}`);
     });
 
-  /* ---------------- handoffs ---------------- */
-
-  program
-    .command("handoffs")
-    .description("inspect handoffs between agent harnesses")
-    .argument("<action>", "list | show | notes")
-    .argument("[id]", "handoff id (for show/notes)")
-    .argument("[notes]", "notes text (for notes)")
-    .option("--task <id>", "filter by task id (for list)")
-    .action(async (action: string, id: string | undefined, notes: string | undefined, _opts: unknown, cmd: Command) => {
-      const c = client(cmd);
-      if (action === "list") {
-        const qs = cmd.opts().task ? `?taskId=${cmd.opts().task}` : "";
-        const rows = await c.get<Record<string, unknown>[]>(`/api/handoffs${qs}`);
-        if (json(cmd)) return console.log(pretty(rows));
-        console.log(table(rows.map((h) => ({
-          id: h.id,
-          task: h.taskId,
-          source: h.source,
-          createdAt: h.createdAt,
-        }))));
-        return;
-      }
-      if (!id) throw new Error(`usage: af handoffs ${action} <id>`);
-      if (action === "show") {
-        const h = await c.get<Record<string, unknown>>(`/api/handoffs/${id}`);
-        console.log(json(cmd) ? pretty(h) : pretty(h));
-        return;
-      }
-      if (action === "notes") {
-        if (!notes) throw new Error('usage: af handoffs notes <id> "<notes>"');
-        const h = await c.post<unknown>(`/api/handoffs/${id}/notes`, { notes });
-        console.log(json(cmd) ? pretty(h) : `notes added to handoff ${id}`);
-        return;
-      }
-      throw new Error(`unknown action: ${action}`);
-    });
-
-  /* ---------------- runtime session references ---------------- */
-
-  program
-    .command("runtime-sessions")
-    .description("list harness-native session references (opaque, harness-specific)")
-    .argument("[task]", "filter by task id")
-    .action(async (task: string | undefined, _opts: unknown, cmd: Command) => {
-      const c = client(cmd);
-      const qs = task ? `?taskId=${task}` : "";
-      const rows = await c.get<Record<string, unknown>[]>(`/api/runtime-sessions${qs}`);
-      if (json(cmd)) return console.log(pretty(rows));
-      console.log(table(rows.map((s) => ({
-        id: s.id,
-        runtime: s.runtimeName ?? s.runtimeKind,
-        kind: s.runtimeKind,
-        nativeSessionRef: s.nativeSessionRef,
-        resume: s.resumeSupported ? "yes" : "no",
-        status: s.status,
-        createdAt: s.createdAt,
-      }))));
-    });
-
-  program
-    .command("usage")
-    .description("show aggregated usage & cost")
-    .action(async (_opts: unknown, cmd: Command) => {
-      const c = client(cmd);
-      const u = await c.get<Record<string, unknown>>("/api/usage");
-      if (json(cmd)) return console.log(pretty(u));
-      console.log(
-        table([
-          {
-            runs: u.runs,
-            inputTokens: u.inputTokens,
-            outputTokens: u.outputTokens,
-            cachedTokens: u.cachedTokens,
-            requests: u.modelRequests,
-            cost: u.estimatedCost,
-          },
-        ])
-      );
-      console.log("\nby model:");
-      console.log(table(
-        Object.entries((u.byModel as Record<string, Record<string, unknown>>) ?? {}).map(([name, m]) => ({ model: name, ...m }))
-      ));
-      console.log("\nby provider:");
-      console.log(table(
-        Object.entries((u.byProvider as Record<string, Record<string, unknown>>) ?? {}).map(([id, p]) => ({ provider: id, ...p }))
-      ));
-    });
-
-  /* ---------------- runs ---------------- */
-
-  program
-    .command("runs")
-    .description("manage runs")
-    .argument("<action>", "list | show | cancel | logs | events")
-    .argument("[id]", "run id")
-    .option("--follow", "stream events live (for show)")
-    .action(async (action: string, id: string | undefined, _opts: unknown, cmd: Command) => {
-      const c = client(cmd);
-      if (action === "list") {
-        const rows = await c.get<Record<string, unknown>[]>("/api/runs");
-        if (json(cmd)) return console.log(pretty(rows));
-        console.log(
-          table(
-            rows.map((r) => ({
-              id: r.id,
-              title: (r.taskTitle as string).slice(0, 40),
-              status: r.status,
-              runtime: r.runtimeName ?? "-",
-              model: r.modelName ?? "-",
-              cost: r.cost ?? 0,
-              createdAt: r.createdAt,
-            }))
-          )
-        );
-        return;
-      }
-      if (!id) throw new Error(`usage: af runs ${action} <id>`);
-      if (action === "show") {
-        const r = await c.get<Record<string, unknown>>(`/api/runs/${id}`);
-        if (json(cmd)) return console.log(pretty(r));
-        console.log(pretty(r));
-        if (cmd.opts().follow) await followRun(c, id, false);
-        return;
-      }
-      if (action === "cancel") {
-        const r = await c.post<unknown>(`/api/runs/${id}/cancel`);
-        console.log(json(cmd) ? pretty(r) : `run ${id} -> ${(r as { status: string }).status}`);
-        return;
-      }
-      if (action === "logs") {
-        // A run with no log lines answers with an empty body, which the
-        // client parses to `null` — not a string, and `.endsWith` on it
-        // crashed the CLI.
-        const text = (await c.get<string | null>(`/api/runs/${id}/logs`)) ?? "";
-        process.stdout.write(text + (text.endsWith("\n") ? "" : "\n"));
-        return;
-      }
-      if (action === "events") {
-        const evts = await c.get<Record<string, unknown>[]>("/api/runs/" + id + "/events");
-        if (json(cmd)) return console.log(pretty(evts));
-        for (const e of evts) console.log(`${e.timestamp}  ${e.type}  ${JSON.stringify(e.data)}`);
-        return;
-      }
-      throw new Error(`unknown action: ${action}`);
-    });
-
-  /* ---------------- artifacts ---------------- */
-
-  program
-    .command("artifacts")
-    .description("manage artifacts")
-    .argument("<action>", "list | get")
-    .argument("[id]", "artifact id")
-    .option("--run <id>", "filter by run id")
-    .option("--output <file>", "write content to file (for get)")
-    .action(async (action: string, id: string | undefined, _opts: unknown, cmd: Command) => {
-      const c = client(cmd);
-      if (action === "list") {
-        const qs = cmd.opts().run ? `?runId=${cmd.opts().run}` : "";
-        const rows = await c.get<Record<string, unknown>[]>(`/api/artifacts${qs}`);
-        if (json(cmd)) return console.log(pretty(rows));
-        console.log(table(rows.map((a) => ({ id: a.id, run: a.runId, name: a.name, kind: a.kind, size: a.size ?? 0 }))));
-        return;
-      }
-      if (action === "get") {
-        if (!id) throw new Error("usage: af artifacts get <id> [--output file]");
-        const a = await c.get<Record<string, unknown>>(`/api/artifacts/${id}`);
-        if (json(cmd) && !cmd.opts().output) return console.log(pretty(a));
-        if (cmd.opts().output) {
-          const content = await c.get<string>(`/api/artifacts/${id}/content`);
-          const { writeFileSync } = await import("node:fs");
-          writeFileSync(cmd.opts().output, content);
-          console.log(`written ${cmd.opts().output}`);
-          return;
-        }
-        console.log(pretty(a));
-        return;
-      }
-      throw new Error(`unknown action: ${action}`);
-    });
-
   // Positional options make commander stop scanning for global flags at the
   // subcommand name, so mirror them onto every subcommand to keep invocations
-  // like `af runs list --json` working.
+  // like `af tasks list --json` working.
   for (const cmd of program.commands) {
     for (const flag of GLOBAL_FLAGS) cmd.addOption(new Option(flag).hideHelp());
   }

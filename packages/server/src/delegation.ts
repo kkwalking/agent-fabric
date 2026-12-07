@@ -1,7 +1,8 @@
 import { createHash, timingSafeEqual } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { isAbsolute, join } from "node:path";
-import { DomainError, isRetiredRuntime, validateNativeModel, type Run, type RunService, type HarnessCatalog, type TaskService, type WorkspaceService } from "@agentfabric/core";
+import { sessionToolsFor } from "./delegation-sessions.js";
+import { DomainError, HandoffUnavailableError, isRetiredRuntime, validateNativeModel, type Run, type RunService, type HarnessCatalog, type TaskService, type WorkspaceService } from "@agentfabric/core";
 
 const kinds = ["codex", "claude-code", "pi"] as const;
 const active = new Set(["pending", "starting", "running"]);
@@ -9,11 +10,12 @@ const digest = (text: string) => createHash("sha256").update(text).digest("hex")
 export const object = (value: unknown): value is Record<string, unknown> =>
   typeof value === "object" && value !== null && !Array.isArray(value);
 const identifier = /^[a-zA-Z0-9_-]{1,128}$/;
-export type Delegation = { tokenSha256: string; workspaceIds: string[]; harnesses: string[]; skillsDir?: string; fileUploads?: boolean };
+const nativeSessionIdentifier = /^[A-Za-z0-9][A-Za-z0-9._-]{0,255}$/;
+export type Delegation = { tokenSha256: string; workspaceIds: string[]; harnesses: string[]; sessionWorkspaceIds?: string[]; skillsDir?: string; fileUploads?: boolean };
 export type SubmitArgs = { workspaceId: string; harness: string; harnessModel?: string; requestId: string; goal: string };
 export type Services = {
-  tasks: Pick<TaskService, "get" | "getLive">;
-  runs: Pick<RunService, "get" | "submit" | "cancel" | "events">;
+  tasks: Pick<TaskService, "get" | "getLive" | "list">;
+  runs: Pick<RunService, "get" | "submit" | "cancel" | "events" | "forTask" | "continueTask" | "continueOptions" | "exportNativeHandoff">;
   runtimes: Pick<HarnessCatalog, "get">;
   workspaces: Pick<WorkspaceService, "get" | "requireUsable">;
 };
@@ -29,19 +31,23 @@ export async function loadDelegation(dataDir: string): Promise<Delegation | unde
   const ids = (value: unknown): value is string[] =>
     Array.isArray(value) && value.length > 0 && value.every((id) => typeof id === "string" && identifier.test(id))
       && new Set(value).size === value.length;
-  if (!object(config) || Object.keys(config).some((key) => !["tokenSha256", "workspaceIds", "harnesses", "skillsDir", "fileUploads"].includes(key)) ||
+  if (!object(config) || Object.keys(config).some((key) => !["tokenSha256", "workspaceIds", "harnesses", "sessionWorkspaceIds", "skillsDir", "fileUploads"].includes(key)) ||
     typeof config.tokenSha256 !== "string" || !/^[a-f0-9]{64}$/.test(config.tokenSha256) ||
     !ids(config.workspaceIds) || !ids(config.harnesses) || !config.harnesses.every(h => kinds.some(kind => h === kind))) {
     throw new Error("mcp-delegation.json requires tokenSha256, workspaceIds and harnesses");
   }
-  const { tokenSha256, workspaceIds, harnesses, skillsDir, fileUploads } = config;
+  const { tokenSha256, workspaceIds, harnesses, sessionWorkspaceIds, skillsDir, fileUploads } = config;
+  if (sessionWorkspaceIds !== undefined && (!ids(sessionWorkspaceIds) || !sessionWorkspaceIds.every((id) => workspaceIds.includes(id)))) {
+    throw Object.assign(new Error("mcp-delegation.json sessionWorkspaceIds must be a nonempty subset of workspaceIds"),
+      { code: "mcp-session-config-invalid" });
+  }
   if (skillsDir !== undefined && (typeof skillsDir !== "string" || !isAbsolute(skillsDir) || skillsDir.includes("\0"))) {
     throw Object.assign(new Error("mcp-delegation.json skillsDir must be an absolute directory path"), { code: "mcp-skills-config-invalid" });
   }
   if (fileUploads !== undefined && typeof fileUploads !== "boolean") {
     throw Object.assign(new Error("mcp-delegation.json fileUploads must be a boolean"), { code: "mcp-files-config-invalid" });
   }
-  return { tokenSha256, workspaceIds, harnesses, skillsDir, fileUploads };
+  return { tokenSha256, workspaceIds, harnesses, sessionWorkspaceIds, skillsDir, fileUploads };
 }
 
 export function authorized(config: Delegation, header: string | undefined): boolean {
@@ -79,6 +85,59 @@ export const delegationTools = Object.entries(definitions).map(([name, { descrip
   },
 }));
 
+const sessionToolDefinitions = {
+  list_sessions: {
+    description: "List existing Agent Fabric sessions in a workspace explicitly authorized for session access. Use the latest runId as fromRunId when continuing.",
+    properties: { workspaceId: fields.workspaceId, limit: { type: "integer", minimum: 1, maximum: 100 } },
+    required: ["workspaceId"],
+  },
+  continue_session: {
+    description: "Send a message to an existing Agent Fabric conversation's current native session. It never creates a fresh session or changes Harness.",
+    properties: {
+      taskId: fields.runId, fromRunId: fields.runId, requestId: fields.requestId, harnessModel: fields.harnessModel,
+      message: { type: "string", minLength: 1, maxLength: 12000 },
+    },
+    required: ["taskId", "fromRunId", "requestId", "message"],
+  },
+  generate_handoff: {
+    description: "Generate portable Handoff Markdown from an authorized native session on this host. Does not adopt it, start a run, or change the source session.",
+    properties: {
+      workspaceId: fields.workspaceId,
+      harness: fields.harness,
+      sessionId: { type: "string", pattern: nativeSessionIdentifier.source },
+      sessionPath: { type: "string", minLength: 1, maxLength: 4096, description: "Absolute path to a transcript recognized by the selected Harness on the execution host." },
+      targetHarness: fields.harness,
+    },
+    required: ["workspaceId", "harness"],
+    oneOf: [{ required: ["sessionId"] }, { required: ["sessionPath"] }],
+  },
+} as const;
+
+type SessionToolName = keyof typeof sessionToolDefinitions;
+export const isSessionTool = (name: unknown): name is SessionToolName =>
+  typeof name === "string" && Object.hasOwn(sessionToolDefinitions, name);
+export const delegationSessionTools = Object.entries(sessionToolDefinitions).map(([name, { description, ...schema }]) => ({
+  name, description, inputSchema: { type: "object", additionalProperties: false, ...schema },
+}));
+
+function nativeHandoffArgs(input: unknown) {
+  if (!object(input) || Object.keys(input).some((key) => !Object.hasOwn(sessionToolDefinitions.generate_handoff.properties, key))) {
+    throw new ToolError("invalid-arguments", "Expected workspaceId, harness, either sessionId or sessionPath, and optional targetHarness.");
+  }
+  const { workspaceId, harness, sessionId, sessionPath, targetHarness } = input;
+  const id = (value: unknown): value is string => typeof value === "string" && identifier.test(value);
+  if (!id(workspaceId) || !id(harness) || (targetHarness !== undefined && !id(targetHarness)) ||
+      ((sessionId === undefined) === (sessionPath === undefined)) ||
+      (sessionId !== undefined && (typeof sessionId !== "string" || !nativeSessionIdentifier.test(sessionId))) ||
+      (sessionPath !== undefined && (typeof sessionPath !== "string" || sessionPath.length > 4096 ||
+        !isAbsolute(sessionPath) || /[\x00-\x1f\x7f]/.test(sessionPath)))) {
+    throw new ToolError("invalid-arguments", "Supply a valid workspaceId, Harness, and exactly one native session ID or absolute transcript path.");
+  }
+  return { workspaceId, harness, sessionId, sessionPath, targetHarness } as {
+    workspaceId: string; harness: string; sessionId?: string; sessionPath?: string; targetHarness?: string;
+  };
+}
+
 function summary(run: Run) {
   return { taskId: run.taskId, runId: run.id, status: run.status, harness: run.harness, workspaceId: run.workspaceId };
 }
@@ -90,6 +149,9 @@ export function toolResult<T extends object>(data: T, isError = false) {
 export function toolFailure(error: unknown) {
   // Internal diagnostics may contain paths or credentials.
   if (error instanceof ToolError) return toolResult({ code: error.code, message: error.message }, true);
+  if (error instanceof HandoffUnavailableError) {
+    return toolResult({ code: error.code, message: "Handoff generation is unavailable. Check the configured Handoff model in Fabric." }, true);
+  }
   return toolResult({
     code: error instanceof DomainError ? error.code : "delegation-failed",
     message: "Agent Fabric could not complete this operation. Check the task and configuration in Fabric.",
@@ -114,7 +176,10 @@ export const runIdForMcpTask = (requestId: string, confirmationTaskId?: string) 
 export const delegationOwner = (config: Delegation) => digest(config.tokenSha256);
 export const runIsActive = (run: Run) => active.has(run.status);
 
-export function delegationToolsFor(config: Delegation, { tasks, runs, runtimes, workspaces }: Services) {
+export function delegationToolsFor(config: Delegation, services: Services) {
+  const { tasks, runs, runtimes, workspaces } = services;
+  const sessions = sessionToolsFor(config, services);
+  let exporting = 0;
   const owner = delegationOwner(config);
   const pending = new Map<string, Promise<Run>>();
   function workspace(id: string) {
@@ -125,6 +190,10 @@ export function delegationToolsFor(config: Delegation, { tasks, runs, runtimes, 
     return r?.enabled && r.usableInTask && kinds.some((kind) => kind === r.kind) ? r : undefined;
   }
   function delegatedRun(runId: string, expected?: SubmitArgs): Run {
+    if (!expected) {
+      const continued = sessions.continuedRun(runId);
+      if (continued) return continued;
+    }
     const run = runs.get(runId);
     const task = run && tasks.getLive(run.taskId);
     if (!run || !task || task.metadata?.delegationRunId !== run.id ||
@@ -188,6 +257,35 @@ export function delegationToolsFor(config: Delegation, { tasks, runs, runtimes, 
     }
   }
 
+  async function callSession(name: SessionToolName, inputs: unknown, signal?: AbortSignal) {
+    try {
+      if (!config.sessionWorkspaceIds?.length) throw new ToolError("session-access-disabled", "Session access is not enabled.");
+      if (name === "list_sessions") return toolResult(await sessions.list(inputs));
+      if (name === "continue_session") return toolResult(await sessions.continue(inputs));
+      const args = nativeHandoffArgs(inputs);
+      if (!config.sessionWorkspaceIds.includes(args.workspaceId) || workspace(args.workspaceId)?.type !== "local") {
+        throw new ToolError("workspace-not-allowed", "Choose a workspace explicitly authorized for session access.");
+      }
+      workspaces.requireUsable(args.workspaceId);
+      if (!config.harnesses.includes(args.harness) || (args.targetHarness && !config.harnesses.includes(args.targetHarness))) {
+        throw new ToolError("runtime-not-allowed", "Choose an authorized source and optional target Harness.");
+      }
+      if (exporting >= 2) throw new ToolError("handoff-busy", "Two Handoff exports are already running. Try again after one finishes.");
+      exporting++;
+      try {
+        const result = await runs.exportNativeHandoff(args, { signal });
+        if (Buffer.byteLength(result.handoffText, "utf8") > 1024 * 1024) {
+          throw new ToolError("handoff-too-large", "The generated Handoff exceeded the MCP response size limit.");
+        }
+        return { content: [{ type: "text", text: result.handoffText }], structuredContent: result };
+      } finally {
+        exporting--;
+      }
+    } catch (error) {
+      return toolFailure(error);
+    }
+  }
+
   async function call(name: ToolName, inputs: unknown) {
     try {
       if (name === "submit_task") return toolResult(summary(await submit(inputs)));
@@ -198,6 +296,9 @@ export function delegationToolsFor(config: Delegation, { tasks, runs, runtimes, 
             const ws = workspace(id);
             return ws?.type === "local" ? [{ id, name: ws.name }] : [];
           }),
+          ...(config.sessionWorkspaceIds ? {
+            sessionWorkspaceIds: config.sessionWorkspaceIds.filter((id) => workspace(id)?.type === "local"),
+          } : {}),
           harnesses: config.harnesses.flatMap((id) => {
             const r = runtime(id);
             return r && !isRetiredRuntime(r) ? [{ id, name: r.name, kind: r.kind }] : [];
@@ -224,5 +325,5 @@ export function delegationToolsFor(config: Delegation, { tasks, runs, runtimes, 
       return toolFailure(error);
     }
   }
-  return { call, prepare, submit, delegatedRun };
+  return { call, callSession, prepare, submit, delegatedRun };
 }

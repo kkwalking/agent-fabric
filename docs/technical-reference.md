@@ -7,7 +7,7 @@
 Agent Fabric 把 **工作区、任务和执行记录**放在同一个工作台。工作区是执行主机上的目录，不要求是 Git 仓库。普通任务在该目录运行；看板上的 Git 任务可选择独立 worktree。
 
 - **Harness 决定如何执行。** 执行主机上的 CLI 管理登录、原生模型目录及会话。任务使用稳定的 Harness 键和可选的精确模型 ID；不再创建可配置的 Runtime 实体。
-- **Task 是持续的工作，Run 是一次执行。** 在同一个任务里追问、重试或切换 Harness 会留下各自的执行记录。全局 Runs 不在菜单里，任务中的执行详情以及 Run API、CLI 仍然可用。
+- **Task 是持续的工作，Run 是一次执行。** 在同一个任务里追问、重试或切换 Harness 会留下各自的执行记录。可在工作台查看任务中的执行详情，或使用管理 HTTP API。
 - **同 Harness 用原生续跑，不同 Harness 用 Handoff。** 在任务输入框选择组合，下一条消息才切换。首次换到目标 Harness 会把上下文交给其新会话；切回兼容的原生会话时只交接中间的进展。每个 Harness 仍有自己的原生会话，不迁移引擎状态。Handoff 不等于 Harness 内部的上下文压缩；Fabric 用于写交接 checkpoint 的模型配置与任务模型分开。详见[主机 Harness 指南](host-harnesses.md#在同一对话里换-harness-和模型)。
 - **执行主机不随界面移动。** [桌面远程工作台](desktop-remote.md) 使用远端主机的工作区、会话和凭据；[手机浏览器](remote-access.md) 只开放授权的任务操作；[MCP 派单](mcp-delegation.md) 是受信的本机客户端发起新任务的入口。
 
@@ -45,9 +45,10 @@ npm run cli -- harnesses pi
 npm run cli -- workspaces list
 npm run cli -- run "检查这个项目的测试" --workspace WORKSPACE_ID --harness pi --follow
 npm run cli -- tasks options TASK_ID
-npm run cli -- runs show RUN_ID
-npm run cli -- runs logs RUN_ID
+npm run cli -- tasks detail TASK_ID
 ```
+
+CLI 保留任务发起、续跑、重试和取消，以及工作区与主机管理；不再提供独立的 `runs`、`artifacts`、`handoffs`、`usage` 或 `runtime-sessions` 命令。历史执行、日志、产物、交接及用量可从工作台或管理 HTTP API 查看。
 
 指定模型用 `--model`；不指定时由 Harness 选择。CLI 默认使用 `http://localhost:7377`，可用 `--api` 或 `AGENTFABRIC_API` 覆盖。令牌按 `--token`、`AGENTFABRIC_TOKEN`、数据目录中的 `token` 文件依次查找；不要把令牌写入文档或日志。
 

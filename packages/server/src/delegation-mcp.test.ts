@@ -518,3 +518,122 @@ test("a failed task-state write cannot acknowledge a handle or launch a run", as
     assert.deepEqual(await tasks.json(), []);
   } finally { await server?.close(); f.clean(); }
 });
+
+test("scoped session tools resume the existing native session and export a transcript without adopting it", { timeout: 30_000 }, async () => {
+  const f = await delegationFixture();
+  let server: Awaited<ReturnType<typeof start>> | undefined;
+  const sessionId = "11111111-1111-1111-1111-111111111111";
+  const fixtureText = "Inspect the fixture output format.";
+  function writePiTranscript(cwd: string) {
+    const slug = "--" + cwd.replace(/^[/\\]/, "").replace(/[/\\:]/g, "-") + "--";
+    const root = join(f.fx.dir, "pi-state", "sessions", slug);
+    mkdirSync(root, { recursive: true });
+    const file = join(root, sessionId + ".jsonl");
+    writeFileSync(file, [
+      { type: "session", version: 3, id: sessionId, timestamp: "2026-09-01T10:00:00.000Z", cwd },
+      { type: "message", id: "a", parentId: null, message: { role: "user", content: fixtureText } },
+      { type: "message", id: "b", parentId: "a", message: { role: "assistant", content: [{ type: "text", text: "The fixture produces one JSON record." }] } },
+    ].map((row) => JSON.stringify(row)).join("\n") + "\n");
+    return file;
+  }
+  try {
+    f.writeConfig({ workspaceIds: [f.workspace.id, f.hidden.id], sessionWorkspaceIds: [f.workspace.id] });
+    server = await start(f.dataDir);
+    const admin = async (path: string, body?: object) => {
+      const response = await fetch(server!.base + path, {
+        method: body ? "POST" : "GET",
+        headers: { Authorization: `Bearer ${server!.admin}`, "Content-Type": "application/json" },
+        body: body && JSON.stringify(body),
+      });
+      const data = await response.json();
+      assert.ok(response.ok, JSON.stringify(data));
+      return data;
+    };
+    const call = async (name: string, args: object, modern = false) =>
+      (await rpc(server!.base, "tools/call", callParams(name, args), { modern })).body.result;
+    const settle = async (id: string) => {
+      for (let i = 0; i < 120; i++) {
+        const run = await admin(`/api/runs/${id}`);
+        if (!["pending", "starting", "running"].includes(run.status)) {
+          assert.equal(run.status, "completed", run.error);
+          return run;
+        }
+        await delay(35);
+      }
+      assert.fail("Run did not settle");
+    };
+    const inventory = (await call("list_workspaces", {})).structuredContent;
+    assert.deepEqual(inventory.sessionWorkspaceIds, [f.workspace.id]);
+    assert.deepEqual((await rpc(server.base, "tools/list", {}, { modern: true })).body.result.tools
+      .filter((tool: {name: string}) => ["list_sessions", "continue_session", "generate_handoff"].includes(tool.name))
+      .map((tool: {name: string}) => tool.name), ["list_sessions", "continue_session", "generate_handoff"]);
+
+    const runInput = { prompt: "Start a session from the workbench.", harness: "pi", harnessModel: "local/pi-fixture-model" };
+    const first = await admin("/api/runs", { ...runInput, workspaceId: f.workspace.id });
+    const other = await admin("/api/runs", { ...runInput, workspaceId: f.hidden.id });
+    const original = await settle(first.run.id);
+    await settle(other.run.id);
+
+    const found = (await call("list_sessions", { workspaceId: f.workspace.id }, true)).structuredContent;
+    const row = found.sessions.find((x: { taskId: string }) => x.taskId === first.task.id);
+    assert.equal(row.runId, first.run.id);
+    assert.deepEqual(Object.keys(row).sort(), ["harness", "runId", "taskId", "title"]);
+    assert.equal((await call("list_sessions", { workspaceId: f.hidden.id })).isError, true);
+    assert.equal((await call("get_task", { runId: first.run.id })).structuredContent.code, "run-not-found");
+
+    const input = { taskId: first.task.id, fromRunId: first.run.id, message: "@confidential.txt and then inspect the fixture.", requestId: "resume-1" };
+    assert.equal((await call("continue_session", { ...input, taskId: other.task.id, fromRunId: other.run.id })).isError, true);
+    const concurrent = await Promise.all([call("continue_session", input, true), call("continue_session", input)]);
+    assert.equal(concurrent[0].isError, undefined, JSON.stringify(concurrent[0]));
+    assert.equal(concurrent[0].structuredContent.runId, concurrent[1].structuredContent.runId);
+    const id = concurrent[0].structuredContent.runId;
+    const resumed = await settle(id);
+    assert.equal(resumed.continuity, "resume");
+    const originalRef = await admin(`/api/runtime-sessions/${original.runtimeSessionRefId}`);
+    const resumedRef = await admin(`/api/runtime-sessions/${resumed.runtimeSessionRefId}`);
+    assert.ok(originalRef.nativeSessionRef);
+    assert.equal(resumedRef.nativeSessionRef, originalRef.nativeSessionRef);
+    assert.equal(resumed.userPrompt, input.message);
+    assert.ok(!resumed.inputInstruction.startsWith("@"), "external strings cannot become Pi file arguments");
+    assert.equal((await call("get_task", { runId: id })).structuredContent.status, "completed");
+    assert.equal((await call("continue_session", { ...input, requestId: "new-key" })).isError, true);
+    assert.equal((await call("continue_session", { ...input, message: "different message" })).structuredContent.code, "request-id-conflict");
+
+    const path = writePiTranscript(f.workspace.path!);
+    const hiddenPath = writePiTranscript(f.hidden.path!);
+    const scope = { workspaceId: f.workspace.id, harness: "pi" };
+    const before = await admin("/api/tasks");
+    const byId = await call("generate_handoff", { ...scope, sessionId }, true);
+    const byPath = await call("generate_handoff", { ...scope, sessionPath: path });
+    for (const result of [byId, byPath]) {
+      assert.equal(result.isError, undefined, JSON.stringify(result));
+      assert.match(result.structuredContent.handoffText, /Inspect the fixture output format/);
+      assert.equal(result.content[0].text, result.structuredContent.handoffText);
+    }
+    assert.equal((await call("generate_handoff", { ...scope, sessionId, sessionPath: path })).structuredContent.code, "invalid-arguments");
+    assert.equal((await call("generate_handoff", { ...scope, sessionId, targetHarness: "codex" })).structuredContent.code, "runtime-not-allowed");
+    const denied = await call("generate_handoff", { ...scope, sessionPath: hiddenPath });
+    assert.equal(denied.isError, true);
+    assert.ok(!JSON.stringify(denied).includes(f.fx.dir));
+    assert.deepEqual(await admin("/api/tasks"), before, "Handoff export must not adopt a transcript");
+    assert.deepEqual(await admin("/api/handoffs"), [], "Handoff export must not arm or persist a handoff");
+
+    await server.close();
+    server = undefined;
+    server = await start(f.dataDir);
+    assert.equal((await call("continue_session", input)).structuredContent.runId, id, "retry survives restart");
+  } finally {
+    await server?.close();
+    f.clean();
+  }
+});
+
+test("session scope must be a subset of the MCP workspaces", async () => {
+  const f = await delegationFixture();
+  try {
+    f.writeConfig({ sessionWorkspaceIds: [f.hidden.id] });
+    await assert.rejects(() => createServer({ dataDir: f.dataDir }), { code: "mcp-session-config-invalid" });
+  } finally {
+    f.clean();
+  }
+});

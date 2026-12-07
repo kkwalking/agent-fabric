@@ -1,6 +1,6 @@
 import { existsSync, readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
-import { join, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import type {
   HarnessThreadDetail,
   HarnessThreadFilter,
@@ -8,7 +8,9 @@ import type {
   HarnessThreadSummary,
   HarnessThreadTurn,
   LocalHarnessThreadSource,
+  ScopedHarnessThreadLookup,
 } from "@agentfabric/core";
+import { noScopedThread, readScopedFile, sameScopedCwd, scopedFile, scopedTranscriptCandidates } from "./scopedTranscript.js";
 import { isTempDirPath } from "./tempDirs.js";
 
 /**
@@ -103,6 +105,10 @@ function parseTranscript(file: string, mtimeMs: number): SessionParse | null {
   } catch {
     return null;
   }
+  return parsePiTranscript(raw, file, mtimeMs);
+}
+
+function parsePiTranscript(raw: string, file: string, mtimeMs: number, strict = false): SessionParse | null {
   const recs: PiEntry[] = [];
   for (const piece of raw.split("\n")) {
     if (!piece.trim()) continue;
@@ -117,7 +123,8 @@ function parseTranscript(file: string, mtimeMs: number): SessionParse | null {
   // Format signature: the session header. Files without it are not pi
   // sessions (foreign .jsonl in the tree is skipped, not misread).
   const header = recs.find((r) => r?.type === "session" && typeof r.version === "number");
-  if (!header) return null;
+  if (!header || (strict && (header !== recs[0] || typeof header.id !== "string" ||
+    ![1, 2, 3].includes(Number(header.version)) || recs.length >= MAX_SESSION_LINES))) return null;
 
   // Tree → active branch. Each entry's parent: the entry its parentId
   // names when it carries one, else — explicit null means root, a missing
@@ -408,9 +415,40 @@ export async function readPiSession(
   throw new Error(`Pi session not found: ${sessionId}`);
 }
 
+/** Paths are confined to the native cwd's directory, then the header establishes identity. */
+export async function readScopedPiSession(lookup: ScopedHarnessThreadLookup): Promise<HarnessThreadDetail> {
+  const { workspacePath, sessionId, sessionPath, signal } = lookup;
+  signal?.throwIfAborted();
+  if (Boolean(sessionId) === Boolean(sessionPath)) throw noScopedThread();
+  const root = process.env.AGENTFABRIC_PI_SESSIONS_DIR ??
+    (process.env.PI_CODING_AGENT_DIR ? join(process.env.PI_CODING_AGENT_DIR, "sessions") : piSessionsRoot());
+  try {
+    const directories = cwdCandidates(workspacePath).map((cwd) => "--" + cwd.replace(/^[/\\]/, "").replace(/[/\\:]/g, "-") + "--");
+    const matches = (name: string) => /\.jsonl$/.test(name) && (sessionId === undefined ||
+      name === sessionId + ".jsonl" || name.endsWith("_" + sessionId + ".jsonl"));
+    const files = sessionPath
+      ? [scopedFile(root, sessionPath)]
+      : scopedTranscriptCandidates(root, directories, matches);
+    if (files.length !== 1) throw noScopedThread();
+    const file = files[0];
+    if (!directories.includes(basename(dirname(file))) ||
+        dirname(dirname(file)) !== realpathSync(root) || !matches(basename(file))) throw noScopedThread();
+    const { raw, mtimeMs } = readScopedFile(root, file);
+    const parsed = parsePiTranscript(raw, file, mtimeMs, true);
+    if (!parsed?.hasConversation || (sessionId && parsed.summary.id !== sessionId) ||
+        (basename(file) !== parsed.summary.id + ".jsonl" && !basename(file).endsWith("_" + parsed.summary.id + ".jsonl")) ||
+        !sameScopedCwd(workspacePath, parsed.summary.cwd)) throw noScopedThread();
+    return { ...parsed.summary, items: parsed.items, turns: parsed.turns };
+  } catch {
+    signal?.throwIfAborted();
+    throw noScopedThread();
+  }
+}
+
 /** Pi implementation of the local harness thread source port. */
 export const piThreadSource: LocalHarnessThreadSource = {
   kind: "pi",
   listThreads: (filter) => listPiSessions(filter),
   readThread: (threadId) => readPiSession(threadId),
+  readScopedThread: readScopedPiSession,
 };

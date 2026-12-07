@@ -1,11 +1,15 @@
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { realpathSync } from "node:fs";
+import { homedir } from "node:os";
+import { basename, join } from "node:path";
+import { noScopedThread, sameScopedCwd, scopedFile } from "./scopedTranscript.js";
 import type {
   HarnessThreadDetail,
   HarnessThreadFilter,
   HarnessThreadItem,
   HarnessThreadSummary,
   LocalHarnessThreadSource,
+  ScopedHarnessThreadLookup,
 } from "@agentfabric/core";
 import { codexBin } from "./codex.js";
 import { isTempDirPath } from "./tempDirs.js";
@@ -47,18 +51,26 @@ class CodexAppServerSession {
   private nextId = 1;
   private pending = new Map<number, { resolve: (r: JsonRpcResponse) => void; reject: (e: Error) => void }>();
   private closed = false;
+  private received = 0;
 
-  private constructor(child: ChildProcessWithoutNullStreams) {
+  private constructor(child: ChildProcessWithoutNullStreams, maxReadBytes?: number) {
     this.child = child;
     this.child.stdout.setEncoding("utf8");
-    this.child.stdout.on("data", (chunk: string) => this.onData(chunk));
+    this.child.stdout.on("data", (chunk: string) => {
+      if (maxReadBytes !== undefined && (this.received += Buffer.byteLength(chunk)) > maxReadBytes) {
+        this.failAll(noScopedThread());
+        this.child.kill();
+        return;
+      }
+      this.onData(chunk);
+    });
     this.child.on("error", (err) => this.failAll(err));
     this.child.on("close", () => this.failAll(new Error("codex app-server exited unexpectedly")));
   }
 
-  static async start(bin: string): Promise<CodexAppServerSession> {
+  static async start(bin: string, maxReadBytes?: number): Promise<CodexAppServerSession> {
     const child = spawn(bin, ["app-server"], { stdio: ["pipe", "pipe", "pipe"] });
-    const session = new CodexAppServerSession(child);
+    const session = new CodexAppServerSession(child, maxReadBytes);
     try {
       await session.rpc(
         "initialize",
@@ -148,6 +160,7 @@ interface WireThread {
   name?: string | null;
   preview?: string | null;
   cwd?: string;
+  path?: string | null;
   createdAt?: number;
   updatedAt?: number;
   model?: string | null;
@@ -340,9 +353,64 @@ export async function listCodexThreads(
  * `thread/read` + includeTurns on servers without the turns endpoint).
  */
 export async function readCodexThread(threadId: string, opts: { bin?: string } = {}): Promise<HarnessThreadDetail> {
-  const bin = opts.bin ?? codexBin();
-  const session = await CodexAppServerSession.start(bin);
+  return readCodexThreadInternal(threadId, opts);
+}
+
+function scopedCodexFile(path: string): string {
+  if (!/^rollout-.+\.jsonl$/.test(basename(path))) throw noScopedThread();
+  const home = process.env.CODEX_HOME ?? join(homedir(), ".codex");
+  for (const dir of ["sessions", "archived_sessions"]) {
+    try { return scopedFile(join(home, dir), path); }
+    catch { /* may live in the other operator-configured native directory */ }
+  }
+  throw noScopedThread();
+}
+
+export async function readScopedCodexThread(scope: ScopedHarnessThreadLookup): Promise<HarnessThreadDetail> {
+  scope.signal?.throwIfAborted();
+  if (Boolean(scope.sessionId) === Boolean(scope.sessionPath)) throw noScopedThread();
+  try { return await readCodexThreadInternal(scope.sessionId, { scope }); }
+  catch {
+    scope.signal?.throwIfAborted();
+    throw noScopedThread();
+  }
+}
+
+async function readCodexThreadInternal(
+  requestedId: string | undefined,
+  { bin = codexBin(), scope }: { bin?: string; scope?: ScopedHarnessThreadLookup }
+): Promise<HarnessThreadDetail> {
+  const selectedPath = scope?.sessionPath ? scopedCodexFile(scope.sessionPath) : undefined;
+  const session = await CodexAppServerSession.start(bin, scope ? 32 * 1024 * 1024 : undefined);
+  const abort = () => session.close();
+  scope?.signal?.addEventListener("abort", abort, { once: true });
   try {
+    scope?.signal?.throwIfAborted();
+    let threadId = requestedId;
+    if (selectedPath && scope) {
+      const matches = new Set<string>();
+      for (const archived of [false, true]) {
+        let cursor: string | undefined;
+        for (let page = 0; page < 10; page++) {
+          const { data, nextCursor } = await session.rpc("thread/list", {
+            archived, sourceKinds: ["cli", "vscode", "exec"], cwd: cwdCandidates(scope.workspacePath),
+            limit: 100, ...(cursor ? { cursor } : {}),
+          }) as { data?: WireThread[]; nextCursor?: string | null };
+          for (const thread of data ?? []) {
+            const id = summaryFromWire(thread).id;
+            if (!id || typeof thread.path !== "string" || !sameScopedCwd(scope.workspacePath, thread.cwd)) continue;
+            try { if (scopedCodexFile(thread.path) === selectedPath) matches.add(id); }
+            catch { /* ignore unrelated unverified inventory entries */ }
+          }
+          if (!nextCursor) break;
+          if (page === 9) throw noScopedThread(); // Cannot verify uniqueness in this inventory.
+          cursor = nextCursor;
+        }
+      }
+      if (matches.size !== 1) throw noScopedThread();
+      threadId = matches.values().next().value;
+    }
+    if (!threadId) throw noScopedThread();
     const items: HarnessThreadItem[] = [];
     const turns: Array<{ userText?: string; items: HarnessThreadItem[] }> = [];
     let turnCount: number | undefined;
@@ -353,8 +421,22 @@ export async function readCodexThread(threadId: string, opts: { bin?: string } =
     const thread = meta.thread;
     if (!thread) throw new Error(`Codex thread not found: ${threadId}`);
     const summary = summaryFromWire(thread);
+    if (scope) {
+      if (summary.id !== threadId || !sameScopedCwd(scope.workspacePath, summary.cwd)) throw noScopedThread();
+      if (typeof thread.path === "string") {
+        const actual = scopedCodexFile(thread.path);
+        if (selectedPath && actual !== selectedPath) throw noScopedThread();
+      } else if (selectedPath) throw noScopedThread();
+    }
 
+    let itemCount = 0;
+    let exceededLimit = false;
     const absorbTurn = (wireTurn: WireTurn): void => {
+      if (scope && (turns.length >= 4000 || itemCount + (wireTurn.items?.length ?? 0) > 12000)) {
+        exceededLimit = true;
+        throw noScopedThread();
+      }
+      itemCount += wireTurn.items?.length ?? 0;
       const group: { userText?: string; items: HarnessThreadItem[] } = { items: [] };
       for (const item of wireTurn.items ?? []) {
         const mapped = itemFromWire(item);
@@ -386,6 +468,10 @@ export async function readCodexThread(threadId: string, opts: { bin?: string } =
         for (const turn of result.data ?? []) absorbTurn(turn);
         seen += (result.data ?? []).length;
         if (!result.nextCursor) break;
+        if (scope && page === 199) {
+          exceededLimit = true;
+          throw noScopedThread();
+        }
         cursor = result.nextCursor;
       }
       turnCount = seen;
@@ -393,6 +479,9 @@ export async function readCodexThread(threadId: string, opts: { bin?: string } =
 
     const readViaThreadRead = async (): Promise<void> => {
       const result = (await session.rpc("thread/read", { threadId, includeTurns: true })) as { thread?: WireThread };
+      if (scope && (!result.thread || summaryFromWire(result.thread).id !== threadId ||
+        !sameScopedCwd(scope.workspacePath, result.thread.cwd) ||
+        (selectedPath && (!result.thread.path || scopedCodexFile(result.thread.path) !== selectedPath)))) throw noScopedThread();
       turnCount = result.thread?.turns?.length;
       for (const turn of result.thread?.turns ?? []) absorbTurn(turn);
     };
@@ -400,6 +489,8 @@ export async function readCodexThread(threadId: string, opts: { bin?: string } =
     try {
       await readViaTurnsList();
     } catch {
+      scope?.signal?.throwIfAborted();
+      if (scope && (exceededLimit || turns.length > 0)) throw noScopedThread();
       // Older servers without thread/turns/list — read everything at once.
       await readViaThreadRead();
     }
@@ -411,6 +502,7 @@ export async function readCodexThread(threadId: string, opts: { bin?: string } =
       turns,
     };
   } finally {
+    scope?.signal?.removeEventListener("abort", abort);
     session.close();
   }
 }
@@ -422,6 +514,7 @@ export const codexThreadSource: LocalHarnessThreadSource = {
   kind: "codex",
   listThreads: (filter) => listCodexThreads(filter),
   readThread: (threadId) => readCodexThread(threadId),
+  readScopedThread: readScopedCodexThread,
 };
 
 /** Enumerates models exposed by the existing local Codex account. */

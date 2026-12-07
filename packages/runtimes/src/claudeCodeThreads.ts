@@ -1,6 +1,6 @@
 import { readdirSync, readFileSync, realpathSync, statSync, existsSync } from "node:fs";
 import { homedir } from "node:os";
-import { join, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import type {
   HarnessThreadDetail,
   HarnessThreadFilter,
@@ -8,7 +8,9 @@ import type {
   HarnessThreadSummary,
   HarnessThreadTurn,
   LocalHarnessThreadSource,
+  ScopedHarnessThreadLookup,
 } from "@agentfabric/core";
+import { noScopedThread, readScopedFile, sameScopedCwd, scopedFile, scopedTranscriptCandidates } from "./scopedTranscript.js";
 import { isTempDirPath } from "./tempDirs.js";
 
 /**
@@ -79,6 +81,10 @@ function parseTranscript(path: string): TranscriptLine[] {
   } catch {
     return [];
   }
+  return parseClaudeTranscript(raw);
+}
+
+function parseClaudeTranscript(raw: string): TranscriptLine[] {
   const lines: TranscriptLine[] = [];
   for (const piece of raw.split("\n")) {
     if (!piece.trim()) continue;
@@ -313,7 +319,10 @@ export async function readClaudeSession(
   }
   if (!file) throw new Error(`Claude Code session not found: ${sessionId}`);
 
-  const lines = parseTranscript(file);
+  return detailFromClaudeTranscript(sessionId, parseTranscript(file), mtimeMs);
+}
+
+function detailFromClaudeTranscript(sessionId: string, lines: TranscriptLine[], mtimeMs: number): HarnessThreadDetail {
   const scan = scanSession(sessionId, lines, mtimeMs);
 
   const items: HarnessThreadItem[] = [];
@@ -459,6 +468,40 @@ export async function readClaudeSession(
   };
 }
 
+/** Path and ID lookup authenticate against Claude Code's native project transcript. */
+export async function readScopedClaudeSession(lookup: ScopedHarnessThreadLookup): Promise<HarnessThreadDetail> {
+  const { workspacePath, sessionId, sessionPath, signal } = lookup;
+  signal?.throwIfAborted();
+  if (Boolean(sessionId) === Boolean(sessionPath) || (sessionId && !SESSION_ID_RE.test(sessionId))) throw noScopedThread();
+  const root = claudeProjectsRoot();
+  try {
+    const directories = encodedCwdCandidates(workspacePath);
+    const files = sessionPath
+      ? [scopedFile(root, sessionPath)]
+      : scopedTranscriptCandidates(root, directories, (name) => name === sessionId + ".jsonl");
+    if (files.length !== 1) throw noScopedThread();
+    const file = files[0];
+    const filename = basename(file);
+    const id = filename.slice(0, -6);
+    if (!directories.includes(basename(dirname(file))) || dirname(dirname(file)) !== realpathSync(root) ||
+      !filename.endsWith(".jsonl") || !SESSION_ID_RE.test(id)) throw noScopedThread();
+    const { raw, mtimeMs } = readScopedFile(root, file);
+    const lines = parseClaudeTranscript(raw);
+    const primary = lines.filter((line) => line && !line.isSidechain && !line.isMeta &&
+      (line.type === "user" || line.type === "assistant"));
+    const cwds = new Set(primary.flatMap((line) => line.cwd ? [line.cwd] : []));
+    if (lines.length >= MAX_SESSION_LINES || !primary.some((line) => line.sessionId === id) ||
+      primary.some((line) => line.sessionId !== undefined && line.sessionId !== id) ||
+      cwds.size === 0 || [...cwds].some((cwd) => !sameScopedCwd(workspacePath, cwd))) throw noScopedThread();
+    const detail = detailFromClaudeTranscript(id, lines, mtimeMs);
+    if (!detail.items.length) throw noScopedThread();
+    return detail;
+  } catch {
+    signal?.throwIfAborted();
+    throw noScopedThread();
+  }
+}
+
 /**
  * Claude Code implementation of the local harness thread source port
  * (v7 §9–§11). Transcript parsing stays here, in the adapter layer.
@@ -467,4 +510,5 @@ export const claudeCodeThreadSource: LocalHarnessThreadSource = {
   kind: "claude-code",
   listThreads: (filter) => listClaudeSessions(filter),
   readThread: (threadId) => readClaudeSession(threadId),
+  readScopedThread: readScopedClaudeSession,
 };

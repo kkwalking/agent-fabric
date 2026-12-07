@@ -18,7 +18,7 @@
 | **查看进度、结果和用量** | 查阅任务的历史运行、输出、日志与可用产物，也可以停止或重试。「设置 → 用量」汇总 Harness 提供的用量和估算费用。 |
 | **在桌面端操作另一台电脑** | 配对后，在 MacBook 的 Agent Fabric 里打开 Mac mini 的工作台，照常选工作区、发任务、用看板终端或聊天。Agent、代码和会话都留在主机。不需要 Tailscale。 |
 | **离开电脑也能跟进** | 配好自建 Relay 后，可以在手机浏览器里启动、查看和停止主机上的 Codex、Claude Code 或 Pi 任务；支持时也可继续原会话。代码与执行留在主机上。 |
-| **让其他 Agent 帮你派单** | 外部 Agent 可以通过 MCP 交给 Fabric 一个新任务，再回来查询结果。也可以发布自定义 Skills，供支持的客户端按需读取。 |
+| **让其他 Agent 帮你派单** | 外部 Agent 可以通过 MCP 派发新任务并查询结果；经额外授权也能续发已有会话，或把本机原生会话导出成 Handoff 文本。也可以发布自定义 Skills。 |
 
 例如，你可以先用 Claude Code 从现有目录修一个问题，在任务页跟进；如果额度用完，再选择 Codex 并交接进度。出门后，也可以从手机查看那台电脑上任务的结果。
 
@@ -49,5 +49,5 @@ npm start
 - [用执行主机上的 Harness，及旧版升级说明](docs/host-harnesses.md)。
 - [桌面远程工作台：配对另一台电脑](docs/desktop-remote.md)。使用自建 Relay，无需 VPN。
 - [远程访问：部署自建 Relay 并配对手机浏览器](docs/remote-access.md)。默认关闭，只连接你信任的自建中继。
-- [MCP 派单：让外部 Agent 提交新任务](docs/mcp-delegation.md)。实验功能，默认关闭，仅供受信任的本机客户端使用。
+- [MCP：派单、续发与交接导出](docs/mcp-delegation.md)。实验功能，默认关闭，仅供受信任的本机客户端使用。
 - [开发与排障：运行、CLI、API 与验证](docs/technical-reference.md)。
