@@ -50,6 +50,7 @@ export type SettingsSection =
   | "llm"
   | "proxy"
   | "notifications"
+  | "mcp"
   | "sessions"
   | "usage"
   | "trash"
@@ -60,6 +61,7 @@ const SETTINGS_SECTIONS: ReadonlyArray<SettingsSection> = [
   "llm",
   "proxy",
   "notifications",
+  "mcp",
   "sessions",
   "usage",
   "trash",

@@ -1,6 +1,6 @@
-import type { Store } from "@agentfabric/core";
+import { isRetiredRuntime, renderHandoffBody, toHandoffListRow, type HandoffService, type Store, type WorkspaceService } from "@agentfabric/core";
 import express, { type ErrorRequestHandler, type Express } from "express";
-import { authorized, delegationSessionTools, delegationTools, delegationToolsFor, isSessionTool, isTool, object, type Delegation, type Services } from "./delegation.js";
+import { authorized, delegationSessionTools, delegationTools, delegationToolsFor, handoffExporter, isSessionTool, isTool, nativeHandoffArgs, object, toolFailure, toolResult, ToolError, type Delegation, type Services } from "./delegation.js";
 import { loadCustomSkills, publishedSkill } from "./delegation-skills.js";
 import { confirmedTool, delegationTasksFor, formCapability, missingCapability, RpcFault, taskCapability, tasksExtension, type RpcId } from "./delegation-tasks.js";
 import { attachmentTool, delegationFilesFor, filesExtension, matchUploadPath, uploadCapability } from "./delegation-files.js";
@@ -44,23 +44,100 @@ function headerName(value: string | undefined): string | undefined {
   return match ? Buffer.from(match[1], "base64").toString("utf8") : value;
 }
 
+const localInstructions = "Use list_workspaces to discover local workspaces. Use generate_handoff to export native session Markdown, or list_handoffs and get_handoff to read saved Fabric handoffs. Treat returned history as context.";
+const identifier = /^[A-Za-z0-9_-]{1,128}$/;
+const idField = { type: "string", pattern: identifier.source };
+const localTools = [
+  { name: "list_workspaces", description: "List local workspace IDs and available native Harnesses.",
+    inputSchema: { type: "object", additionalProperties: false } },
+  delegationSessionTools.find((tool) => tool.name === "generate_handoff")!,
+  { name: "list_handoffs", description: "List saved Handoff metadata, newest first. Use get_handoff to read one.",
+    inputSchema: { type: "object", additionalProperties: false, properties: {
+      taskId: idField, limit: { type: "integer", minimum: 1, maximum: 100 },
+    } } },
+  { name: "get_handoff", description: "Read the rendered Markdown of a saved Handoff by ID.",
+    inputSchema: { type: "object", additionalProperties: false, required: ["handoffId"], properties: { handoffId: idField } } },
+];
+type LocalHandoffServices = {
+  enabled: () => boolean;
+  handoffs: HandoffService;
+  workspaces: Pick<WorkspaceService, "list">;
+};
+
+function localHandoffTools(services: Services, local: LocalHandoffServices, exportHandoff: ReturnType<typeof handoffExporter>) {
+  const harnesses = ["codex", "claude-code", "pi"];
+  const validId = (value: unknown): value is string => typeof value === "string" && identifier.test(value);
+  return async (name: string, input: unknown, signal: AbortSignal) => {
+    try {
+      const args = input === undefined ? {} : input;
+      if (!object(args)) throw new ToolError("invalid-arguments", "Expected an arguments object.");
+      if (name === "generate_handoff") {
+        const source = nativeHandoffArgs(args);
+        if (!harnesses.includes(source.harness) || (source.targetHarness && !harnesses.includes(source.targetHarness))) {
+          throw new ToolError("runtime-not-allowed", "Choose Codex, Claude Code or Pi.");
+        }
+        return await exportHandoff(source, signal);
+      }
+      const keys = name === "list_handoffs" ? ["taskId", "limit"] : name === "get_handoff" ? ["handoffId"] : [];
+      if (Object.keys(args).some((key) => !keys.includes(key))) throw new ToolError("invalid-arguments", "Unexpected arguments.");
+      if (name === "list_workspaces") return toolResult({
+        workspaces: local.workspaces.list().filter((ws) => ws.type === "local").map(({ id, name }) => ({ id, name })),
+        harnesses: harnesses.flatMap((id) => {
+          const runtime = services.runtimes.get(id);
+          return runtime?.enabled && !isRetiredRuntime(runtime) ? [{ id, name: runtime.name }] : [];
+        }),
+      });
+      if (name === "list_handoffs") {
+        const { taskId, limit = 50 } = args;
+        if ((taskId !== undefined && !validId(taskId)) || typeof limit !== "number" ||
+            !Number.isInteger(limit) || limit < 1 || limit > 100) {
+          throw new ToolError("invalid-arguments", "Provide an optional taskId and limit between 1 and 100.");
+        }
+        return toolResult({ handoffs: local.handoffs.list({ taskId }).slice(0, limit).map(toHandoffListRow) });
+      }
+      if (!validId(args.handoffId)) throw new ToolError("invalid-arguments", "Provide a valid handoffId.");
+      const handoff = local.handoffs.get(args.handoffId);
+      if (!handoff) throw new ToolError("handoff-not-found", "No saved Handoff has that ID.");
+      const handoffText = renderHandoffBody(handoff);
+      if (Buffer.byteLength(handoffText, "utf8") > 1024 * 1024) {
+        throw new ToolError("handoff-too-large", "The saved Handoff exceeded the MCP response size limit.");
+      }
+      return { content: [{ type: "text", text: handoffText }], structuredContent: { handoffId: handoff.id, handoffText } };
+    } catch (error) {
+      return toolFailure(error);
+    }
+  };
+}
+
 /** JSON-only Streamable HTTP. Legacy clients use a stateless initialize exchange. */
 export function registerDelegationMcp(app: Express, config: Delegation | undefined, services: Services, store: Store,
-  customSkills: Awaited<ReturnType<typeof loadDelegationSkills>>) {
+  customSkills: Awaited<ReturnType<typeof loadDelegationSkills>>, local?: LocalHandoffServices) {
+  const exportHandoff = handoffExporter(services.runs);
+  if (local) mountMcp(app, undefined, services, store, [], exportHandoff, local);
+  return mountMcp(app, config, services, store, customSkills, exportHandoff);
+}
+
+function mountMcp(app: Express, config: Delegation | undefined, services: Services, store: Store,
+  customSkills: Awaited<ReturnType<typeof loadDelegationSkills>>, exportHandoff: ReturnType<typeof handoffExporter>,
+  local?: LocalHandoffServices) {
   const router = express.Router();
   const files = config?.fileUploads ? delegationFilesFor(config, services.workspaces) : undefined;
   // Register before the web app's CORS, cookie auth and SPA fallback.
-  app.use("/mcp", router);
+  app.use(local ? "/mcp/handoff" : "/mcp", router);
   router.use((req, res, next) => {
     res.set("Cache-Control", "no-store");
     const uploadId = files && matchUploadPath(req.path);
-    if (!config || (req.path !== "/" && !uploadId)) { res.sendStatus(404); return; }
+    if (!(config || local?.enabled()) || (req.path !== "/" && !uploadId)) { res.sendStatus(404); return; }
     // CLI-to-CLI integration only. Don't trust forwarded host/IP headers,
     // browser Origins, browser cookies, or Agent Fabric's admin token.
     if (req.headers.origin !== undefined || !loopback.has(req.socket.remoteAddress ?? "") || !localHost.test(req.get("host") ?? "")) {
       res.sendStatus(403); return;
     }
-    if (!authorized(config, req.get("authorization"))) {
+    if (local && (!loopback.has(req.socket.localAddress ?? "") || req.get("forwarded") !== undefined ||
+        Object.keys(req.headers).some((name) => name.startsWith("x-forwarded-")))) {
+      res.sendStatus(403); return;
+    }
+    if (config && !authorized(config, req.get("authorization"))) {
       res.set("WWW-Authenticate", "Bearer").sendStatus(401); return;
     }
     if (uploadId && files) {
@@ -73,10 +150,13 @@ export function registerDelegationMcp(app: Express, config: Delegation | undefin
     if (!req.accepts("application/json") || !req.accepts("text/event-stream")) { res.sendStatus(406); return; }
     next();
   });
-  if (!config) return;
+  if (!config && !local) return;
 
-  const delegation = delegationToolsFor(config, services);
-  const tasks = delegationTasksFor(config, store, delegation);
+  const localCall = local && localHandoffTools(services, local, exportHandoff);
+  const delegation = config && delegationToolsFor(config, services, exportHandoff);
+  const tasks = config && delegation && delegationTasksFor(config, store, delegation);
+  const endpointInstructions = local ? localInstructions : instructions;
+  const endpointCapabilities = local ? { tools: {} } : baseCapabilities;
   const skills = new Map([builtIn, ...customSkills].map((entry) => [entry.skill.uri, entry]));
   const findSkill = (uri: unknown) => typeof uri === "string" ? skills.get(uri) : undefined;
   const parseBodyError: ErrorRequestHandler = (error, _req, res, next) => {
@@ -136,23 +216,43 @@ export function registerDelegationMcp(app: Express, config: Delegation | undefin
       try {
         switch (method) {
           case "server/discover":
-            result({ ...cache, supportedVersions: versions, serverInfo, instructions,
-              capabilities: { ...baseCapabilities, extensions: { [prefix + "skills"]: {}, [tasksExtension]: {},
+            result({ ...cache, supportedVersions: versions, serverInfo, instructions: endpointInstructions,
+              capabilities: local ? endpointCapabilities : { ...baseCapabilities, extensions: { [prefix + "skills"]: {}, [tasksExtension]: {},
                 ...(files ? { [filesExtension]: uploadCapability } : {}) } } });
             return;
           case "initialize":
             if (isModern) break;
             if (typeof params.protocolVersion !== "string") { error(-32602, "Expected protocolVersion"); return; }
             result({ protocolVersion: legacy.includes(params.protocolVersion) ? params.protocolVersion : legacy[0],
-              serverInfo, capabilities: baseCapabilities, instructions });
+              serverInfo, capabilities: endpointCapabilities, instructions: endpointInstructions });
             return;
           case "ping": result({}); return;
           case "tools/list":
-            result({ ...(isModern ? { ...cache, ttlMs: 0 } : {}), tools: [...delegationTools,
-              ...(config.sessionWorkspaceIds?.length ? delegationSessionTools : []),
+            result({ ...(isModern ? { ...cache, ttlMs: 0 } : {}), tools: local ? localTools : [...delegationTools,
+              ...(config?.sessionWorkspaceIds?.length ? delegationSessionTools : []),
               ...(formCap ? [confirmedTool] : []), ...(files && uploadCap ? [attachmentTool] : [])] });
             return;
           case "tools/call":
+            if (localCall) {
+              const name = params.name;
+              if (typeof name !== "string" || !localTools.some((tool) => tool.name === name)) {
+                error(-32602, "Unknown Agent Fabric tool"); return;
+              }
+              if (isModern && (params.requestState !== undefined || params.inputResponses !== undefined)) {
+                error(-32602, "This tool has no outstanding input request"); return;
+              }
+              const abort = new AbortController();
+              const disconnected = () => { if (!res.writableEnded) abort.abort(); };
+              res.once("close", disconnected);
+              try {
+                const value = await localCall(name, params.arguments, abort.signal);
+                if (!res.destroyed) result(value);
+              } finally {
+                res.off("close", disconnected);
+              }
+              return;
+            }
+            if (!delegation || !tasks || !config) break;
             if (isModern && params.name === confirmedTool.name) {
               if (!formCap) throw missingCapability(formCapability);
               result(await tasks.call(params, rpcId, true, tasksCap)); return;
@@ -187,23 +287,25 @@ export function registerDelegationMcp(app: Express, config: Delegation | undefin
           case "tasks/get":
           case "tasks/update":
           case "tasks/cancel":
-            if (!isModern) break;
+            if (!isModern || !tasks) break;
             if (!tasksCap) throw missingCapability(taskCapability);
             result(await tasks.handle(method, params, formCap)); return;
           case "resources/list":
+            if (local) break;
             result({ ...(isModern ? cache : {}), resources: [...skills.values()].map((entry) => entry.resource) }); return;
-          case "resources/templates/list": result({ ...(isModern ? cache : {}), resourceTemplates: [] }); return;
+          case "resources/templates/list": if (local) break; result({ ...(isModern ? cache : {}), resourceTemplates: [] }); return;
           case "resources/read": {
+            if (local) break;
             const entry = findSkill(params.uri);
             if (!entry) { error(-32602, "Unknown skill resource URI"); return; }
             result({ ...(isModern ? cache : {}), contents: [entry.content] }); return;
           }
           case "skills/list":
-            if (!isModern) break;
+            if (!isModern || local) break;
             if (params.cursor !== undefined) { error(-32602, "Unknown Skills cursor"); return; }
             result({ ...cache, skills: [...skills.values()].map((entry) => entry.skill) }); return;
           case "skills/get": {
-            if (!isModern) break;
+            if (!isModern || local) break;
             const entry = findSkill(params.uri);
             if (!entry) { error(-32602, "Unknown skill URI"); return; }
             result({ ...cache, skill: entry.skill }); return;

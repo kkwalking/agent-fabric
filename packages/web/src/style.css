@@ -4347,79 +4347,11 @@ button.stat.clickable:hover {
   flex: none;
   display: flex;
   align-items: center;
-  justify-content: space-between;
+  justify-content: flex-end;
   gap: 12px;
   min-height: 54px;
   padding: 14px 14px 8px 20px;
   box-sizing: border-box;
-}
-/* The configuration file, shown once for the whole panel (see FileStatus). */
-.settings-file-state {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  min-width: 0;
-  font-size: var(--fs-sm);
-}
-.settings-file-dot {
-  width: 7px;
-  height: 7px;
-  flex: none;
-  border-radius: 50%;
-  background: var(--signal-green);
-}
-.settings-file-state-pending .settings-file-dot {
-  background: var(--signal-yellow);
-}
-.settings-file-state-broken .settings-file-dot {
-  background: var(--signal-red);
-}
-.settings-file-label {
-  flex: none;
-  color: var(--ink);
-  font-weight: 500;
-  white-space: nowrap;
-  cursor: default;
-}
-.settings-file-state-pending .settings-file-label {
-  color: var(--signal-yellow);
-}
-.settings-file-state-broken .settings-file-label {
-  color: var(--signal-red);
-}
-/* The full path lives in the tooltip: the header keeps one truncated copy so a
-   long home directory does not push the buttons out of the panel. */
-.settings-file-path {
-  min-width: 0;
-  max-width: 30ch;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  color: var(--ink-dim);
-  font-size: var(--fs-xs);
-  cursor: default;
-}
-.settings-file-note {
-  color: var(--ink-muted);
-  font-size: var(--fs-xs);
-  white-space: nowrap;
-}
-.settings-actions {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  min-width: 0;
-}
-.settings-status {
-  font-size: var(--fs-sm);
-  color: var(--ink-muted);
-}
-.settings-status.ok {
-  color: var(--signal-green);
-}
-.settings-action-error {
-  font-size: var(--fs-sm);
-  color: var(--signal-red);
 }
 .settings-close {
   display: inline-flex;

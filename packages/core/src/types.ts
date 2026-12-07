@@ -1065,6 +1065,9 @@ export interface AppConfig {
   };
   /** Optional explicit model for naming new workbench conversations. */
   taskTitles?: { providerId?: string; modelId?: string; enabled?: boolean };
+  mcp?: {
+    localHandoff?: boolean;
+  };
   notifications?: NotificationConfig;
   /**
    * Providers and their models. The file is the source: saving the LLM page

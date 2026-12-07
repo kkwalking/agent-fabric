@@ -523,6 +523,7 @@ export function WorkspaceTaskList({
               return (
                 <div
                   key={task.id}
+                  data-task-id={task.id}
                   ref={menuOpen ? menuRootRef : undefined}
                   className={`ws-task-row ${task.id === activeTaskId ? "active" : ""} ${menuOpen ? "menu-open" : ""}`}
                 >

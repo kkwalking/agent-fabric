@@ -514,8 +514,15 @@ export async function createServer(options: ServerOptions): Promise<ServerHandle
     store.replaceCollection("models", projectedModels);
     await store.updateConfig(config);
   };
+  let settingsWrites: Promise<void> = Promise.resolve();
+  function serializeSettingsWrite<T>(change: () => Promise<T>): Promise<T> {
+    const operation = settingsWrites.then(change);
+    settingsWrites = operation.then(() => {}, () => {});
+    return operation;
+  }
+
   /** Writes the live provider/model records back into the file's `providers`. */
-  const writeProvidersToConfig = async (): Promise<void> => {
+  const writeProvidersToConfig = (): Promise<void> => serializeSettingsWrite(async () => {
     const current = (await readConfigFile(configFile)).parsed ?? {};
     const section = providersToConfigSection(providers.list(), models.list());
     await writeConfigFile(configFile, { ...current, providers: section }, SCHEMA_REF);
@@ -523,7 +530,7 @@ export async function createServer(options: ServerOptions): Promise<ServerHandle
     await store.updateConfig({ providers: section });
     appliedConfig = { revision: revisionOf((await readConfigFile(configFile)).text), at: new Date().toISOString() };
     recordSettingsChange("ui", changedConfigKeys(before, store.config()), appliedConfig.at);
-  };
+  });
   await syncProvidersFromConfig(store.config());
   const harnesses = hostHarnesses;
   const workspaces = new WorkspaceService(store);
@@ -600,7 +607,8 @@ export async function createServer(options: ServerOptions): Promise<ServerHandle
   purgeTimer.unref();
 
   const app = express();
-  const mcpFiles = registerDelegationMcp(app, delegation, { tasks, runs, runtimes: harnesses, workspaces }, store, delegationSkills);
+  const mcpFiles = registerDelegationMcp(app, delegation, { tasks, runs, runtimes: harnesses, workspaces },
+    store, delegationSkills, { handoffs, workspaces, enabled: () => store.config().mcp?.localHandoff === true });
   app.use(cors(corsOptions));
   app.use(express.json({ limit: "10mb" }));
 
@@ -1535,6 +1543,11 @@ export async function createServer(options: ServerOptions): Promise<ServerHandle
   const configFromClient = (body: unknown): AppConfig => {
     const incoming = (body ?? {}) as Record<string, unknown>;
     assertNoDockerConfig(incoming);
+    const mcp = incoming.mcp;
+    if (mcp != null && (typeof mcp !== "object" || Array.isArray(mcp) ||
+      Object.entries(mcp).some(([key, value]) => key !== "localHandoff" || typeof value !== "boolean"))) {
+      throw new DomainError("config-invalid", "mcp.localHandoff must be a boolean");
+    }
     const next = incoming.notifications;
     if (next === undefined || next === null) return incoming as AppConfig;
     if (typeof next !== "object" || Array.isArray(next)) {
@@ -1605,7 +1618,7 @@ export async function createServer(options: ServerOptions): Promise<ServerHandle
   app.get("/api/config", (_req, res) => ok(res, configForClient()));
   app.put(
     "/api/config",
-    ah(async (req, res) => {
+    ah(async (req, res) => serializeSettingsWrite(async () => {
       try {
         const before = store.config();
         const next = configFromClient(req.body);
@@ -1649,7 +1662,7 @@ export async function createServer(options: ServerOptions): Promise<ServerHandle
         return failDomain(res, e);
       }
       ok(res, configForClient());
-    })
+    }))
   );
 
   /* ---------------- settings file ---------------- */

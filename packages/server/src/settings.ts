@@ -115,6 +115,14 @@ export const CONFIG_SCHEMA = {
         },
       },
     },
+    mcp: {
+      type: "object",
+      title: "MCP",
+      additionalProperties: false,
+      properties: {
+        localHandoff: { type: "boolean", default: false, description: "Enable the token-free Handoff MCP endpoint for this machine only." },
+      },
+    },
     notifications: {
       type: "object",
       title: "Notifications",

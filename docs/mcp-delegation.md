@@ -10,7 +10,48 @@ Agent Fabric 的 MCP 服务让同一台机器上的客户端调用执行主机�
 | 在已有 Fabric 会话里再发一句 | `list_sessions` → `continue_session` | 续接同一个原生会话，不换 Harness。 |
 | 把已有原生会话的进展交给另一个 Agent | `generate_handoff` | 返回 Markdown，不启动 Agent，也不修改原会话。 |
 
-MCP 默认关闭。续发和 Handoff 导出还需要单独授权。**建议先用一个没有敏感文件的测试工作区走通。**
+MCP 默认关闭。可以在设置中启用本机 Handoff 入口，或为派单和续发单独配置授权。
+
+## 本机 Handoff 快速入口
+
+在 Agent Fabric 打开「设置 → MCP」，开启「允许本机 MCP 生成和查看 Handoff」。开关自动保存并立即生效。开关默认关闭，写入数据目录的 `config.json` 中的 `mcp.localHandoff`，重启后保留。
+
+把设置页显示的地址填入同机外部 Agent 的 MCP 客户端，传输选 **Streamable HTTP**。标准服务端口下的地址是 `http://127.0.0.1:7377/mcp/handoff`，桌面版使用当前实例的端口。无需 Token 或 `mcp-delegation.json`。
+
+启用后，同机进程可读取该 Fabric 实例的已保存 Handoff，或导出与本机工作区匹配的原生会话。入口只接受同机回环连接，拒绝局域网、浏览器 Origin 和带转发头的请求。派单或续发使用下文有授权的 `/mcp`。
+
+外部 Agent 的 MCP 配置可采用以下写法，具体字段以客户端为准。
+
+```json
+{"mcpServers":{"fabric-handoff":{"type":"http","url":"http://127.0.0.1:7377/mcp/handoff"}}}
+```
+
+- `list_workspaces` 无参数，返回 `workspaces` 和可用的 `harnesses`。
+- `generate_handoff` 传 `workspaceId`、`harness` 和原生 `sessionId` 或执行主机的绝对 `sessionPath`（二选一），可选 `targetHarness`。支持 `codex`、`claude-code`、`pi`，并核对原生会话的工作目录。短历史可直接导出，需要压缩时使用主机配置的 `handoff.modelId`。结果在 `structuredContent.handoffText`。Markdown 不写入 Handoff 列表。
+- `list_handoffs` 可选传 `taskId` 和 `limit`（默认 50，上限 100）。`structuredContent.handoffs` 按最新优先，包含已保存记录的 ID 和元数据。
+- `get_handoff` 传 `handoffId`，从 `structuredContent.handoffText` 读取。刚生成的临时 Markdown 直接从 `generate_handoff` 的响应读取。
+
+以下 JSON-RPC 示例可用 `curl` 和 `jq` 直接运行。调用前替换示例 ID。
+
+```sh
+FABRIC_HANDOFF_URL=http://127.0.0.1:7377/mcp/handoff
+fabric_rpc() {
+  jq -cn --arg method "$1" --argjson params "$2" \
+    '{jsonrpc:"2.0",id:1,method:$method,params:$params}' |
+    curl -fsS "$FABRIC_HANDOFF_URL" \
+      -H 'Content-Type: application/json' \
+      -H 'Accept: application/json, text/event-stream' --data-binary @-
+}
+fabric_rpc initialize '{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"external-agent","version":"1"}}'
+fabric_rpc tools/list '{}' | jq -r '.result.tools[].name'
+fabric_rpc tools/call '{"name":"list_workspaces","arguments":{}}' | jq '.result.structuredContent'
+fabric_rpc tools/call '{"name":"generate_handoff","arguments":{"workspaceId":"ws_example","harness":"pi","sessionId":"11111111-1111-1111-1111-111111111111","targetHarness":"codex"}}' | jq '.result.structuredContent'
+fabric_rpc tools/call '{"name":"list_handoffs","arguments":{"limit":10}}' | jq '.result.structuredContent.handoffs'
+fabric_rpc tools/call '{"name":"get_handoff","arguments":{"handoffId":"hoff_example"}}' | jq -r '.result.structuredContent.handoffText'
+```
+
+工具错误通过 `result.isError` 和 `result.structuredContent.code` 返回，协议错误通过顶层 `error` 返回。
+
 
 ## 1. 在执行主机开启 MCP
 

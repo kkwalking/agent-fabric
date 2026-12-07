@@ -1,5 +1,6 @@
-import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
-import { get, post, put, fmtDateTime } from "../api";
+import { SettingsDirtyContext, useAutosave } from "../settingsAutosave";
+import { useCallback, useContext, useEffect, useRef, useState } from "react";
+import { get, post, put } from "../api";
 import { ErrorBox, Field, Icon, Modal, type IconName } from "../components";
 import { useI18n } from "../i18n-react";
 import { LlmView } from "./Llm";
@@ -8,25 +9,6 @@ import { SessionsView } from "./Sessions";
 import { UsageView } from "./Usage";
 import { LANGUAGES, type Language, type MessageKey } from "../i18n";
 import type { SettingsSection } from "../router";
-
-/**
- * The settings panel.
- *
- * A modal with its own navigation, one page per section, and a persistent
- * header carrying the pathless "Open configuration file" action: the file is
- * the record of everything the pages edit, and it is edited by hand when a page
- * does not cover a key. The pages are forms; nothing here shows the raw JSON
- * document, which is exactly what the file is for.
- *
- * Saving always PUTs the *whole* config document (`GET /api/config`, change the
- * fields of one section, PUT back), because the API is a document API — the
- * server restores masked secret values from their `***` form, so a round-tripped
- * document never writes a placeholder over a real secret.
- *
- * Manual edits are handled next to the pages: the file card says whether the
- * file on disk differs from what this process is running, offers "Apply and
- * restart" when it does, and explains a parse error instead of failing quietly.
- */
 
 interface SectionDef {
   id: SettingsSection;
@@ -39,21 +21,12 @@ const SECTIONS: SectionDef[] = [
   { id: "llm", label: "settings.nav.llm", icon: "cpu" },
   { id: "proxy", label: "settings.nav.proxy", icon: "cloud" },
   { id: "notifications", label: "settings.nav.notifications", icon: "bell" },
+  { id: "mcp", label: "settings.nav.mcp", icon: "terminal" },
   { id: "sessions", label: "nav.sessions", icon: "terminal" },
   { id: "usage", label: "nav.usage", icon: "chart" },
   { id: "trash", label: "settings.nav.trash", icon: "archive" },
   { id: "about", label: "settings.nav.about", icon: "cpu" },
 ];
-
-/** What `/api/settings/file` answers. */
-interface FileInfo {
-  path: string;
-  config: Record<string, unknown>;
-  file: { path: string; text: string; error?: string; mtimeMs: number; revision: string };
-  pending: boolean;
-  applied: { revision: string; at: string };
-  history: Array<{ at: string; source: "ui" | "file"; keys: string[] }>;
-}
 
 /** Proxy test result from `POST /api/proxy/test`. */
 interface ProxyTestResult {
@@ -64,12 +37,7 @@ interface ProxyTestResult {
   error?: string;
 }
 
-/**
- * Every write goes through this section: it PUTs the changed document but does
- * not update the local copy until the server answers, so a rejected document
- * never leaves the form looking saved.
- */
-type SaveSection = (section: Record<string, unknown> | null) => Promise<void>;
+type SaveSection = (section: Record<string, unknown>) => Promise<Record<string, unknown>>;
 
 interface SettingsProps {
   /** The section to open; the URL carries it so a reload stays on the page. */
@@ -78,49 +46,28 @@ interface SettingsProps {
   onClose: () => void;
 }
 
-/**
- * Tells the panel whether the page currently shown has unsaved edits.
- *
- * Each section keeps its own `form` and derives `dirty` locally, so the panel
- * has no way to know. `SaveRow` reports it here; closing the panel consults it
- * instead of dropping the edit on the floor.
- */
-const DirtyContext = createContext<((dirty: boolean) => void) | null>(null);
-
 export function SettingsView({ section, onSection, onClose }: SettingsProps) {
   const { t } = useI18n();
   const [config, setConfig] = useState<Record<string, unknown> | null>(null);
-  const [file, setFile] = useState<FileInfo | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const [saving, setSaving] = useState(false);
-  const [justSaved, setJustSaved] = useState(false);
-  const [openError, setOpenError] = useState<string | null>(null);
-  const [applying, setApplying] = useState(false);
-  const [applyNote, setApplyNote] = useState<string | null>(null);
   const navRef = useRef<HTMLButtonElement | null>(null);
   const panelRef = useRef<HTMLDivElement | null>(null);
   // Shown when closing with unsaved edits: the edits are not thrown away by a
   // stray Escape or a click outside the dialog.
   const [dirty, setDirty] = useState(false);
-  const [confirmClose, setConfirmClose] = useState(false);
-  const requestClose = useCallback(() => {
-    if (dirty) setConfirmClose(true);
-    else onClose();
-  }, [dirty, onClose]);
+  const [discardAction, setDiscardAction] = useState<(() => void) | null>(null);
+  const leave = useCallback((action: () => void) => {
+    if (dirty) setDiscardAction(() => action);
+    else action();
+  }, [dirty]);
+  const requestClose = useCallback(() => leave(onClose), [leave, onClose]);
 
   const load = useCallback(async () => {
     try {
-      const [cfg, info] = await Promise.all([
-        get<Record<string, unknown>>("/api/config", undefined, true),
-        get<FileInfo>("/api/settings/file", undefined, true),
-      ]);
-      setConfig(cfg);
-      setFile(info);
+      setConfig(await get<Record<string, unknown>>("/api/config", undefined, true));
       setError(null);
-      return info;
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
-      return null;
     }
   }, []);
 
@@ -133,98 +80,31 @@ export function SettingsView({ section, onSection, onClose }: SettingsProps) {
     const onKey = (e: KeyboardEvent) => {
       // Escape first dismisses the unsaved-changes question, if it is open.
       if (e.key === "Escape" && !panelRef.current?.querySelector(".modal-overlay")) {
-        setConfirmClose((asking) => {
-          if (asking) return false;
-          requestClose();
-          return false;
-        });
+        requestClose();
       }
     };
     window.addEventListener("keydown", onKey);
-    navRef.current?.focus();
     return () => window.removeEventListener("keydown", onKey);
   }, [requestClose]);
 
-  /** Writes the whole document (transitive change) and keeps the local copy. */
-  const saveDocument = useCallback(
-    async (next: Record<string, unknown>) => {
-      setSaving(true);
-      setError(null);
-      try {
-        const saved = await put<Record<string, unknown>>("/api/config", next);
-        setConfig(saved);
-        setJustSaved(true);
-        window.setTimeout(() => setJustSaved(false), 1800);
-        // The file now holds what was saved: refresh its identity so the card
-        // stops claiming an unapplied edit.
-        void get<FileInfo>("/api/settings/file", undefined, true).then(setFile).catch(() => {});
-      } catch (e) {
-        const message = e instanceof Error ? e.message : String(e);
-        setError(message);
-        throw e;
-      } finally {
-        setSaving(false);
-      }
-    },
-    []
-  );
+  useEffect(() => { navRef.current?.focus(); }, []);
 
-  const saveSection: SaveSection = useMemo(
-    () => async (sectionValue) => {
-      if (!config) return;
-      // `notifications` is a whole-section replacement on purpose: clearing the
-      // webhook URL is done by omitting it, and a shallow merge at the server
-      // would keep the old URL. Every other section is merged key by key.
-      const next = sectionValue === null ? config : { ...config, ...sectionValue };
-      await saveDocument(next);
-    },
-    [config, saveDocument]
-  );
-
-  const openFile = async () => {
-    setOpenError(null);
-    try {
-      await post("/api/settings/open");
-    } catch (e) {
-      setOpenError(e instanceof Error ? e.message : String(e));
-    }
-  };
-
-  /**
-   * Applies the edited file and waits for the server to come back.
-   *
-   * A restart drops every open connection, so the health probe is what
-   * distinguishes "restarted" from "the request went through but the process is
-   * gone": it polls until the server answers again, and after a timeout it says
-   * so instead of leaving a spinner.
-   */
-  const applyFile = async () => {
-    setApplying(true);
-    setApplyNote(null);
-    try {
-      const result = await post<{ applied: boolean; restarted: boolean }>("/api/settings/apply");
-      if (!result.restarted) {
-        setApplyNote(t("settings.file.appliedNoRestart"));
-        await load();
-        setApplying(false);
-        return;
-      }
-      setApplyNote(t("settings.file.restarting"));
-      const came = await waitForServer();
-      setApplyNote(came ? t("settings.file.restarted") : t("settings.file.restartTimeout"));
-      if (came) await load();
-    } catch (e) {
-      setApplyNote(e instanceof Error ? e.message : String(e));
-    } finally {
-      setApplying(false);
-    }
-  };
+  const saves = useRef<Promise<void>>(Promise.resolve());
+  const saveSection: SaveSection = useCallback((sectionValue) => {
+    const operation = saves.current.then(async () => {
+      const saved = await put<Record<string, unknown>>("/api/config", sectionValue);
+      setConfig(saved);
+      return saved;
+    });
+    saves.current = operation.then(() => {}, () => {});
+    return operation;
+  }, []);
 
   const current = SECTIONS.find((s) => s.id === section) ?? SECTIONS[0];
   const dataSection = current.id === "sessions" || current.id === "usage";
 
   return (
-    <DirtyContext.Provider value={setDirty}>
+    <SettingsDirtyContext.Provider value={setDirty}>
     <div className="settings-overlay" role="dialog" aria-modal="true" aria-label={t("settings.title")}>
       <div className="settings-mask" onClick={requestClose} />
       <div className="settings-panel" ref={panelRef}>
@@ -237,7 +117,7 @@ export function SettingsView({ section, onSection, onClose }: SettingsProps) {
                 ref={index === 0 ? navRef : undefined}
                 className={`settings-nav-cell ${entry.id === section ? "active" : ""}`}
                 aria-current={entry.id === section ? "page" : undefined}
-                onClick={() => onSection(entry.id)}
+                onClick={() => { if (entry.id !== section) leave(() => onSection(entry.id)); }}
               >
                 <Icon name={entry.icon} size={15} />
                 <span className="settings-nav-label">{t(entry.label)}</span>
@@ -248,35 +128,10 @@ export function SettingsView({ section, onSection, onClose }: SettingsProps) {
 
         <div className="settings-content">
           <header className="settings-header">
-            {/* The file is one thing for the whole panel, so it appears once,
-                here — not as a card repeated at the top of every section. */}
-            <FileStatus
-              info={file}
-              applying={applying}
-              note={applyNote}
-              onReload={async () => {
-                setApplyNote(null);
-                await load();
-              }}
-              onApply={applyFile}
-            />
-            <span className="settings-actions">
-              {openError && (
-                <span className="settings-action-error" role="alert">
-                  {t("settings.openFile.error")}
-                </span>
-              )}
-              {saving && <span className="settings-status">{t("settings.saving")}</span>}
-              {!saving && justSaved && <span className="settings-status ok">{t("settings.saved")}</span>}
-              <button
-                className="settings-close"
-                onClick={requestClose}
-                aria-label={t("settings.close")}
-                title={t("settings.close")}
-              >
-                <Icon name="close" size={16} />
-              </button>
-            </span>
+            <button className="settings-close" onClick={requestClose}
+              aria-label={t("settings.close")} title={t("settings.close")}>
+              <Icon name="close" size={16} />
+            </button>
           </header>
 
           <div className="settings-body">
@@ -311,6 +166,7 @@ export function SettingsView({ section, onSection, onClose }: SettingsProps) {
             {config && current.id === "notifications" && (
               <NotificationsSection config={config} save={saveSection} />
             )}
+            {config && current.id === "mcp" && <McpSection config={config} save={saveSection} />}
             {config && current.id === "trash" && (
               <div className="settings-page settings-page-wide">
                 <h2 className="settings-page-title">{t("settings.nav.trash")}</h2>
@@ -325,118 +181,20 @@ export function SettingsView({ section, onSection, onClose }: SettingsProps) {
 
       {/* Closing with unsaved edits asks instead of discarding them: an Escape
           or a click on the mask is easy to do by accident, and the edit is gone. */}
-      {confirmClose && (
-        <Modal title={t("settings.unsavedTitle")} onClose={() => setConfirmClose(false)}>
+      {discardAction && (
+        <Modal title={t("settings.unsavedTitle")} onClose={() => setDiscardAction(null)}>
           <p>{t("settings.unsavedBody")}</p>
           <div className="modal-actions">
-            <button onClick={() => setConfirmClose(false)}>{t("settings.keepEditing")}</button>
-            <button className="danger" onClick={onClose}>{t("settings.discardAndClose")}</button>
+            <button onClick={() => setDiscardAction(null)}>{t("settings.keepEditing")}</button>
+            <button className="danger" onClick={() => { setDiscardAction(null); discardAction(); }}>{t("settings.discardAndClose")}</button>
           </div>
         </Modal>
       )}
     </div>
-    </DirtyContext.Provider>
+    </SettingsDirtyContext.Provider>
   );
 }
 
-function useIsLoopback(): boolean {
-  return useMemo(() => /^(127\.0\.0\.1|localhost|\[::1\])$/.test(window.location.hostname), []);
-}
-
-/** Polls `/api/health` (unauthenticated) until the restarted server answers. */
-async function waitForServer(timeoutMs = 30_000): Promise<boolean> {
-  const deadline = Date.now() + timeoutMs;
-  // The old process may still answer for a moment after its restart was
-  // scheduled, so a single early success proves nothing: require two successes
-  // a beat apart, which is what "the new process is listening" looks like.
-  let successes = 0;
-  while (Date.now() < deadline) {
-    try {
-      const res = await fetch("/api/health", { cache: "no-store" });
-      if (res.ok) {
-        successes += 1;
-        if (successes >= 2) return true;
-      } else {
-        successes = 0;
-      }
-    } catch {
-      successes = 0;
-    }
-    await new Promise((resolve) => window.setTimeout(resolve, 400));
-  }
-  return false;
-}
-
-/**
- * The configuration file, as one status cluster in the panel's header.
- *
- * It used to be a card at the top of *every* section — the same path, the same
- * state, the same two buttons drawn again on all nine pages, pushing the actual
- * settings down and reading as if it belonged to whichever page was open. The
- * file belongs to the whole panel, so it lives in the panel's own header, once:
- * a dot that says whether what runs matches what is on disk, the path as the
- * tooltip, and the two actions that make hand editing usable.
- */
-function FileStatus(props: {
-  info: FileInfo | null;
-  applying: boolean;
-  note: string | null;
-  onReload: () => Promise<void>;
-  onApply: () => Promise<void>;
-}) {
-  const { info, applying, note } = props;
-  const { t } = useI18n();
-  const loopback = useIsLoopback();
-  if (!info) return null;
-  const broken = info.file.error !== undefined;
-  const canApply = info.pending && !broken;
-  const state = broken ? "broken" : info.pending ? "pending" : "applied";
-  // One sentence, spelled out in the tooltip: the header has room for a state
-  // word and a dot, not for the whole explanation.
-  const detail = broken
-    ? t("settings.file.broken", { error: info.file.error ?? "" })
-    : info.pending
-      ? `${t("settings.file.pending")} ${t("settings.file.pendingApplied", { at: formatTime(info.applied.at) })}`
-      : `${t("settings.file.appliedMark", { at: formatTime(info.applied.at) })} · ${t("settings.file.updated")} ${
-          info.file.mtimeMs ? formatTime(new Date(info.file.mtimeMs).toISOString()) : "—"
-        }${loopback ? "" : ` · ${t("settings.file.notLocal")}`}`;
-  const labelKey =
-    state === "broken"
-      ? "settings.file.stateBroken"
-      : state === "pending"
-        ? "settings.file.statePending"
-        : "settings.file.stateApplied";
-  return (
-    <div className={`settings-file-state settings-file-state-${state}`}>
-      <span className="settings-file-dot" aria-hidden="true" />
-      <span className="settings-file-label" title={detail}>
-        {t(labelKey)}
-      </span>
-      <span className="settings-file-path mono" title={info.path}>
-        {info.path}
-      </span>
-      <button className="btn-outline" onClick={() => void props.onReload()} disabled={applying}>
-        {t("settings.file.reload")}
-      </button>
-      <button className="btn-primary" onClick={() => void props.onApply()} disabled={!canApply || applying}>
-        {applying ? t("settings.file.applying") : t("settings.file.apply")}
-      </button>
-      {note && <span className="settings-file-note">{note}</span>}
-    </div>
-  );
-}
-
-function formatTime(iso: string): string {
-  // Same absolute format as everywhere else (see `fmtDateTime`).
-  const formatted = fmtDateTime(iso);
-  return formatted === "-" ? iso : formatted;
-}
-
-/**
- * A page with a title, an optional description, its fields, and its own save
- * row. Each page exists as a component so switching pages remounts its form and
- * drops half-typed values that belong to the page the user left.
- */
 function Page(props: { title: MessageKey; description?: string; children: React.ReactNode }) {
   const { t } = useI18n();
   return (
@@ -448,36 +206,20 @@ function Page(props: { title: MessageKey; description?: string; children: React.
   );
 }
 
-/** The save/discard row every editable page ends with. */
-function SaveRow(props: {
-  dirty: boolean;
-  saving: boolean;
-  onSave: () => void;
-  onDiscard: () => void;
-  hint: MessageKey;
-  /** Why the last save failed, if it did; the row is where Save was pressed. */
-  error?: string | null;
+function AutosaveStatus({ dirty, saving, hint, error, retry }: {
+  dirty: boolean; saving: boolean; hint: MessageKey; error: string | null; retry?: () => void;
 }) {
   const { t } = useI18n();
-  const reportDirty = useContext(DirtyContext);
+  const reportDirty = useContext(SettingsDirtyContext);
   useEffect(() => {
-    reportDirty?.(props.dirty);
+    reportDirty?.(dirty);
     return () => reportDirty?.(false);
-  }, [props.dirty, reportDirty]);
+  }, [dirty, reportDirty]);
   return (
     <div className="settings-save-row">
-      <button className="btn-primary" disabled={!props.dirty || props.saving} onClick={props.onSave}>
-        {props.saving ? t("settings.saving") : t("settings.save")}
-      </button>
-      <button className="btn-outline" disabled={!props.dirty || props.saving} onClick={props.onDiscard}>
-        {t("settings.discard")}
-      </button>
-      <span className="settings-hint">{t(props.hint)}</span>
-      {props.error && (
-        <div className="settings-error-line" role="alert">
-          {t("settings.saveFailed")} {props.error}
-        </div>
-      )}
+      <span className="settings-hint" role="status">{t(saving ? "settings.saving" : hint)}</span>
+      {error && <div className="settings-error-line" role="alert">{t("settings.saveFailed")} {error}</div>}
+      {error && retry && <button className="btn-outline" onClick={retry}>{t("settings.retrySave")}</button>}
     </div>
   );
 }
@@ -546,7 +288,7 @@ function ProxySection(props: { config: Record<string, unknown>; save: SaveSectio
   };
 
   const save = async () => {
-    if (form.enabled && (!form.host.trim() || !portValid)) {
+    if ((form.enabled && !form.host.trim()) || ((form.enabled || form.port.trim()) && !portValid)) {
       setFormError(t("proxy.required"));
       return;
     }
@@ -561,6 +303,9 @@ function ProxySection(props: { config: Record<string, unknown>; save: SaveSectio
           ...(portValid ? { port } : {}),
         },
       });
+      setForm((current) => current === form
+        ? { ...form, host: form.host.trim(), port: portValid ? String(port) : "" }
+        : current);
     } catch (e) {
       // The panel's error banner is not where the user is looking: the click was
       // here, so the failure has to land here too. Swallowing it made Save look
@@ -570,6 +315,8 @@ function ProxySection(props: { config: Record<string, unknown>; save: SaveSectio
       setBusy(false);
     }
   };
+
+  useAutosave(dirty ? JSON.stringify(form) : null, busy, () => void save());
 
   const runTest = async () => {
     const host = form.host.trim();
@@ -614,7 +361,6 @@ function ProxySection(props: { config: Record<string, unknown>; save: SaveSectio
           />
         </Field>
       </div>
-      {formError && <div className="settings-error-line">{formError}</div>}
       <div className="settings-inline-actions">
         <button className="btn-outline" onClick={() => void runTest()} disabled={testing}>
           {testing ? t("proxy.testing") : t("proxy.test")}
@@ -628,7 +374,43 @@ function ProxySection(props: { config: Record<string, unknown>; save: SaveSectio
         )}
       </div>
       <div className="settings-hint">{t("proxy.hint")}</div>
-      <SaveRow dirty={dirty} saving={busy} onSave={() => void save()} onDiscard={() => setForm(initial)} hint="settings.restartHint" error={formError} />
+      <AutosaveStatus dirty={dirty} saving={busy} hint="settings.autoNextTask" error={formError} retry={() => void save()} />
+    </Page>
+  );
+}
+
+function McpSection({ config, save }: { config: Record<string, unknown>; save: SaveSection }) {
+  const { t } = useI18n();
+  const settings = (config.mcp ?? {}) as { localHandoff?: boolean };
+  const enabled = settings.localHandoff === true;
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const { origin, hostname } = window.location;
+  const hostPort = (config.server as { port?: number } | undefined)?.port ?? 7377;
+  const localOrigin = ["127.0.0.1", "localhost", "[::1]"].includes(hostname) ? origin : `http://127.0.0.1:${hostPort}`;
+  const endpoint = `${localOrigin}/mcp/handoff`;
+
+  const saveMcp = async (checked: boolean) => {
+    setSaving(true);
+    setError(null);
+    try {
+      await save({ mcp: { ...settings, localHandoff: checked } });
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : String(cause));
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  return (
+    <Page title="settings.nav.mcp" description={t("settings.mcp.description")}>
+      <label className="settings-switch">
+        <input type="checkbox" checked={enabled} disabled={saving} onChange={(event) => void saveMcp(event.target.checked)} />
+        <span>{t("settings.mcp.localHandoff")}</span>
+      </label>
+      <p className="settings-hint">{t("settings.mcp.scope")}</p>
+      {enabled && <Field label={t("settings.mcp.endpoint")}><code>{endpoint}</code></Field>}
+      <AutosaveStatus dirty={false} saving={saving} hint="settings.autoLive" error={error} />
     </Page>
   );
 }
@@ -668,7 +450,12 @@ function NotificationsSection(props: { config: Record<string, unknown>; save: Sa
 
   const save = async () => {
     const url = form.url.trim();
-    if (form.enabled && !url && !raw.urlSet) {
+    const timeout = form.timeout.trim() ? Number(form.timeout) : undefined;
+    if (timeout !== undefined && (!Number.isSafeInteger(timeout) || timeout < 100)) {
+      setFormError(t("settings.notifications.badTimeout"));
+      return;
+    }
+    if (form.enabled && !url && (!raw.urlSet || form.clearUrl)) {
       setFormError(t("notifications.needUrl"));
       return;
     }
@@ -678,22 +465,30 @@ function NotificationsSection(props: { config: Record<string, unknown>; save: Sa
       const headers = parseHeaderLines(form.headers, (line) =>
         t("settings.notifications.badHeader", { line })
       );
-      await props.save({
+      const saved = await props.save({
         notifications: {
           enabled: form.enabled,
-          ...(url ? { url } : {}),
-          ...(form.clearUrl ? { url: "" } : {}),
+          ...(form.clearUrl ? { url: "" } : url ? { url } : raw.urlSet ? { url: raw.url } : {}),
           ...(headers ? { headers } : {}),
-          ...(form.timeout.trim() ? { timeoutMs: Number(form.timeout) } : {}),
+          ...(timeout !== undefined ? { timeoutMs: timeout } : {}),
         },
       });
-      setForm((f) => ({ ...f, url: "", clearUrl: false }));
+      const updated = saved.notifications as typeof raw | undefined;
+      setForm((current) => current === form ? {
+        enabled: Boolean(updated?.enabled),
+        url: "",
+        clearUrl: false,
+        headers: headerLines(updated?.headers ?? {}),
+        timeout: updated?.timeoutMs != null ? String(updated.timeoutMs) : "",
+      } : current);
     } catch (e) {
       setFormError(e instanceof Error ? e.message : String(e));
     } finally {
       setBusy(false);
     }
   };
+
+  useAutosave(dirty ? JSON.stringify(form) : null, busy, () => void save());
 
   return (
     <Page title="settings.nav.notifications" description={t("notifications.description")}>
@@ -721,7 +516,7 @@ function NotificationsSection(props: { config: Record<string, unknown>; save: Sa
             : t("notifications.url.unset")}
         </span>
         {raw.urlSet && !form.clearUrl && (
-          <button className="btn-outline" onClick={() => setForm({ ...form, url: "", clearUrl: true })}>
+          <button className="btn-outline" onClick={() => setForm({ ...form, enabled: false, url: "", clearUrl: true })}>
             {t("notifications.clear")}
           </button>
         )}
@@ -748,8 +543,7 @@ function NotificationsSection(props: { config: Record<string, unknown>; save: Sa
         />
       </Field>
 
-      {formError && <div className="settings-error-line">{formError}</div>}
-      <SaveRow dirty={dirty} saving={busy} onSave={() => void save()} onDiscard={() => setForm(initial)} hint="settings.restartHint" error={formError} />
+      <AutosaveStatus dirty={dirty} saving={busy} hint="settings.autoNextTask" error={formError} retry={() => void save()} />
     </Page>
   );
 }

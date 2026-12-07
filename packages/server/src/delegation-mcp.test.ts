@@ -6,7 +6,7 @@ import type { AddressInfo } from "node:net";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { test } from "node:test";
-import { hostHarnessCatalog, Store, WorkspaceService } from "@agentfabric/core";
+import { HandoffService, hostHarnessCatalog, Store, WorkspaceService } from "@agentfabric/core";
 import { makeFixtures, useBins } from "@agentfabric/core/testkit";
 import { createServer } from "./app.js";
 
@@ -34,12 +34,12 @@ async function start(dataDir: string) {
 }
 
 async function rpc(base: string, method: string, params: Record<string, unknown> = {}, options: {
-  modern?: boolean; authorization?: string; headers?: Record<string, string>; path?: string;
+  modern?: boolean; authorization?: string | null; headers?: Record<string, string>; path?: string;
   id?: number | string; capabilities?: Record<string, unknown>;
 } = {}) {
   const headers: Record<string, string> = {
     "Content-Type": "application/json", Accept: "application/json, text/event-stream",
-    Authorization: options.authorization ?? `Bearer ${token}`,
+    ...(options.authorization === null ? {} : { Authorization: options.authorization ?? `Bearer ${token}` }),
     "MCP-Protocol-Version": options.modern ? modern : legacy,
   };
   if (options.modern) {
@@ -618,10 +618,64 @@ test("scoped session tools resume the existing native session and export a trans
     assert.deepEqual(await admin("/api/tasks"), before, "Handoff export must not adopt a transcript");
     assert.deepEqual(await admin("/api/handoffs"), [], "Handoff export must not arm or persist a handoff");
 
+    const localPath = "/mcp/handoff";
+    const noAuth = { path: localPath, authorization: null };
+    assert.equal((await rpc(server.base, "tools/list", {}, noAuth)).status, 404);
+    await server.close();
+    server = undefined;
+
+    const store = await Store.open(f.dataDir);
+    const saved = await new HandoffService(store).create({
+      taskId: first.task.id, fromRunId: id, workspaceId: f.workspace.id,
+      source: "agentfabric", content: { progressSummary: "Saved Handoff fixture." },
+    });
+    server = await start(f.dataDir);
+    assert.equal((await call("continue_session", input)).structuredContent.runId, id, "retry survives restart");
+    const saveMcp = (localHandoff: boolean | string) => fetch(server!.base + "/api/config", {
+      method: "PUT",
+      headers: { Authorization: `Bearer ${server!.admin}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ mcp: { localHandoff } }),
+    });
+    assert.equal((await rpc(server.base, "tools/list", {}, noAuth)).status, 404);
+    assert.equal((await saveMcp("true")).status, 400);
+    assert.equal((await saveMcp(true)).status, 200);
+    assert.equal((await rpc(server.base, "tools/list", {}, { authorization: "" })).status, 401);
+    const blockedHeaders: Record<string, string>[] = [
+      { Origin: server.base }, { Host: "192.168.1.100" }, { "X-Forwarded-For": "192.168.1.100" },
+    ];
+    for (const headers of blockedHeaders) {
+      const status = await new Promise<number | undefined>((resolve, reject) => {
+        const req = request(server!.base + localPath, { headers }, (res) => {
+          res.resume();
+          resolve(res.statusCode);
+        });
+        req.on("error", reject);
+        req.end();
+      });
+      assert.equal(status, 403, JSON.stringify(headers));
+    }
+    const localList = await rpc(server.base, "tools/list", {}, { ...noAuth, modern: true });
+    assert.deepEqual(localList.body.result.tools.map((tool: { name: string }) => tool.name),
+      ["list_workspaces", "generate_handoff", "list_handoffs", "get_handoff"]);
+    const localCall = (name: string, args: object = {}) =>
+      rpc(server!.base, "tools/call", callParams(name, args), noAuth).then(({ body }) => body);
+    assert.equal((await localCall("submit_task")).error.code, -32602);
+    assert.ok((await localCall("list_workspaces")).result.structuredContent.workspaces
+      .some((workspace: { id: string }) => workspace.id === f.workspace.id));
+    const localExport = (await localCall("generate_handoff", { ...scope, sessionId })).result;
+    assert.match(localExport.structuredContent.handoffText, /Inspect the fixture output format/);
+    assert.equal((await localCall("generate_handoff", { ...scope, sessionPath: hiddenPath })).result.isError, true);
+    const savedRows = (await localCall("list_handoffs", { taskId: first.task.id, limit: 1 })).result.structuredContent.handoffs;
+    assert.deepEqual(savedRows.map((handoff: { id: string }) => handoff.id), [saved.id]);
+    assert.equal((await localCall("list_handoffs", { limit: 101 })).result.structuredContent.code, "invalid-arguments");
+    assert.match((await localCall("get_handoff", { handoffId: saved.id })).result.structuredContent.handoffText, /Saved Handoff fixture/);
+    assert.equal((await localCall("get_handoff", { handoffId: "missing" })).result.structuredContent.code, "handoff-not-found");
     await server.close();
     server = undefined;
     server = await start(f.dataDir);
-    assert.equal((await call("continue_session", input)).structuredContent.runId, id, "retry survives restart");
+    assert.equal((await rpc(server.base, "tools/list", {}, noAuth)).status, 200, "the switch survives restart");
+    assert.equal((await saveMcp(false)).status, 200);
+    assert.equal((await rpc(server.base, "tools/list", {}, noAuth)).status, 404, "disable takes effect immediately");
   } finally {
     await server?.close();
     f.clean();

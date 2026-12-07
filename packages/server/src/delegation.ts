@@ -120,7 +120,7 @@ export const delegationSessionTools = Object.entries(sessionToolDefinitions).map
   name, description, inputSchema: { type: "object", additionalProperties: false, ...schema },
 }));
 
-function nativeHandoffArgs(input: unknown) {
+export function nativeHandoffArgs(input: unknown) {
   if (!object(input) || Object.keys(input).some((key) => !Object.hasOwn(sessionToolDefinitions.generate_handoff.properties, key))) {
     throw new ToolError("invalid-arguments", "Expected workspaceId, harness, either sessionId or sessionPath, and optional targetHarness.");
   }
@@ -176,10 +176,26 @@ export const runIdForMcpTask = (requestId: string, confirmationTaskId?: string) 
 export const delegationOwner = (config: Delegation) => digest(config.tokenSha256);
 export const runIsActive = (run: Run) => active.has(run.status);
 
-export function delegationToolsFor(config: Delegation, services: Services) {
+export function handoffExporter(runs: Pick<Services["runs"], "exportNativeHandoff">) {
+  let exporting = 0;
+  return async (args: ReturnType<typeof nativeHandoffArgs>, signal?: AbortSignal) => {
+    if (exporting >= 2) throw new ToolError("handoff-busy", "Two Handoff exports are already running. Try again after one finishes.");
+    exporting++;
+    try {
+      const result = await runs.exportNativeHandoff(args, { signal });
+      if (Buffer.byteLength(result.handoffText, "utf8") > 1024 * 1024) {
+        throw new ToolError("handoff-too-large", "The generated Handoff exceeded the MCP response size limit.");
+      }
+      return { content: [{ type: "text", text: result.handoffText }], structuredContent: result };
+    } finally {
+      exporting--;
+    }
+  };
+}
+
+export function delegationToolsFor(config: Delegation, services: Services, exportHandoff = handoffExporter(services.runs)) {
   const { tasks, runs, runtimes, workspaces } = services;
   const sessions = sessionToolsFor(config, services);
-  let exporting = 0;
   const owner = delegationOwner(config);
   const pending = new Map<string, Promise<Run>>();
   function workspace(id: string) {
@@ -270,17 +286,7 @@ export function delegationToolsFor(config: Delegation, services: Services) {
       if (!config.harnesses.includes(args.harness) || (args.targetHarness && !config.harnesses.includes(args.targetHarness))) {
         throw new ToolError("runtime-not-allowed", "Choose an authorized source and optional target Harness.");
       }
-      if (exporting >= 2) throw new ToolError("handoff-busy", "Two Handoff exports are already running. Try again after one finishes.");
-      exporting++;
-      try {
-        const result = await runs.exportNativeHandoff(args, { signal });
-        if (Buffer.byteLength(result.handoffText, "utf8") > 1024 * 1024) {
-          throw new ToolError("handoff-too-large", "The generated Handoff exceeded the MCP response size limit.");
-        }
-        return { content: [{ type: "text", text: result.handoffText }], structuredContent: result };
-      } finally {
-        exporting--;
-      }
+      return await exportHandoff(args, signal);
     } catch (error) {
       return toolFailure(error);
     }

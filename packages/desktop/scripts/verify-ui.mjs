@@ -779,7 +779,8 @@ try {
        const newRect = newBtn?.getBoundingClientRect();
        const kanbanRect = kanbanBtn?.getBoundingClientRect();
        const headRect = railHead?.getBoundingClientRect();
-       const headIcons = document.querySelectorAll(".rail-head-actions .icon-btn").length;
+       const headActions = [...document.querySelectorAll(".rail-head-actions button")]
+         .map((button) => button.getAttribute("aria-label"));
        document.querySelector(".ws-task-row .ws-task-more")?.click();
        await new Promise((r) => setTimeout(r, 300));
        const menu = document.querySelector(".ws-task-menu");
@@ -793,7 +794,7 @@ try {
          newLabel: newBtn?.textContent?.trim() ?? null,
          kanbanLabel: kanbanBtn?.textContent?.trim() ?? null,
          kanbanBetween: Boolean(newRect && kanbanRect && headRect && newRect.bottom <= kanbanRect.top && kanbanRect.bottom <= headRect.top),
-         headIcons,
+         headActions,
          items,
          menuOnScreen,
          closedByEscape: !document.querySelector(".ws-task-menu"),
@@ -803,9 +804,10 @@ try {
   check(/新会话|New session/.test(railOps.newLabel ?? ""), `the rail has a new-session button ("${railOps.newLabel}")`);
   check(/看板|Kanban/.test(railOps.kanbanLabel ?? ""), `the rail has a Kanban entry ("${railOps.kanbanLabel}")`);
   check(railOps.kanbanBetween, "the Kanban entry sits between New session and the Workspaces heading");
-  // Two, not three: a "search" button that only navigated to the task list is
-  // gone (the brand button already goes there).
-  check(railOps.headIcons === 2, `the workspace heading carries ${railOps.headIcons} icons (filter / new)`);
+  check(
+    railOps.headActions.length === 1 && /新建工作区|New workspace/i.test(railOps.headActions[0] ?? ""),
+    `the workspace heading offers the New workspace action (${railOps.headActions.join(", ")})`,
+  );
   check(railOps.items.length === 4, `session menu offers ${railOps.items.length} actions: ${railOps.items.join(", ")}`);
   check(railOps.menuOnScreen && railOps.closedByEscape, "the session menu stays on screen and closes on Escape");
 
@@ -845,12 +847,11 @@ try {
          // five-second GET cache ages out or a write on this page invalidates it;
          // the same event a real creation fires is what makes the row appear.
          window.dispatchEvent(new Event("agentfabric:tasks-changed"));
-         const rowTitle = (r) => r.querySelector(".ws-task")?.getAttribute("title");
          const deadline = Date.now() + 12000;
          let row = null;
          while (Date.now() < deadline && !row) {
            row = [...document.querySelectorAll(".ws-task-row")]
-             .find((r) => rowTitle(r) === "rail delete probe") ?? null;
+             .find((r) => r.dataset.taskId === taskId) ?? null;
            if (!row) await new Promise((r) => setTimeout(r, 250));
          }
          if (!row) return { error: "the probe session never appeared in the rail", taskId };
@@ -2131,52 +2132,18 @@ try {
     );
   }
 
-  // 9b-1c-3. Settings shows its configuration file once, in the panel header —
-  //          not as an identical card repeated at the top of every section.
-  const settingsFile = await evaluate(
+  const settingsHeader = await evaluate(
     cdp,
     `(async () => {
-       const out = { sections: [] };
-       document.querySelector(".rail-settings")?.click();
-       const waitForPanel = async () => {
-         for (let i = 0; i < 40; i++) {
-           if (document.querySelector(".settings-header")) return true;
-           await new Promise((r) => setTimeout(r, 150));
-         }
-         return false;
-       };
-       out.opened = await waitForPanel();
-       if (out.opened) {
-         // Three well-spaced stops across the panel, rather than a burst that
-         // lands in the first page's mount.
-         for (const id of ["proxy", "harness", "about"]) {
-           history.pushState({}, "", "/settings/" + id);
-           window.dispatchEvent(new PopStateEvent("popstate"));
-           await new Promise((r) => setTimeout(r, 1100));
-           const header = document.querySelector(".settings-header");
-         out.sections.push({
-           id,
-           title: document.querySelector(".settings-page-title")?.textContent?.trim() ?? "",
-           inHeader: Boolean(header?.querySelector(".settings-file-state")),
-           inBody: document.querySelectorAll(".settings-body .settings-file-state, .settings-body .settings-filecard").length,
-           path: header?.querySelector(".settings-file-path")?.textContent?.trim() ?? "",
-           label: header?.querySelector(".settings-file-label")?.textContent?.trim() ?? "",
-         });
-         }
-       }
-       return out;
-     })()`
+      history.pushState({}, "", "/settings/general");
+      window.dispatchEvent(new PopStateEvent("popstate"));
+      await new Promise((resolve) => setTimeout(resolve, 900));
+      const header = document.querySelector(".settings-header");
+      return Array.from(header?.children ?? []).map((child) => child.className);
+    })()`
   );
-  check(
-    settingsFile.opened === true &&
-      (settingsFile.sections ?? []).length >= 3 &&
-      settingsFile.sections.every((s) => s.inHeader && s.inBody === 0 && s.path.length > 0 && s.label.length > 0) &&
-      new Set((settingsFile.sections ?? []).map((s) => s.title)).size === (settingsFile.sections ?? []).length &&
-      (settingsFile.sections ?? []).every((s) => s.title.length > 0),
-    `every settings page carries the file status once, in the header (${(settingsFile.sections ?? [])
-      .map((s) => `${s.id}:${s.inHeader ? "header" : "missing"}${s.inBody ? `+${s.inBody}dup` : ""}`)
-      .join(" ")})`
-  );
+  check(settingsHeader.length === 1 && settingsHeader[0] === "settings-close",
+    "the Settings header only contains Close");
 
   // 9b-1d. Usage: money reads as money, and the heatmap's window is a choice
   //        rather than a hard-coded 26 weeks.
@@ -3349,109 +3316,66 @@ try {
     `no page points at a page that no longer exists (${guidance.found.join(", ") || "none"})`
   );
 
-  // 9f. Closing Settings with unsaved edits asks first. Escape and the mask are
-  //     both easy to hit by accident and used to throw the edit away silently.
-  const unsaved = await evaluate(
+  // Proxy/MCP write through immediately and restore the same values after reload.
+  const autosave = await evaluate(
     cdp,
     `(async () => {
-       history.pushState({}, "", "/settings/proxy");
-       window.dispatchEvent(new PopStateEvent("popstate"));
-       await new Promise((r) => setTimeout(r, 1800));
-       const overlay = () => document.querySelector(".settings-overlay");
-       if (!overlay()) return { error: "settings panel did not open" };
-       const input = document.querySelector(".settings-body input[type=text], .settings-body input:not([type])");
-       if (!input) return { error: "no text field on the proxy page" };
-       const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, "value").set;
-       setter.call(input, "verify-dirty-host");
-       input.dispatchEvent(new Event("input", { bubbles: true }));
-       await new Promise((r) => setTimeout(r, 400));
+      const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+      const open = async (section) => {
+        history.pushState({}, "", "/settings/" + section);
+        window.dispatchEvent(new PopStateEvent("popstate"));
+        await wait(1000);
+      };
+      await open("proxy");
+      const input = document.querySelector('.settings-page input[placeholder="127.0.0.1"]');
+      const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, "value").set;
+      const readConfig = async () => (await fetch("/api/config", { cache: "no-store" })).json();
+      const original = input?.value;
+      if (!input) return { error: "proxy input unavailable" };
+      const next = original === "verify-autosave" ? "verify-autosave-alt" : "verify-autosave";
+      setter.call(input, next);
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+      await wait(800);
+      const saved = (await readConfig()).proxy?.host === next;
 
-       const asking = () => [...document.querySelectorAll(".modal")]
-         .some((m) => /未保存|Unsaved/.test(m.innerText));
+      const realFetch = window.fetch;
+      window.fetch = (input, init) => {
+        if (String(input).endsWith("/api/config") && init?.method === "PUT") {
+          return Promise.reject(new Error("verify: simulated network failure"));
+        }
+        return realFetch(input, init);
+      };
+      let reportsFailure;
+      try {
+        setter.call(input, original);
+        input.dispatchEvent(new Event("input", { bubbles: true }));
+        await wait(800);
+        reportsFailure = document.querySelector(".settings-save-row [role=alert]")?.textContent
+          .includes("verify: simulated network failure") ?? false;
+      } finally {
+        window.fetch = realFetch;
+      }
+      document.querySelector(".settings-save-row button")?.click();
+      await wait(750);
+      const recovered = ((await readConfig()).proxy?.host ?? "") === original;
 
-       window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }));
-       await new Promise((r) => setTimeout(r, 500));
-       const keptOpen = Boolean(overlay());
-       const asked = asking();
+      await open("mcp");
+      const toggle = document.querySelector(".settings-page input[type=checkbox]");
+      if (!toggle) return { saved, reportsFailure, recovered, error: "MCP toggle unavailable" };
+      const oldValue = toggle.checked;
+      toggle.click();
+      await wait(450);
+      const mcpSaved = (await readConfig()).mcp?.localHandoff === !oldValue;
+      const mcpAvailable = Boolean(document.querySelector(".settings-page code")?.textContent.endsWith("/mcp/handoff"));
+      toggle.click();
+      await wait(450);
+      return { saved, reportsFailure, recovered, mcpSaved, mcpAvailable: mcpAvailable === !oldValue };
+    })()`
+  );
+  check(autosave.saved, "editing proxy settings saves automatically");
+  check(autosave.reportsFailure && autosave.recovered, "autosave reports a network error and can retry");
+  check(autosave.mcpSaved && autosave.mcpAvailable, "changing the MCP switch saves and updates the endpoint immediately");
 
-       // Keep editing, then discard and close.
-       [...document.querySelectorAll(".modal button")]
-         .find((b) => /继续编辑|Keep editing/.test(b.textContent))?.click();
-       await new Promise((r) => setTimeout(r, 400));
-       const stillEditing = Boolean(overlay());
-       window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }));
-       await new Promise((r) => setTimeout(r, 400));
-       [...document.querySelectorAll(".modal button")]
-         .find((b) => /丢弃并关闭|Discard and close/.test(b.textContent))?.click();
-       await new Promise((r) => setTimeout(r, 600));
-       const closed = !overlay();
-       return { asked, keptOpen, stillEditing, closed };
-     })()`
-  );
-  if (unsaved.error) failures.push(`unsaved-changes guard: ${unsaved.error}`);
-  check(
-    unsaved.asked === true && unsaved.keptOpen === true,
-    `closing Settings with edits asks instead of discarding (${unsaved.asked}, kept open: ${unsaved.keptOpen})`
-  );
-  check(unsaved.stillEditing === true, "\"Keep editing\" leaves the panel open");
-  check(unsaved.closed === true, "\"Discard and close\" closes the panel");
-
-  // 9e. A failed settings save says so where the click happened. Each editable
-  //     page's save used to end in `try/finally` with no `catch`: the request
-  //     failed, the panel's banner was hidden behind the section, and Save
-  //     looked like it had worked while the file was never written. The PUT is
-  //     failed here by rejecting it in the page, which is the only way to reach
-  //     this path without corrupting a real config.
-  const saveFailure = await evaluate(
-    cdp,
-    `(async () => {
-       const originalFetch = window.fetch;
-       window.fetch = (input, init) => {
-         const url = typeof input === "string" ? input : input?.url ?? "";
-         const method = (init?.method ?? "GET").toUpperCase();
-         if (url.endsWith("/api/config") && method !== "GET") {
-           return Promise.reject(new Error("verify: simulated network failure"));
-         }
-         return originalFetch(input, init);
-       };
-       try {
-         history.pushState({}, "", "/settings/proxy");
-         window.dispatchEvent(new PopStateEvent("popstate"));
-         await new Promise((r) => setTimeout(r, 1400));
-         const input = document.querySelector('.settings-page input[placeholder="127.0.0.1"]');
-         const initialValue = input?.value;
-         const setValue = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, "value").set;
-         if (input) {
-           setValue.call(input, initialValue === "127.0.0.2" ? "127.0.0.3" : "127.0.0.2");
-           input.dispatchEvent(new Event("input", { bubbles: true }));
-         }
-         await new Promise((r) => setTimeout(r, 500));
-         const saveBtn = [...document.querySelectorAll(".settings-page .settings-save-row button")]
-           .find((b) => b.classList.contains("btn-primary"));
-         const enabled = saveBtn ? !saveBtn.disabled : false;
-         saveBtn?.click();
-         await new Promise((r) => setTimeout(r, 1200));
-         const banner = document.querySelector(".settings-save-row .settings-error-line");
-         const out = {
-           saveEnabled: enabled,
-           bannerText: (banner?.textContent ?? "").trim(),
-           role: banner?.getAttribute("role") ?? null,
-         };
-         if (input) {
-           setValue.call(input, initialValue);
-           input.dispatchEvent(new Event("input", { bubbles: true }));
-         }
-         return out;
-       } finally {
-         window.fetch = originalFetch;
-       }
-     })()`
-  );
-  check(saveFailure.saveEnabled, "a settings page can be saved once a field changes");
-  check(
-    saveFailure.role === "alert" && /没有保存成功|Not saved/.test(saveFailure.bannerText ?? ""),
-    `a failed settings save reports itself next to the Save button (${JSON.stringify(saveFailure.bannerText?.slice(0, 80))})`
-  );
 
   // 10. A terminal session actually spawns a PTY process inside the bundle.
   //     (The UI half: the board's project list — the shared Project collection —

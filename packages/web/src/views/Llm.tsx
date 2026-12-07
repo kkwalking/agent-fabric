@@ -1,4 +1,5 @@
-import { useEffect, useRef, useState } from "react";
+import { SettingsDirtyContext, useAutosave } from "../settingsAutosave";
+import { useContext, useEffect, useRef, useState } from "react";
 import { del, get, post, put } from "../api";
 import { useAsync, clickableRow, ErrorBox, Icon, Modal } from "../components";
 import { useT } from "../i18n-react";
@@ -261,12 +262,22 @@ function ProviderEditor({
   const hydratedFor = useRef<string | null>(null);
 
   const effectiveId = providerId ?? createdId;
+  const reportDirty = useContext(SettingsDirtyContext);
+  const [savedKey, setSavedKey] = useState<string | null>(null);
+  const editable = { ...form, apiKey: revealedSavedKey ? "" : form.apiKey };
+  const formKey = JSON.stringify(editable);
+  const dirty = Boolean(providerId && savedKey !== null && savedKey !== formKey);
+
+  useEffect(() => {
+    reportDirty?.(dirty);
+    return () => reportDirty?.(false);
+  }, [dirty, reportDirty]);
 
   useEffect(() => {
     const p = existing.data;
     if (p && hydratedFor.current !== p.id) {
       hydratedFor.current = p.id;
-      setForm({
+      const initial = {
         name: p.name ?? "",
         remark: p.remark ?? "",
         website: p.website ?? "",
@@ -274,7 +285,9 @@ function ProviderEditor({
         baseUrl: p.baseUrl ?? "",
         apiKey: "",
         headers: p.headers && Object.keys(p.headers).length > 0 ? JSON.stringify(p.headers, null, 2) : "",
-      });
+      };
+      setForm(initial);
+      setSavedKey(JSON.stringify(initial));
     }
   }, [existing.data]);
 
@@ -350,7 +363,7 @@ function ProviderEditor({
         baseUrl: form.baseUrl,
         headers,
       };
-      if (form.apiKey.trim()) body.apiKey = form.apiKey.trim();
+      if (editable.apiKey.trim()) body.apiKey = editable.apiKey.trim();
       if (providerId) {
         await put(`/api/providers/${providerId}`, body);
       } else {
@@ -358,7 +371,8 @@ function ProviderEditor({
         setCreatedId(created.id);
         onOpened(created.id);
       }
-      setForm((f) => ({ ...f, apiKey: "" }));
+      if (providerId) setSavedKey(JSON.stringify({ ...editable, apiKey: "" }));
+      setForm((f) => f.apiKey === form.apiKey ? { ...f, apiKey: "" } : f);
       setSavedMsg(true);
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
@@ -367,18 +381,25 @@ function ProviderEditor({
     }
   };
 
+  useAutosave(dirty ? formKey : null, saving, () => void save());
+
   return (
     <div>
       {/* 吸顶头：保存与结果反馈都在这一条上，滚到页面任何位置都可见。 */}
       <div className="editor-head">
         <div className="editor-head-bar">
-          <button className="back-btn" onClick={onBack} title={t("llm.editor.back")}>
+          <button className="back-btn" onClick={onBack} disabled={dirty || saving} title={t("llm.editor.back")}>
             <Icon name="arrowLeft" size={17} />
           </button>
           <h1>{isNew ? t("llm.editor.new") : t("llm.editor.edit")}</h1>
           <span className="right">
             {savedMsg && <span className="muted">{t("common.saved")}</span>}
-            <button className="primary" disabled={saving} onClick={save}>{saving ? t("common.saving") : t("common.save")}</button>
+            {!isNew && saving && <span className="muted" role="status">{t("common.saving")}</span>}
+            {(isNew || (dirty && error)) && (
+              <button className="primary" disabled={saving} onClick={save}>
+                {t(saving ? "common.saving" : isNew ? "common.save" : "settings.retrySave")}
+              </button>
+            )}
           </span>
         </div>
         <ErrorBox message={error} />
