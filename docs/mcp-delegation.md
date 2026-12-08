@@ -27,7 +27,7 @@ MCP 默认关闭。可以在设置中启用本机 Handoff 入口，或为派单�
 ```
 
 - `list_workspaces` 无参数，返回 `workspaces` 和可用的 `harnesses`。
-- `generate_handoff` 传 `workspaceId`、`harness` 和原生 `sessionId` 或执行主机的绝对 `sessionPath`（二选一），可选 `targetHarness`。支持 `codex`、`claude-code`、`pi`，并核对原生会话的工作目录。短历史可直接导出，需要压缩时使用主机配置的 `handoff.modelId`。结果在 `structuredContent.handoffText`。Markdown 不写入 Handoff 列表。
+- `generate_handoff` 传 `workspaceId`、`harness` 和原生 `sessionId` 或执行主机的绝对 `sessionPath`（二选一），可选 `targetHarness`。支持 `codex`、`claude-code`、`pi`，并核对原生会话的工作目录。短历史可直接导出，需要压缩时使用主机配置的 `handoff.modelId`。结果在 `structuredContent.handoffText`，其中 `Workspace` 小节包含已校验的原会话绝对工作目录。Markdown 不写入 Handoff 列表。
 - `list_handoffs` 可选传 `taskId` 和 `limit`（默认 50，上限 100）。`structuredContent.handoffs` 按最新优先，包含已保存记录的 ID 和元数据。
 - `get_handoff` 传 `handoffId`，从 `structuredContent.handoffText` 读取。刚生成的临时 Markdown 直接从 `generate_handoff` 的响应读取。
 
@@ -51,6 +51,38 @@ fabric_rpc tools/call '{"name":"get_handoff","arguments":{"handoffId":"hoff_exam
 ```
 
 工具错误通过 `result.isError` 和 `result.structuredContent.code` 返回，协议错误通过顶层 `error` 返回。
+
+
+## 同网段 Handoff 入口
+
+在执行主机的 `mcp-delegation.json` 中加入 `"handoffLan": { "host": "192.168.1.20", "port": 7378 }` 后重启 Fabric。替换为该主机网卡的私有 IPv4 地址和独立端口。保留原有的 `tokenSha256`、`workspaceIds`、`sessionWorkspaceIds` 和 `harnesses`。
+
+同网段客户端使用 Streamable HTTP 连接 `http://192.168.1.20:7378/mcp/handoff`，提供与 `/mcp` 相同的 `Authorization: Bearer <原始 Token>`。可复用上文 `fabric_rpc` 示例，替换地址并给 curl 添加认证头。调用 `tools/list` 后调用 `generate_handoff`，参数与本机示例一致，结果从 `result.structuredContent.handoffText` 读取。
+
+局域网端口只提供生成和返回 Markdown。工作台、派单、续发和已保存的 Handoff 仍在各自现有入口。局域网默认关闭，移除 `handoffLan` 并重启即可关闭。HTTP 不加密，仅用于受信任的局域网。
+
+## 6. 外部 Agent 单次派单入口
+
+`/mcp/agent` 是给外部 Agent 的独立入口，和上面的 `/mcp` 共用同一份 `mcp-delegation.json`、Token 与工作区授权。它只开放三个工具：`list_workspaces`、`submit_task`、`get_task`。
+
+| 能力 | `/mcp/agent` |
+| --- | --- |
+| 发现授权工作区和 Runtime | `list_workspaces` |
+| 提交一次 `goal` | `submit_task`，每个 Task 只接受一次 goal |
+| 轮询状态并取结果 | `get_task`，用返回的 `runId` |
+| Runtime | 仅 Codex、Claude Code、Pi |
+| 多轮协作、`continue`、`resume` | 不提供 |
+| 模型或审批模式等执行选项 | 不提供；传入 `harnessModel` 会被拒绝 |
+| 事件流、中间进度、`list_tasks` | 不提供，只能轮询 |
+| `cancel_task`、Handoff 工具 | 不提供 |
+
+入口内置一份 `delegate-to-fabric` Skill。支持 Skills 扩展的客户端用 `skills/list` 找到它，`skills/get` 读元数据，再用 `resources/read` 读正文；旧客户端直接 `resources/list` 找到 `skill://delegate-to-fabric/SKILL.md` 后 `resources/read`。两条路径返回同一份正文。
+
+```sh
+AGENT_MCP_URL='http://127.0.0.1:7377/mcp/agent'
+```
+
+客户端连接方式与第 2 节相同，只把 URL 换成 `/mcp/agent`。派单流程按 Skill 正文：`list_workspaces` → `submit_task` → 保存 `runId` → 循环 `get_task` 到终态。请求超时或响应丢失时，用原来的 `requestId` 和相同参数重试；换新的 `requestId` 会创建新任务。
 
 
 ## 1. 在执行主机开启 MCP

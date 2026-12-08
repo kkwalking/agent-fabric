@@ -180,6 +180,94 @@ test("delegates real adapter runs through HTTP to Codex, Claude Code and Pi fixt
   }
 });
 
+test("agent endpoint dispatches one goal per task and rejects collaboration, options and other runtimes", { timeout: 40_000 }, async () => {
+  const fx = makeFixtures();
+  const restore = useBins(fx, { PI_CODING_AGENT_DIR: join(fx.dir, "pi-state"), FAKE_PI_SLEEP_MS: "600" });
+  const dataDir = join(fx.dir, "fabric");
+  let server: Awaited<ReturnType<typeof start>> | undefined;
+  try {
+    mkdirSync(join(fx.dir, "visible"));
+    const store = await Store.open(dataDir);
+    const workspace = await new WorkspaceService(store).create({ type: "local", name: "Visible", path: join(fx.dir, "visible") });
+    const runtimes = hostHarnessCatalog().list().filter((r) => r.enabled);
+    const allowed = runtimes.filter((r) => ["codex", "claude-code", "pi"].includes(r.kind));
+    assert.equal(allowed.length, 3);
+    writeFileSync(join(dataDir, "mcp-delegation.json"), JSON.stringify({
+      tokenSha256: sha256(token), workspaceIds: [workspace.id], harnesses: allowed.map((r) => r.id),
+      sessionWorkspaceIds: [workspace.id],
+    }), { mode: 0o600 });
+    server = await start(dataDir);
+    const agentPath = "/mcp/agent";
+    const rpcAgent = (method: string, params: Record<string, unknown> = {}, options: Record<string, unknown> = {}) =>
+      rpc(server!.base, method, params, { path: agentPath, ...options });
+    const callAgent = async (name: string, args?: object) => {
+      const response = await rpcAgent("tools/call", callParams(name, args ?? {}), { modern: true });
+      assert.equal(response.status, 200);
+      return response.body.result;
+    };
+
+    assert.equal((await rpcAgent("tools/list", {}, { authorization: null })).status, 401);
+    assert.equal((await rpcAgent("tools/list", {}, { headers: { Origin: "https://example.invalid" } })).status, 403);
+    const tools = (await rpcAgent("tools/list", {}, { modern: true })).body.result.tools;
+    assert.deepEqual(tools.map((tool: { name: string }) => tool.name), ["list_workspaces", "submit_task", "get_task"]);
+    assert.equal(tools[1].inputSchema.properties.harnessModel, undefined);
+    assert.deepEqual((await rpcAgent("tools/call", callParams("cancel_task", { runId: "x" }))).body.error.code, -32602);
+    for (const name of ["continue_session", "list_sessions", "generate_handoff", "list_handoffs", "get_handoff"]) {
+      assert.equal((await rpcAgent("tools/call", callParams(name, {}))).body.error.code, -32602, name);
+    }
+    const plainResources = await rpcAgent("resources/list", {}, { modern: true });
+    assert.deepEqual(plainResources.body.result.resources.map((entry: { uri: string }) => entry.uri), [skillUri]);
+
+    const discovery = (await rpcAgent("server/discover", {}, { modern: true })).body.result;
+    assert.deepEqual(discovery.capabilities.extensions, { [prefix + "skills"]: {} });
+    const skillCaps = { extensions: { [prefix + "skills"]: {} } };
+    const listedSkill = (await rpcAgent("skills/list", {}, { modern: true, capabilities: skillCaps })).body.result.skills[0];
+    assert.equal(listedSkill.uri, skillUri);
+    const readSkill = await rpcAgent("resources/read", { uri: skillUri }, { modern: true, capabilities: skillCaps });
+    assert.match(readSkill.body.result.contents[0].text, /\/mcp\/agent/);
+
+    const inventory = (await callAgent("list_workspaces")).structuredContent;
+    assert.deepEqual(inventory.workspaces, [{ id: workspace.id, name: "Visible" }]);
+    assert.deepEqual(inventory.sessionWorkspaceIds, [workspace.id]);
+    assert.deepEqual(inventory.harnesses.map((r: { kind: string }) => r.kind).sort(), ["claude-code", "codex", "pi"]);
+
+    const base = { workspaceId: workspace.id, harness: allowed[0].id, requestId: "agent-1", goal: "Summarize the fixture." };
+    assert.equal((await callAgent("submit_task", { ...base, harnessModel: "any/model" })).structuredContent.code, "invalid-arguments");
+    assert.equal((await callAgent("submit_task", { ...base, cwd: "/tmp" })).structuredContent.code, "invalid-arguments");
+    const other = runtimes.find((r) => r.kind !== "codex" && !allowed.some((a) => a.id === r.id));
+    if (other) assert.equal((await callAgent("submit_task", { ...base, harness: other.id })).structuredContent.code, "runtime-not-allowed");
+
+    const settled = async (runId: string) => {
+      for (let i = 0; i < 200; i++) {
+        const result = (await callAgent("get_task", { runId })).structuredContent;
+        if (!["pending", "starting", "running"].includes(result.status)) return result;
+        await delay(50);
+      }
+      assert.fail("Run did not reach a terminal state");
+    };
+    for (const runtime of allowed) {
+      const args = { ...base, requestId: "agent-" + runtime.kind, harness: runtime.id };
+      const [first, retry] = await Promise.all([callAgent("submit_task", args), callAgent("submit_task", args)]);
+      assert.ok(first.structuredContent.runId, JSON.stringify(first));
+      assert.equal(first.structuredContent.runId, retry.structuredContent.runId);
+      assert.equal((await callAgent("submit_task", { ...args, goal: "Different" })).structuredContent.code, "request-id-conflict");
+      const done = await settled(first.structuredContent.runId);
+      assert.equal(done.status, "completed", JSON.stringify(done));
+      assert.match(done.answer, runtime.kind === "pi" ? /^pi fresh session/ : /^(codex|claude) ok:/);
+    }
+    await server.close(); server = undefined;
+    server = await start(dataDir);
+    const replay = (await rpc(server.base, "tools/call", callParams("get_task", { runId: "run_mcp_missing" }), { path: agentPath })).body.result;
+    assert.equal(replay.structuredContent.code, "run-not-found");
+  } finally {
+    await server?.close();
+    restore();
+    rmSync(fx.dir, { recursive: true, force: true });
+  }
+});
+
+
+
 const tasksCaps = { extensions: { [prefix + "tasks"]: {} } };
 const formCaps = { elicitation: { form: {} } };
 const bothCaps = { ...tasksCaps, ...formCaps };
@@ -624,6 +712,13 @@ test("scoped session tools resume the existing native session and export a trans
     await server.close();
     server = undefined;
 
+    const lanHost = process.env.FABRIC_TEST_LAN_HOST;
+    const lanPort = Number(process.env.FABRIC_TEST_LAN_PORT ?? 17839);
+    if (lanHost) {
+      f.writeConfig({ workspaceIds: [f.workspace.id, f.hidden.id], sessionWorkspaceIds: [f.workspace.id],
+        handoffLan: { host: lanHost, port: lanPort } });
+    }
+
     const store = await Store.open(f.dataDir);
     const saved = await new HandoffService(store).create({
       taskId: first.task.id, fromRunId: id, workspaceId: f.workspace.id,
@@ -631,6 +726,28 @@ test("scoped session tools resume the existing native session and export a trans
     });
     server = await start(f.dataDir);
     assert.equal((await call("continue_session", input)).structuredContent.runId, id, "retry survives restart");
+    if (lanHost) {
+      const lanBase = `http://${lanHost}:${lanPort}`;
+      assert.equal((await rpc(lanBase, "tools/list", {}, noAuth)).status, 401);
+      assert.equal((await rpc(lanBase, "tools/list", {}, { path: localPath, authorization: "Bearer " + "z".repeat(64) })).status, 401);
+      assert.equal((await rpc(lanBase, "tools/list", {}, { path: localPath, headers: { Origin: lanBase } })).status, 403);
+      const discovery = await rpc(lanBase, "tools/list", {}, { path: localPath });
+      assert.deepEqual(discovery.body.result.tools.map((tool: { name: string }) => tool.name), ["generate_handoff"]);
+      for (const name of ["submit_task", "continue_session", "list_handoffs", "get_handoff"]) {
+        const response = await rpc(lanBase, "tools/call", callParams(name, {}), { path: localPath });
+        assert.equal(response.body.error.code, -32602);
+      }
+      const wrongWorkspace = await rpc(lanBase, "tools/call", callParams("generate_handoff", {
+        ...scope, workspaceId: f.hidden.id, sessionPath: hiddenPath,
+      }), { path: localPath });
+      assert.equal(wrongWorkspace.body.result.structuredContent.code, "workspace-not-allowed");
+      const exported = await rpc(lanBase, "tools/call", callParams("generate_handoff", { ...scope, sessionId }), { path: localPath });
+      assert.equal(exported.body.result.structuredContent.handoffText, byId.structuredContent.handoffText);
+      const exportedByPath = await rpc(lanBase, "tools/call", callParams("generate_handoff", { ...scope, sessionPath: path }), { path: localPath });
+      assert.equal(exportedByPath.body.result.structuredContent.handoffText, exported.body.result.structuredContent.handoffText);
+      assert.equal((await fetch(lanBase + "/api/health")).status, 404);
+      assert.equal((await fetch(lanBase + "/mcp")).status, 404);
+    }
     const saveMcp = (localHandoff: boolean | string) => fetch(server!.base + "/api/config", {
       method: "PUT",
       headers: { Authorization: `Bearer ${server!.admin}`, "Content-Type": "application/json" },
@@ -664,6 +781,10 @@ test("scoped session tools resume the existing native session and export a trans
       .some((workspace: { id: string }) => workspace.id === f.workspace.id));
     const localExport = (await localCall("generate_handoff", { ...scope, sessionId })).result;
     assert.match(localExport.structuredContent.handoffText, /Inspect the fixture output format/);
+    assert.ok(localExport.structuredContent.handoffText.includes(
+      `Original session working directory on the source host: ${JSON.stringify(f.workspace.path)}`,
+    ));
+    assert.ok(!byId.structuredContent.handoffText.includes(f.workspace.path!));
     assert.equal((await localCall("generate_handoff", { ...scope, sessionPath: hiddenPath })).result.isError, true);
     const savedRows = (await localCall("list_handoffs", { taskId: first.task.id, limit: 1 })).result.structuredContent.handoffs;
     assert.deepEqual(savedRows.map((handoff: { id: string }) => handoff.id), [saved.id]);
@@ -672,6 +793,9 @@ test("scoped session tools resume the existing native session and export a trans
     assert.equal((await localCall("get_handoff", { handoffId: "missing" })).result.structuredContent.code, "handoff-not-found");
     await server.close();
     server = undefined;
+    if (lanHost) {
+      await assert.rejects(rpc(`http://${lanHost}:${lanPort}`, "tools/list", {}, { path: localPath }));
+    }
     server = await start(f.dataDir);
     assert.equal((await rpc(server.base, "tools/list", {}, noAuth)).status, 200, "the switch survives restart");
     assert.equal((await saveMcp(false)).status, 200);

@@ -1471,7 +1471,7 @@ export class RunService {
     { workspaceId, harness, sessionId, sessionPath, targetHarness }: {
       workspaceId: ID; harness: string; sessionId?: string; sessionPath?: string; targetHarness?: string;
     },
-    { signal }: { signal?: AbortSignal } = {},
+    { signal, includeSourceWorkingDirectory = false }: { signal?: AbortSignal; includeSourceWorkingDirectory?: boolean } = {},
   ): Promise<{ handoffText: string }> {
     signal?.throwIfAborted();
     if (Boolean(sessionId) === Boolean(sessionPath) ||
@@ -1561,7 +1561,7 @@ export class RunService {
         fromRuntimeKind: runtime.kind, fromRuntimeName: runtime.name,
         toHarness: target?.id, toRuntimeKind: target?.kind, toRuntimeName: target?.name,
         source: "agentfabric", content: result.content, artifactIds: [], createdAt: stamp,
-      }));
+      }, { sourceWorkingDirectory: includeSourceWorkingDirectory ? detail.cwd : undefined }));
       if (Buffer.byteLength(handoffText) > 512 * 1024) throw new HandoffUnavailableError("the exported handoff exceeds the response limit");
       return { handoffText };
     } catch (error) {

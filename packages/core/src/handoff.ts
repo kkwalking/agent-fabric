@@ -192,7 +192,7 @@ export function buildAssistedHandoffContent(input: AssistedHandoffInput): Handof
  * briefs) keep the structured-field rendering: their content is a set of
  * independent fields, not a transcript.
  */
-export function renderHandoffBody(handoff: Handoff): string {
+export function renderHandoffBody(handoff: Handoff, { sourceWorkingDirectory }: { sourceWorkingDirectory?: string } = {}): string {
   const c = handoff.content;
   const bundle = c.contextBundle;
   const delta = Boolean(handoff.generation?.parkedThroughRunId);
@@ -245,12 +245,18 @@ export function renderHandoffBody(handoff: Handoff): string {
     );
   }
 
-  lines.push(
-    ``,
-    `# Workspace`,
-    c.workspaceStatus ?? "No workspace was attached to the previous run.",
-    `This shared workspace is your current working directory: every relative path in the handoff below refers to it. Do not assume another directory is the project. The workspace is the AUTHORITATIVE current state — for past edits to files that still exist here, re-read the file instead of trusting historical edit bodies.`
-  );
+  lines.push("", "# Workspace");
+  if (sourceWorkingDirectory) {
+    lines.push(
+      `Original session working directory on the source host: ${JSON.stringify(sourceWorkingDirectory)}`,
+      "Relative paths in the handoff refer to that directory. If continuing on another host, use the corresponding workspace.",
+    );
+  } else {
+    lines.push(
+      c.workspaceStatus ?? "No workspace was attached to the previous run.",
+      `This shared workspace is your current working directory: every relative path in the handoff below refers to it. Do not assume another directory is the project. The workspace is the AUTHORITATIVE current state — for past edits to files that still exist here, re-read the file instead of trusting historical edit bodies.`,
+    );
+  }
   const metadata = formatHandoffMetadataSections({
     previousRunResult: c.previousRunResult,
     artifacts: c.artifacts,

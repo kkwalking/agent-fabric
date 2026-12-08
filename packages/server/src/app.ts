@@ -48,8 +48,8 @@ import {
   type WorkspaceLock,
   KanbanService,
 } from "@agentfabric/core";
-import { authorized as delegationAuthorized, loadDelegation } from "./delegation.js";
-import { loadDelegationSkills, registerDelegationMcp } from "./delegation-mcp.js";
+import { authorized as delegationAuthorized, handoffExporter, loadDelegation } from "./delegation.js";
+import { loadDelegationSkills, registerDelegationMcp, startHandoffLan } from "./delegation-mcp.js";
 import { loadOrCreateToken, requireToken, TOKEN_COOKIE } from "./auth.js";
 import {
   CONFIG_SCHEMA,
@@ -607,8 +607,10 @@ export async function createServer(options: ServerOptions): Promise<ServerHandle
   purgeTimer.unref();
 
   const app = express();
-  const mcpFiles = registerDelegationMcp(app, delegation, { tasks, runs, runtimes: harnesses, workspaces },
-    store, delegationSkills, { handoffs, workspaces, enabled: () => store.config().mcp?.localHandoff === true });
+  const mcpServices = { tasks, runs, runtimes: harnesses, workspaces };
+  const exportHandoff = handoffExporter(runs);
+  const mcpFiles = registerDelegationMcp(app, delegation, mcpServices, store, delegationSkills,
+    { handoffs, workspaces, enabled: () => store.config().mcp?.localHandoff === true }, exportHandoff);
   app.use(cors(corsOptions));
   app.use(express.json({ limit: "10mb" }));
 
@@ -1923,6 +1925,7 @@ export async function createServer(options: ServerOptions): Promise<ServerHandle
   const remote = await makeRemoteGateway(options.dataDir, { tasks, runs, runtimes: harnesses, workspaces });
   const closeRemote = remote?.connect();
   let stopDesktop: (() => void) | undefined;
+  let handoffLan: Awaited<ReturnType<typeof startHandoffLan>> | undefined;
   let stopped = false;
   const shutdown = (): void => {
     if (stopped) return;
@@ -1931,6 +1934,8 @@ export async function createServer(options: ServerOptions): Promise<ServerHandle
     stopDesktop?.();
     clearInterval(purgeTimer);
     mcpFiles?.close();
+    handoffLan?.close();
+    handoffLan?.closeAllConnections();
     titleJobs.stop();
     for (const res of taskTitleStreams) res.end();
     if (onLog) console.log = consoleLog;
@@ -1949,20 +1954,26 @@ export async function createServer(options: ServerOptions): Promise<ServerHandle
   };
 
   const upgrade = createKanbanUpgradeHandler({ token, runtime: kanbanRuntime });
+  try {
+    if (delegation?.handoffLan) handoffLan = await startHandoffLan(delegation, mcpServices, store, exportHandoff);
+  } catch (error) {
+    shutdown();
+    throw error;
+  }
   if (options.port !== undefined) {
     const listenPort = options.port;
     // An explicit HTTP server (rather than `app.listen`) so the kanban
     // terminal websocket shares the same port and auth token (v13 §5.1).
     const server = createHttpServer(app);
     server.on("upgrade", upgrade);
-    await new Promise<void>((resolve, reject) => {
-      server.once("error", reject);
-      server.listen(listenPort, "127.0.0.1", () => {
-        server.off("error", reject);
-        resolve();
-      });
-    });
     try {
+      await new Promise<void>((resolve, reject) => {
+        server.once("error", reject);
+        server.listen(listenPort, "127.0.0.1", () => {
+          server.off("error", reject);
+          resolve();
+        });
+      });
       const address = server.address();
       if (address && typeof address !== "string") stopDesktop = await connectDesktopHost(options.dataDir, address.port);
     } catch (error) {

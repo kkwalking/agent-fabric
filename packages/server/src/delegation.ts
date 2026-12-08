@@ -1,5 +1,6 @@
 import { createHash, timingSafeEqual } from "node:crypto";
 import { readFile } from "node:fs/promises";
+import { BlockList } from "node:net";
 import { isAbsolute, join } from "node:path";
 import { sessionToolsFor } from "./delegation-sessions.js";
 import { DomainError, HandoffUnavailableError, isRetiredRuntime, validateNativeModel, type Run, type RunService, type HarnessCatalog, type TaskService, type WorkspaceService } from "@agentfabric/core";
@@ -11,7 +12,7 @@ export const object = (value: unknown): value is Record<string, unknown> =>
   typeof value === "object" && value !== null && !Array.isArray(value);
 const identifier = /^[a-zA-Z0-9_-]{1,128}$/;
 const nativeSessionIdentifier = /^[A-Za-z0-9][A-Za-z0-9._-]{0,255}$/;
-export type Delegation = { tokenSha256: string; workspaceIds: string[]; harnesses: string[]; sessionWorkspaceIds?: string[]; skillsDir?: string; fileUploads?: boolean };
+export type Delegation = { tokenSha256: string; workspaceIds: string[]; harnesses: string[]; sessionWorkspaceIds?: string[]; skillsDir?: string; fileUploads?: boolean; handoffLan?: { host: string; port: number } };
 export type SubmitArgs = { workspaceId: string; harness: string; harnessModel?: string; requestId: string; goal: string };
 export type Services = {
   tasks: Pick<TaskService, "get" | "getLive" | "list">;
@@ -31,7 +32,7 @@ export async function loadDelegation(dataDir: string): Promise<Delegation | unde
   const ids = (value: unknown): value is string[] =>
     Array.isArray(value) && value.length > 0 && value.every((id) => typeof id === "string" && identifier.test(id))
       && new Set(value).size === value.length;
-  if (!object(config) || Object.keys(config).some((key) => !["tokenSha256", "workspaceIds", "harnesses", "sessionWorkspaceIds", "skillsDir", "fileUploads"].includes(key)) ||
+  if (!object(config) || Object.keys(config).some((key) => !["tokenSha256", "workspaceIds", "harnesses", "sessionWorkspaceIds", "skillsDir", "fileUploads", "handoffLan"].includes(key)) ||
     typeof config.tokenSha256 !== "string" || !/^[a-f0-9]{64}$/.test(config.tokenSha256) ||
     !ids(config.workspaceIds) || !ids(config.harnesses) || !config.harnesses.every(h => kinds.some(kind => h === kind))) {
     throw new Error("mcp-delegation.json requires tokenSha256, workspaceIds and harnesses");
@@ -46,6 +47,20 @@ export async function loadDelegation(dataDir: string): Promise<Delegation | unde
   }
   if (fileUploads !== undefined && typeof fileUploads !== "boolean") {
     throw Object.assign(new Error("mcp-delegation.json fileUploads must be a boolean"), { code: "mcp-files-config-invalid" });
+  }
+  const { handoffLan } = config;
+  if (handoffLan !== undefined) {
+    const privateNetworks = new BlockList();
+    privateNetworks.addSubnet("10.0.0.0", 8);
+    privateNetworks.addSubnet("172.16.0.0", 12);
+    privateNetworks.addSubnet("192.168.0.0", 16);
+    if (!sessionWorkspaceIds || !object(handoffLan) || Object.keys(handoffLan).some((key) => key !== "host" && key !== "port") ||
+        typeof handoffLan.host !== "string" || !privateNetworks.check(handoffLan.host) ||
+        typeof handoffLan.port !== "number" || !Number.isInteger(handoffLan.port) || handoffLan.port < 1024 || handoffLan.port > 65535) {
+      throw new Error("handoffLan requires sessionWorkspaceIds, a private IPv4 host and a port from 1024 to 65535");
+    }
+    return { tokenSha256, workspaceIds, harnesses, sessionWorkspaceIds, skillsDir, fileUploads,
+      handoffLan: { host: handoffLan.host, port: handoffLan.port } };
   }
   return { tokenSha256, workspaceIds, harnesses, sessionWorkspaceIds, skillsDir, fileUploads };
 }
@@ -84,6 +99,25 @@ export const delegationTools = Object.entries(definitions).map(([name, { descrip
     additionalProperties: false,
   },
 }));
+
+const agentToolNames = ["list_workspaces", "submit_task", "get_task"] as const;
+/** The Agent endpoint offers single-goal dispatch only: no cancellation, no
+ * session tools, and no execution options such as harnessModel. */
+export const agentDelegationTools = [
+  delegationTools.find((tool) => tool.name === "list_workspaces")!,
+  {
+    name: "submit_task",
+    description: "Submit one goal to an authorized workspace. A task accepts exactly one goal and returns runId immediately.",
+    inputSchema: {
+      type: "object", additionalProperties: false,
+      properties: { workspaceId: fields.workspaceId, harness: fields.harness, requestId: fields.requestId, goal: fields.goal },
+      required: ["workspaceId", "harness", "requestId", "goal"],
+    },
+  },
+  delegationTools.find((tool) => tool.name === "get_task")!,
+];
+export const isAgentTool = (name: unknown): name is (typeof agentToolNames)[number] =>
+  typeof name === "string" && (agentToolNames as readonly string[]).includes(name);
 
 const sessionToolDefinitions = {
   list_sessions: {
@@ -178,11 +212,11 @@ export const runIsActive = (run: Run) => active.has(run.status);
 
 export function handoffExporter(runs: Pick<Services["runs"], "exportNativeHandoff">) {
   let exporting = 0;
-  return async (args: ReturnType<typeof nativeHandoffArgs>, signal?: AbortSignal) => {
+  return async (args: ReturnType<typeof nativeHandoffArgs>, signal?: AbortSignal, includeSourceWorkingDirectory = false) => {
     if (exporting >= 2) throw new ToolError("handoff-busy", "Two Handoff exports are already running. Try again after one finishes.");
     exporting++;
     try {
-      const result = await runs.exportNativeHandoff(args, { signal });
+      const result = await runs.exportNativeHandoff(args, { signal, includeSourceWorkingDirectory });
       if (Buffer.byteLength(result.handoffText, "utf8") > 1024 * 1024) {
         throw new ToolError("handoff-too-large", "The generated Handoff exceeded the MCP response size limit.");
       }
@@ -221,8 +255,11 @@ export function delegationToolsFor(config: Delegation, services: Services, expor
     return run;
   }
 
-  function prepare(inputs: unknown): SubmitArgs {
+  function prepare(inputs: unknown, allowModel = true): SubmitArgs {
     const { workspaceId, harness, requestId, goal } = toolArgs("submit_task", inputs);
+    if (!allowModel && object(inputs) && inputs.harnessModel !== undefined) {
+      throw new ToolError("invalid-arguments", "This endpoint accepts no execution options. Submit only workspaceId, harness, requestId and goal.");
+    }
     if (!workspace(workspaceId)) throw new ToolError("workspace-not-allowed", "Select an authorized workspace from list_workspaces.");
     workspaces.requireUsable(workspaceId);
     const selected = runtime(harness);
@@ -230,15 +267,15 @@ export function delegationToolsFor(config: Delegation, services: Services, expor
     if (isRetiredRuntime(selected)) {
       throw new ToolError("runtime-unavailable", "Select an allowed Harness from list_workspaces.");
     }
-    const rawModel = object(inputs) ? inputs.harnessModel : undefined;
+    const rawModel = allowModel && object(inputs) ? inputs.harnessModel : undefined;
     let harnessModel: string | undefined;
     try { harnessModel = validateNativeModel(rawModel); }
     catch { throw new ToolError("invalid-arguments", "harnessModel must be an exact model identifier."); }
     return { workspaceId, harness, harnessModel, requestId, goal };
   }
 
-  async function submit(inputs: unknown, confirmationTaskId?: string, bindOwner = false): Promise<Run> {
-    const args = prepare(inputs);
+  async function submit(inputs: unknown, confirmationTaskId?: string, bindOwner = false, allowModel = true): Promise<Run> {
+    const args = prepare(inputs, allowModel);
     const { workspaceId, harness, harnessModel, requestId, goal } = args;
     const key = delegationKey(requestId, confirmationTaskId);
     const taskId = `task_mcp_${key}`;
@@ -292,9 +329,9 @@ export function delegationToolsFor(config: Delegation, services: Services, expor
     }
   }
 
-  async function call(name: ToolName, inputs: unknown) {
+  async function call(name: ToolName, inputs: unknown, allowModel = true) {
     try {
-      if (name === "submit_task") return toolResult(summary(await submit(inputs)));
+      if (name === "submit_task") return toolResult(summary(await submit(inputs, undefined, false, allowModel)));
       const strings = toolArgs(name, inputs);
       if (name === "list_workspaces") {
         return toolResult({
