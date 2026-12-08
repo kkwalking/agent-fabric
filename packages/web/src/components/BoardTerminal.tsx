@@ -1,3 +1,4 @@
+import { FONT_SCALE_CHANGED, getFontScale } from "../fontScale";
 import { useEffect, useRef, useState } from "react";
 import { Terminal } from "@xterm/xterm";
 import { FitAddon } from "@xterm/addon-fit";
@@ -115,7 +116,7 @@ export function BoardTerminal({ sessionId, interactive, onExit }: BoardTerminalP
       convertEol: false,
       cursorBlink: true,
       fontFamily: TERM_FONT_FAMILY,
-      fontSize: TERM_FONT_SIZE,
+      fontSize: TERM_FONT_SIZE * getFontScale() / 100,
       fontWeight: "normal",
       fontWeightBold: "bold",
       letterSpacing: TERM_LETTER_SPACING,
@@ -166,6 +167,11 @@ export function BoardTerminal({ sessionId, interactive, onExit }: BoardTerminalP
     };
 
     term.open(host);
+    const resizeFont = () => {
+      term.options.fontSize = TERM_FONT_SIZE * getFontScale() / 100;
+      scheduleFit();
+    };
+    window.addEventListener(FONT_SCALE_CHANGED, resizeFont);
     const encoder = new TextEncoder();
     term.onData((data) => {
       const ws = socket;
@@ -283,6 +289,7 @@ export function BoardTerminal({ sessionId, interactive, onExit }: BoardTerminalP
       disposed = true;
       if (fitTimer !== undefined) window.clearTimeout(fitTimer);
       resizeObserver.disconnect();
+      window.removeEventListener(FONT_SCALE_CHANGED, resizeFont);
       socket.onopen = null;
       socket.onmessage = null;
       socket.onerror = null;

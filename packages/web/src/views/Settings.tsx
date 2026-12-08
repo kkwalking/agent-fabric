@@ -8,6 +8,7 @@ import { TrashView } from "./Trash";
 import { SessionsView } from "./Sessions";
 import { UsageView } from "./Usage";
 import { LANGUAGES, type Language, type MessageKey } from "../i18n";
+import { FONT_SCALE_OPTIONS, getFontScale, setFontScale } from "../fontScale";
 import type { SettingsSection } from "../router";
 
 interface SectionDef {
@@ -230,6 +231,7 @@ function AutosaveStatus({ dirty, saving, hint, error, retry }: {
 
 function GeneralSection({ config }: { config: Record<string, unknown> }) {
   const { t, language, setLanguage } = useI18n();
+  const [scale, setScale] = useState(getFontScale);
   const server = (config.server ?? {}) as { host?: string; port?: number };
   const languages: ReadonlyArray<{ id: Language; label: string }> = LANGUAGES;
   const dir = (config as { dataDir?: string }).dataDir;
@@ -250,6 +252,21 @@ function GeneralSection({ config }: { config: Record<string, unknown> }) {
         </div>
       </div>
       <div className="settings-hint settings-field-hint">{t("general.language.hint")}</div>
+
+      <div className="settings-field-row">
+        <div className="settings-field-label">{t("general.fontSize")}</div>
+        <div className="settings-segmented" role="group" aria-label={t("general.fontSize")}>
+          {FONT_SCALE_OPTIONS.map((value) => (
+            <button key={value} aria-pressed={scale === value} onClick={() => {
+              setFontScale(value);
+              setScale(value);
+            }}>
+              {value}%
+            </button>
+          ))}
+        </div>
+      </div>
+      <div className="settings-hint settings-field-hint">{t("general.fontSize.hint")}</div>
 
       <dl className="settings-facts">
         <dt>{t("general.server")}</dt>
