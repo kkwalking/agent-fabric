@@ -70,9 +70,18 @@ export function addUsage(a: Usage | undefined, b: Usage | undefined): Usage {
     reasoningTokens: (x.reasoningTokens ?? 0) + (y.reasoningTokens ?? 0),
     modelRequests: x.modelRequests + y.modelRequests,
     durationMs: Math.max(x.durationMs ?? 0, y.durationMs ?? 0),
-    estimatedCost: (x.estimatedCost ?? 0) + (y.estimatedCost ?? 0),
+    // Sum in whole micro-dollars: adding floats in different orders gives
+    // different totals (a + (b + c) != (a + b) + c), so a usage total would
+    // drift depending on the order runs were merged.
+    estimatedCost: addMicroDollars(x.estimatedCost, y.estimatedCost),
     byModel: mergeByModel(x.byModel, y.byModel),
   };
+}
+
+const MICRO = 1_000_000;
+
+function addMicroDollars(a = 0, b = 0): number {
+  return (Math.round(a * MICRO) + Math.round(b * MICRO)) / MICRO;
 }
 
 export function emptyUsage(): Usage {
