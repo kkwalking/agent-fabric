@@ -910,6 +910,14 @@ try {
   const collapseOps = await evaluate(
     cdp,
     `(async () => {
+       const sessionPath = location.pathname;
+       const staticBrand = (selector) => {
+         const target = document.querySelector(selector);
+         if (!target || target.closest('button, a, [role="button"], [role="link"], [tabindex], [title]')) return false;
+         target.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true }));
+         return location.pathname === sessionPath;
+       };
+       const expandedBrand = staticBrand(".brand-label svg") && staticBrand(".brand-name");
        const brandToggle = document.querySelector(".brand .sidebar-toggle");
        const headToggle = document.querySelector(".rail-head .sidebar-toggle");
        const brandRect = document.querySelector(".brand")?.getBoundingClientRect();
@@ -918,12 +926,15 @@ try {
        brandToggle?.click();
        await new Promise((r) => setTimeout(r, 350));
        const collapsed = document.querySelector(".sidebar")?.classList.contains("collapsed") ?? false;
+       const collapsedBrand = staticBrand(".brand-label svg");
        const railWidth = document.querySelector(".sidebar")?.getBoundingClientRect().width ?? 0;
        const expandToggle = document.querySelector(".rail-head-collapsed .sidebar-toggle");
        expandToggle?.click();
        await new Promise((r) => setTimeout(r, 350));
        const expanded = !(document.querySelector(".sidebar")?.classList.contains("collapsed") ?? true);
        return {
+         expandedBrand,
+         collapsedBrand,
          hasBrandToggle: Boolean(brandToggle),
          hasHeadToggle: Boolean(headToggle),
          atRightEdge,
@@ -933,6 +944,8 @@ try {
        };
      })()`
   );
+  check(collapseOps.expandedBrand, "clicking the logo or name keeps the current session open");
+  check(collapseOps.collapsedBrand, "the collapsed logo also keeps the current session open");
   check(
     collapseOps.hasBrandToggle && !collapseOps.hasHeadToggle && collapseOps.atRightEdge,
     "the collapse control sits at the brand row's right edge (not in the Workspaces heading)"

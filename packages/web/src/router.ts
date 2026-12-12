@@ -69,9 +69,7 @@ const SETTINGS_SECTIONS: ReadonlyArray<SettingsSection> = [
 ];
 
 const PATH_VIEWS: Record<string, Route["view"]> = {
-  // The dashboard was removed: the task list is the home page, since it is the
-  // one surface every session starts from. `/` stays a valid URL so old
-  // bookmarks, the brand button and "close settings" all land somewhere real.
+  // The task list is the home page.
   "/": "tasks",
   "/new": "new-task",
   "/tasks": "tasks",

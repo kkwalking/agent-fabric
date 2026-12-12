@@ -122,7 +122,6 @@ const zh = {
   "notifications.needUrl": "启用通知时必须填写 Webhook 地址",
 
   /* ---- sidebar ---- */
-  "nav.tasks": "任务",
   "nav.kanban": "看板",
   "nav.llm": "模型",
   "nav.runtimes": "运行时",
@@ -1301,7 +1300,6 @@ const en: Record<MessageKey, string> = {
   "notifications.description": "Posts one notification when a task reaches a terminal state. Changes apply from the next task.",
   "notifications.needUrl": "Notifications need a webhook URL",
 
-  "nav.tasks": "Tasks",
   "nav.kanban": "Kanban",
   "nav.llm": "LLM",
   "nav.runtimes": "Runtimes",

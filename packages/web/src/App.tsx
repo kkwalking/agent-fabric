@@ -401,12 +401,12 @@ export function App() {
         style={sidebarCollapsed ? undefined : { width: railWidth }}
       >
         <div className="brand">
-          <button className="brand-btn" onClick={() => navigate("/tasks")} title={t("nav.tasks")}>
+          <div className="brand-label">
             {/* The app icon in both states: the full tile when the rail is an
                 icon column, the "A" alone beside the product name otherwise. */}
             <BrandMark variant={sidebarCollapsed ? "tile" : "glyph"} size={sidebarCollapsed ? 26 : 22} />
             {!sidebarCollapsed && <span className="brand-name">AgentFabric</span>}
-          </button>
+          </div>
           {/* The collapse control sits at the right edge of this row, above the
               panel it controls. In the collapsed rail it moves into the icon
               column so the rail can be reopened. The language switch lives in
