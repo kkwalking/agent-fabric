@@ -1,11 +1,14 @@
+export { accountClient } from "./remote/account-client.js";
+import { randomUUID } from "node:crypto";
 import { provisionalTaskTitle, TaskTitleJobs } from "./taskTitles.js";
 import { moveSessionInInbox, sessionInboxRows } from "./sessionInbox.js";
 import { isHostHarness } from "@agentfabric/core";
-import { hostHarnesses, hostModels, installed } from "./hostHarnesses.js";
+import { checkCombination, combinationCatalog, hostHarnesses, hostModels, installed } from "./hostHarnesses.js";
 import express, { type Express, type NextFunction, type Request, type RequestHandler, type Response } from "express";
 import cors from "cors";
 import { execFile } from "node:child_process";
-import { existsSync } from "node:fs";
+import { publish as publishRead } from "./remote/registry.js";
+import { existsSync,readFileSync } from "node:fs";
 import { sep, resolve } from "node:path";
 import { createServer as createHttpServer } from "node:http";
 import type { IncomingMessage } from "node:http";
@@ -63,9 +66,9 @@ import {
   type SettingsFileInfo,
   type SettingsHistoryEntry,
 } from "./settings.js";
-import { connectDesktopHost } from "./remote/device-host.js";
-export { openDesktopProxy, pairDesktop, parseDesktopInvite } from "./remote/device-client.js";
-import { makeRemoteGateway } from "./remote/gateway.js";
+import { desktopRequests } from "./remote/receipts.js";
+export { watchDesktopCatalog, deviceRequest } from "./remote/catalog.js";
+export { probeDesktop, openDesktopProxy } from "./remote/device-client.js";
 import { killDescendants } from "./shutdown.js";
 import { KanbanSessionRuntime } from "./kanban/sessions.js";
 import { registerKanbanRoutes } from "./kanban/routes.js";
@@ -123,6 +126,8 @@ export interface ServerOptions {
 
 /** What `createServer` hands back: the Express app plus its teardown. */
 export interface ServerHandle {
+  accountMobile: NonNullable<Parameters<typeof import("./remote/account-client.js").accountClient>[5]>;
+  summary: () => { active: number; tasks: unknown[] };
   app: Express;
   /**
    * Stops everything this server started: the background purge timer and the
@@ -823,6 +828,33 @@ export async function createServer(options: ServerOptions): Promise<ServerHandle
   );
 
   /* ---------------- execution-host Harnesses ---------------- */
+  type Preset = {harness:string;model:string};
+  type Preferences = {favorites:Preset[];preferred:Preset|null};
+  const preferencesPath=resolve(options.dataDir,"combination-preferences.json");
+  const preferences=():Preferences=>existsSync(preferencesPath)
+    ? JSON.parse(readFileSync(preferencesPath,"utf8")) : {favorites:[],preferred:null};
+  app.get("/api/combination-preferences",(_req,res)=>ok(res,preferences()));
+  app.put("/api/combination-preferences",ah(async(req,res)=>{
+    try {
+      const {action,harness,model,version}=req.body??{};
+      if(!["favorite","remove","prefer","unset"].includes(action) || typeof harness!=="string" || typeof model!=="string")
+        throw new DomainError("config-invalid","无效的组合设置");
+      if(action==="favorite" || action==="prefer") await checkCombination(harness,model||null,version??null);
+      // Apply one intent to the latest snapshot after asynchronous capability checks.
+      const next=preferences();
+      const matches=(item:Preset)=>item.harness===harness && item.model===model;
+      if(action==="favorite" && !next.favorites.some(matches)){
+        if(next.favorites.length>=24) throw new DomainError("config-invalid","最多收藏 24 个组合");
+        next.favorites.push({harness,model});
+      }
+      if(action==="remove") next.favorites=next.favorites.filter(item=>!matches(item));
+      if(action==="prefer") next.preferred={harness,model};
+      if(action==="unset" && next.preferred && matches(next.preferred)) next.preferred=null;
+      publishRead(preferencesPath,next);
+      ok(res,next);
+    } catch(error){failDomain(res,error);}
+  }));
+  app.get("/api/combinations", ah(async (_req,res) => ok(res,await combinationCatalog())));
   app.get("/api/harnesses", ah(async (_req, res) => {
     const rows = await Promise.all(harnesses.list().map(async ({ id, name, kind }) => ({
       id, name, kind, installed: isHostHarness(kind) && await installed(kind),
@@ -1031,6 +1063,65 @@ export async function createServer(options: ServerOptions): Promise<ServerHandle
   // Live tasks by default; `?deleted=true` serves the recoverable-deleted
   // list (Trash). A deleted task is invisible to task-scoped reads and
   // actions until restored.
+  // A process-scoped invalidation feed. A reconnect always takes a fresh snapshot.
+  const epoch = randomUUID();
+  let revision = 0;
+  const mobileListeners = new Set<() => void>();
+  const catalogClients = new Set<Response>();
+  store.onCommitted((collection, id, taskId) => {
+    if (!["workspaces", "tasks", "runs", "kanbanCards", "kanbanSessions", "handoffs"].includes(collection)) return;
+    const frame = `data: ${JSON.stringify({ epoch, revision: ++revision, collection, id, taskId })}\n\n`;
+    for (const notify of mobileListeners) notify();
+    for (const client of catalogClients) {
+      if (client.writableNeedDrain) client.destroy();
+      else client.write(frame);
+    }
+  });
+  // The host owns both read state and the only live ACP permission queue.
+  const readPath=resolve(options.dataDir,"activity-read.json");
+  const readKeys=new Set<string>(existsSync(readPath)?JSON.parse(readFileSync(readPath,"utf8")):[]);
+  function activity(){
+    const items=summary(true).tasks.filter(t=>["completed","failed","needs_attention","awaiting_review","interrupted"].includes(t.status))
+      .slice(0,60).map(t=>{
+        const key=t.runId+"."+t.status;
+        return {...t,key,read:readKeys.has(key)};
+      });
+    return {items,approvals:kanbanRuntime.pendingPermissions().map(({sessionId,title,request})=>({
+      sessionId,title,requestId:request.requestId,at:request.at,description:request.title,
+      options:request.options.filter(o=>o.kind==="allow_once" || o.kind==="reject_once")
+    }))};
+  }
+  app.get("/api/device-activity",(_req,res)=>ok(res,activity()));
+  app.post("/api/device-activity",ah(async(req,res)=>{
+    const {read,sessionId,requestId,at,optionId}=req.body??{};
+    const current=activity();
+    if(Array.isArray(read)){
+      const next=new Set(readKeys);
+      for(const t of current.items)if(read.includes(t.key))next.add(t.key);
+      const keys=[...next].slice(-1000);
+      publishRead(readPath,keys);
+      readKeys.clear();for(const k of keys)readKeys.add(k);
+    }else if(!current.approvals.some(a=>a.sessionId===sessionId && a.requestId===requestId && a.at===at && a.options.some(o=>o.optionId===optionId)) ||
+      !await kanbanRuntime.decide(sessionId,requestId,optionId,at)){
+      res.status(409).json({code:"approval-unavailable",error:"审批已处理或已失效"});return;
+    }
+    ok(res,activity());
+  }));
+  app.get("/api/catalog", (_req, res) => {
+    res.set("Cache-Control", "no-store");
+    ok(res, { epoch, revision, workspaces: workspaces.list().map(({id,name}) => ({id,name})), ...summary(true) });
+  });
+  app.get("/api/catalog/stream", (req, res) => {
+    sseHeaders(res);
+    catalogClients.add(res);
+    res.write(`data: ${JSON.stringify({ epoch, revision, ready: true })}\n\n`);
+    const heartbeat = setInterval(() => res.write(": ping\n\n"), 15000);
+    reqClose(req, res, () => {
+      clearInterval(heartbeat);
+      catalogClients.delete(res);
+    });
+  });
+
   app.get("/api/tasks/title-events/stream", (req, res) => {
     sseHeaders(res);
     taskTitleStreams.add(res);
@@ -1217,15 +1308,29 @@ export async function createServer(options: ServerOptions): Promise<ServerHandle
     }
   });
 
+  const messages = desktopRequests(options.dataDir, id => {
+    const run = runs.get(id);
+    const task = run && tasks.getLive(run.taskId);
+    return run && task ? { run, task } : undefined;
+  });
+  app.get("/api/message-receipts/:key", (req, res) => {
+    try { ok(res, messages.receipt(req.params.key) ?? null); }
+    catch (e) { fail(res, e); }
+  });
+
   // Continue a task: same harness → native Resume; different harness
   // (or no native resume) → Handoff (spec v1 §20).
   app.post("/api/tasks/:id/continue", async (req, res) => {
     if (!tasks.getLive(req.params.id)) return fail(res, new Error("Task not found"), 404);
     try {
-      const body = req.body as ContinueTaskInput;
+      const {combinationVersion,...body} = req.body as ContinueTaskInput & {combinationVersion?:string};
       assertNoContainerRunOptions(body);
       if (!body?.prompt) throw new Error("prompt is required");
-      ok(res, await runs.continueTask(req.params.id, body, { signal: requestAbort(res) }), 201);
+      const key = req.get("x-fabric-request");
+      ok(res, await messages.send(key, [req.params.id, req.body], async nativeRunId => {
+        await checkCombination(body.harness,body.harnessModel,combinationVersion);
+        return runs.continueTask(req.params.id, body, { nativeRunId, signal: key ? undefined : requestAbort(res) });
+      }), 201);
     } catch (e) {
       failContinue(res, e);
     }
@@ -1263,7 +1368,7 @@ export async function createServer(options: ServerOptions): Promise<ServerHandle
   app.get("/api/runs", (_req, res) => ok(res, runs.list()));
   app.post("/api/runs", async (req, res) => {
     try {
-      const { titleMode, ...body } = req.body as NewTaskInput & { titleMode?: unknown };
+      const { titleMode, combinationVersion, ...body } = req.body as NewTaskInput & { titleMode?: unknown; combinationVersion?:string };
       assertNoContainerRunOptions(body);
       if (titleMode !== undefined && titleMode !== "auto") {
         throw new DomainError("config-invalid", 'titleMode must be "auto" when provided');
@@ -1275,9 +1380,13 @@ export async function createServer(options: ServerOptions): Promise<ServerHandle
         }
         body.title = provisionalTaskTitle(body.prompt);
       }
-      const result = await runs.submit(body);
+      const result = await messages.send(req.get("x-fabric-request"), ["new", req.body], async runId => {
+        await checkCombination(body.harness,body.harnessModel,combinationVersion);
+        const created = await runs.submit(body, { runId });
+        if (autoTitle) titleJobs.start(created.task);
+        return created;
+      });
       ok(res, result, 201);
-      if (autoTitle) titleJobs.start(result.task);
     } catch (e) {
       failDomain(res, e);
     }
@@ -1307,18 +1416,21 @@ export async function createServer(options: ServerOptions): Promise<ServerHandle
     ah(async (req, res) => {
       const runId = req.params.id;
       sseHeaders(res);
-      const initial = await runs.events(runId);
-      for (const evt of initial) {
-        res.write(`data: ${JSON.stringify(evt)}\n\n`);
-      }
-      const unsubscribe = bus.onRun(runId, (evt) => {
-        res.write(`data: ${JSON.stringify(evt)}\n\n`);
-      });
+      let cursor = Number(req.get("Last-Event-ID") || req.query.after || 0);
+      if (!Number.isSafeInteger(cursor) || cursor < 0) cursor = 0;
+      type Event = Awaited<ReturnType<typeof runs.events>>[number];
+      let replay: Event[] | undefined = [];
+      const send = (event: Event) => {
+        if (event.seq <= cursor || res.destroyed) return;
+        cursor = event.seq;
+        res.write(`id: ${cursor}\ndata: ${JSON.stringify(event)}\n\n`);
+      };
+      const unsubscribe = bus.onRun(runId, evt => { if (replay) replay.push(evt); else send(evt); });
       const heartbeat = setInterval(() => res.write(": ping\n\n"), 15000);
-      req.on("close", () => {
-        clearInterval(heartbeat);
-        unsubscribe();
-      });
+      res.once("close", () => { clearInterval(heartbeat); unsubscribe(); });
+      for (const evt of await runs.events(runId)) send(evt);
+      for (const evt of replay) send(evt);
+      replay = undefined;
     })
   );
 
@@ -1922,22 +2034,43 @@ export async function createServer(options: ServerOptions): Promise<ServerHandle
   const inFlightTaskIds = () => tasks.list({ deleted: false }).filter((t) => supervisor.isRunning(t.id)).map((t) => t.id);
   const inFlightRunIds = () => runs.list().filter((r) => runs.isExecuting(r.id)).map((r) => r.id);
 
-  const remote = await makeRemoteGateway(options.dataDir, { tasks, runs, runtimes: harnesses, workspaces });
-  const closeRemote = remote?.connect();
-  let stopDesktop: (() => void) | undefined;
+  const summary = (full = false) => {
+    const board = new Map(kanban.listSessions().map(s => [s.id, s]));
+    let active = 0;
+    const latest = new Map(runs.list().reverse().map(r => [r.taskId, r]));
+    const rows = tasks.list({ deleted: false }).flatMap(task => {
+      const run = latest.get(task.id);
+      if (!run) return full ? [{id:task.id,title:task.title.slice(0,120),workspaceId:task.workspaceId,runId:"",status:"pending",updatedAt:task.createdAt,live:false,board:false}] : [];
+      const session = board.get(run.id);
+      const live = kanbanRuntime.isLive(run.id) || runs.isExecuting(run.id) || supervisor.isRunning(task.id);
+      if (live) active++;
+      return [{ id: task.id, title: task.title.slice(0, 120), workspaceId: task.workspaceId, runId: run.id,
+        status: session?.status ?? run.status, updatedAt: run.createdAt, live, board: !!session }];
+    });
+    rows.sort((a,b) => Number(b.live) - Number(a.live) || b.updatedAt.localeCompare(a.updatedAt));
+    return { active, tasks: full ? rows : rows.slice(0, 80) };
+  };
+  const accountMobile = {
+    subscribe(notify: () => void) {
+      mobileListeners.add(notify);
+      return () => mobileListeners.delete(notify);
+    },
+    services: {tasks,runs,runtimes:harnesses,workspaces,board:kanbanRuntime},
+    workspaces:()=>workspaces.list().filter(w=>w.type==="local").map(w=>w.id),
+    harnesses:()=>harnesses.enabled().map(h=>h.id),
+  };
   let handoffLan: Awaited<ReturnType<typeof startHandoffLan>> | undefined;
   let stopped = false;
   const shutdown = (): void => {
     if (stopped) return;
     stopped = true;
-    closeRemote?.();
-    stopDesktop?.();
     clearInterval(purgeTimer);
     mcpFiles?.close();
     handoffLan?.close();
     handoffLan?.closeAllConnections();
     titleJobs.stop();
     for (const res of taskTitleStreams) res.end();
+    for (const res of catalogClients) res.end();
     if (onLog) console.log = consoleLog;
     // Board PTYs are host processes too; kill them before anything else can
     // return early. Their records stay non-terminal and the next boot marks
@@ -1974,17 +2107,15 @@ export async function createServer(options: ServerOptions): Promise<ServerHandle
           resolve();
         });
       });
-      const address = server.address();
-      if (address && typeof address !== "string") stopDesktop = await connectDesktopHost(options.dataDir, address.port);
     } catch (error) {
       server.close();
       shutdown();
       throw error;
     }
-    return { app, shutdown, upgrade, server };
+    return { app, shutdown, upgrade, server, summary, accountMobile };
   }
 
-  return { app, shutdown, upgrade };
+  return { app, shutdown, upgrade, summary, accountMobile };
 }
 
 /** The app alone (tests, callers that never stop the server). */

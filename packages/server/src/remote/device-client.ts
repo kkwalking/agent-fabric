@@ -1,23 +1,25 @@
+import { preferredConnection } from "./account-direct.js";
 import { Agent, createServer, request, type IncomingHttpHeaders, type IncomingMessage } from "node:http";
 import type { AddressInfo, Socket } from "node:net";
 import { connect as tls, type TLSSocket } from "node:tls";
 import { bridge, bytes, CLIENT_PATH, dial, HOST_NAME, isKey, key, LIMIT, line, PROXY_HEADER, relayOrigin, waitOpen } from "./device-wire.js";
+import { directSocket, type NetworkReader } from "./tailnet.js";
 import { digest, equalHash } from "./wire.js";
 
-interface Endpoint { origin: string; route: string; fingerprint: string; label: string }
+interface Endpoint { deviceId?:string;addresses?:string[];transport?:string; nodeId?: string; origin: string; route: string; fingerprint: string; label: string }
 export type DesktopProfile = Endpoint & { deviceKey: string };
 
 export function parseDesktopInvite(code: string): Endpoint & { invite: string } {
   if (!/^af1\.[A-Za-z0-9_-]{1,1600}$/.test(code)) throw new Error("invalid-pairing-code: copy the full af1 code from the Fabric host");
   const { origin, route, fingerprint, label, invite } = JSON.parse(Buffer.from(code.slice(4), "base64url").toString("utf8"));
   if (!isKey(route) || !isKey(fingerprint) || !isKey(invite) ||
-      typeof label !== "string" || !label.trim() || label.length > 64 || /[\x00-\x1f\x7f]/.test(label)) {
+      typeof label !== "string" || !label.trim() || label.length > 64 || /[\x00-\x1f\x7f\u202a-\u202e\u2066-\u2069]/.test(label)) {
     throw new Error("invalid-pairing-code: the host identity in the pairing code is invalid");
   }
   return { origin: relayOrigin(origin), route, fingerprint, label, invite };
 }
 
-async function establish(endpoint: Endpoint, command: string, track?: Set<TLSSocket>): Promise<TLSSocket> {
+async function relaySocket(endpoint: Endpoint): Promise<TLSSocket> {
   const ws = dial(endpoint.origin, CLIENT_PATH, endpoint.route);
   let secure: TLSSocket | undefined;
   try {
@@ -29,8 +31,7 @@ async function establish(endpoint: Endpoint, command: string, track?: Set<TLSSoc
     // provided out of band and is verified before sending any secret or HTTP.
     secure = tls({ socket: channel, servername: HOST_NAME, minVersion: "TLSv1.3", rejectUnauthorized: false });
     secure.on("error", () => secure?.destroy());
-    secure.once("close", () => { channel.destroy(); track?.delete(secure!); });
-    track?.add(secure);
+    secure.once("close", () => channel.destroy());
     await new Promise<void>((resolve, reject) => {
       const fail = () => { clearTimeout(timer); reject(new Error("host-tls: cannot establish the encrypted link")); };
       const timer = setTimeout(fail, 8000);
@@ -45,14 +46,35 @@ async function establish(endpoint: Endpoint, command: string, track?: Set<TLSSoc
         } else resolve();
       });
     });
-    secure.write(command + "\n");
-    if (await line(secure) !== "OK") throw new Error("device-denied: the pairing code expired, was used, or this device was revoked");
     return secure;
   } catch (error) {
     secure?.destroy();
     ws.terminate();
     throw error;
   }
+}
+
+async function establish(endpoint: Endpoint, command: string, track?: Set<TLSSocket>, info?: (data: unknown) => void, read?: NetworkReader) {
+  const secure = endpoint.nodeId ? await directSocket(endpoint.nodeId,endpoint.fingerprint,read) : await preferredConnection(endpoint,()=>relaySocket(endpoint));
+  track?.add(secure);
+  secure.once("close",()=>track?.delete(secure));
+  try {
+    secure.write(command + "\n");
+    const response = await line(secure, info ? 256 * 1024 : 220);
+    if (info && response.startsWith("OK ")) info(JSON.parse(Buffer.from(response.slice(3), "base64url").toString()));
+    else if (info || response !== "OK") throw new Error("device-denied: the pairing code expired, was used, or this device was revoked");
+    return secure;
+  } catch (error) {
+    secure.destroy();
+    throw error;
+  }
+}
+
+export async function probeDesktop(profile: DesktopProfile, read?: NetworkReader) {
+  let summary: unknown;
+  const socket = await establish(profile, "INFO " + profile.deviceKey, undefined, value => { summary = value; }, read);
+  socket.destroy();
+  return summary;
 }
 
 export async function pairDesktop(code: string, deviceKey: string): Promise<DesktopProfile> {
@@ -72,9 +94,9 @@ function headers(headers: IncomingHttpHeaders, upgrade = false): IncomingHttpHea
   return result;
 }
 
-export async function openDesktopProxy(profile: DesktopProfile) {
+export async function openDesktopProxy(profile: DesktopProfile, read?: NetworkReader) {
   if (!isKey(profile.deviceKey) || !isKey(profile.route) || !isKey(profile.fingerprint)) throw new Error("invalid-device-profile");
-  const probe = await establish(profile, "OPEN " + profile.deviceKey);
+  const probe = await establish(profile, "OPEN " + profile.deviceKey, undefined, undefined, read);
   probe.destroy();
   const windowKey = key();
   const windowHash = digest(windowKey);
@@ -86,7 +108,7 @@ export async function openDesktopProxy(profile: DesktopProfile) {
     if (closed || active.size + pending >= LIMIT) throw new Error("desktop-link-busy: reconnect in a moment");
     pending++;
     try {
-      const socket = await establish(profile, "OPEN " + profile.deviceKey, active);
+      const socket = await establish(profile, "OPEN " + profile.deviceKey, active, undefined, read);
       if (closed) { socket.destroy(); throw new Error("desktop-link-closed"); }
       return socket;
     } finally { pending--; }
@@ -111,6 +133,13 @@ export async function openDesktopProxy(profile: DesktopProfile) {
     });
     upstream.on("error", () => {
       if (res.headersSent) { res.destroy(); return; }
+      // A non-200 response permanently closes Chromium EventSource. Keep its
+      // retry loop and Last-Event-ID across a relay outage without replaying writes.
+      if (req.method === "GET" && req.headers.accept === "text/event-stream") {
+        res.writeHead(200, {"content-type":"text/event-stream","cache-control":"no-store"});
+        res.end("retry: 3000\n: relay-unavailable\n\n");
+        return;
+      }
       res.writeHead(502, { "content-type": "text/plain; charset=utf-8" });
       res.end("desktop-relay-unavailable: check the Fabric host and Relay, then reload this window.");
     });

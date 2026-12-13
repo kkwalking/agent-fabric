@@ -1,3 +1,4 @@
+import { useLink } from "../../remoteLink";
 import { useEffect, useRef, useState } from "react";
 import { ApiError, get, post } from "../../api";
 import { Icon, useDialogFocus } from "../../components";
@@ -64,7 +65,8 @@ export function AddWorkspaceDialog({
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const workspaceMode = mode === "workspace";
-  const pickDirectory = nativeDirectoryPicker();
+  const host = useLink();
+  const pickDirectory = host ? undefined : nativeDirectoryPicker();
 
   const chooseDirectory = async () => {
     if (!pickDirectory) return;
@@ -244,6 +246,7 @@ export function AddWorkspaceDialog({
               <span className="board-dialog-label">
                 {t(workspaceMode ? "workspace.add.path" : "board.addWorkspace.folderPath")}
               </span>
+              {host && <small>{host.label} 上的目录</small>}
               <DirectoryAutocomplete
                 value={pathInput}
                 onChange={(value) => {

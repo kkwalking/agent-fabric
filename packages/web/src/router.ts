@@ -49,6 +49,7 @@ export type SettingsSection =
   | "general"
   | "llm"
   | "proxy"
+  | "account" | "devices" | "remote"
   | "notifications"
   | "mcp"
   | "sessions"
@@ -60,6 +61,7 @@ const SETTINGS_SECTIONS: ReadonlyArray<SettingsSection> = [
   "general",
   "llm",
   "proxy",
+  "account","devices","remote",
   "notifications",
   "mcp",
   "sessions",

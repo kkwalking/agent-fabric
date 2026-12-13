@@ -1798,6 +1798,7 @@ try {
      })()`
   );
   check(settings.panel, `settings panel opens with ${settings.sections.length} sections: ${settings.sections.join(", ")}`);
+  check(settings.sections.some(s => /远程访问|Remote access/i.test(s)), "Local settings include Remote access");
   check(settings.embedded.sessions && settings.embedded.usage, "Native sessions and Usage both render inside Settings");
   check(!settings.sections.some((label) => /交接|Handoffs/i.test(label)), "Handoffs has no global navigation entry");
   check(!settings.sections.some((s) => /凭据|credential/i.test(s)), `source credentials are gone from settings (${settings.sections.join(", ")})`);

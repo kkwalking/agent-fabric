@@ -1,0 +1,155 @@
+.device-rail span { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; max-width:28vw }
+.delivery-note b { color:var(--signal-green) }
+.delivery-note button {font:inherit;color:inherit;background:none;border:0;text-decoration:underline;cursor:pointer}
+.delivery-note {font-size:12px;padding:5px 12px;color:var(--ink-muted)}
+.device-rail {flex-shrink:0}
+.device-rail .nearby-count {margin-left:auto;white-space:nowrap;color:var(--signal-green);font-size:11px}
+.sidebar.collapsed .device-rail .nearby-count {display:none}
+.devices {font-size:14px;color:var(--ink);overflow-wrap:anywhere}
+.devices fieldset {min-width:0;border:0;margin:0;padding:0}
+.devices h3,.devices strong {font-size:15px}
+.devices h3 {margin:22px 0 8px}
+.devices p,.devices small {color:var(--ink-muted)}
+.devices small {display:block;font-size:12px;line-height:1.6}
+.devices .device-row {display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin:12px 0}
+.device-row > div,.device-row > strong,.device-row input:not([type=checkbox]) {flex:1;min-width:110px}
+.devices input:not([type=checkbox]),.devices button,.devices select {max-width:100%;font:inherit;color:inherit;border:1px solid var(--line);border-radius:9px;background:var(--surface);padding:7px 10px}
+.devices button {cursor:pointer;font-size:13px}
+.devices button:disabled {opacity:.5;cursor:default}
+.devices button:hover {background:var(--surface-sunken)}
+.devices button.primary {background:var(--ink-strong);color:var(--on-accent)}
+.devices .device-task {display:flex;justify-content:space-between;text-align:left;gap:8px;width:100%;border:0}
+.device-task span {overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
+.device-task small {flex-shrink:0}
+.device-checks {display:flex;gap:8px 14px;flex-wrap:wrap;max-height:138px;overflow:auto;margin:7px 0 12px}
+.device-checks label {display:flex;align-items:center;gap:4px}
+.devices .relay-options {border-block:1px solid var(--line-soft);margin-block:16px;padding-block:11px}
+.devices .relay-options summary {cursor:pointer;color:var(--ink-muted);font-size:13px}
+.devices .nearby-hosts {margin-top:18px}
+.devices .pair-check {padding:12px 14px;background:var(--surface-sunken);border-radius:12px}
+.devices .pair-check strong {font:600 19px monospace;letter-spacing:3px}
+.devices .pair-check small {margin-top:6px}
+
+.host-tabs {display:flex;gap:3px;flex-wrap:wrap;flex-shrink:0;min-width:0;margin:3px 10px 7px}
+.host-tabs button,.host-tree button {background:transparent;color:inherit;border:0;cursor:pointer;font:inherit;border-radius:7px}
+.host-tabs button {flex:none;max-width:min(145px,100%);padding:5px 8px;font-size:12px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.host-tabs button:has(i) {flex:1 1 100px;min-width:0}
+.host-tabs button[aria-pressed=true],.host-tree button[aria-current=true],.host-tree button:hover,.host-tabs button:hover {background:var(--accent-soft)}
+.host-tabs i {display:inline-block;width:6px;height:6px;border-radius:50%;background:var(--ink-muted);vertical-align:middle}
+.host-tabs i[data-online=true] {background:var(--signal-green)}
+.host-tree {padding:0 6px 8px}
+.host-tree strong,.host-local,.host-tree>small {display:block;margin:6px 8px;font-size:12px;color:var(--ink-muted);overflow-wrap:anywhere}
+.host-tree summary,.host-thread {display:flex;align-items:center;gap:7px;width:100%;cursor:pointer;font-size:13px;min-height:33px;padding:4px 7px}
+.host-tree summary {font-weight:550;color:var(--ink-muted)}
+.host-tree summary::-webkit-details-marker {display:none}
+.host-tree span {flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;text-align:left}
+.host-tree small {color:var(--ink-muted);font-size:11px;font-weight:400}
+.host-tree button.host-thread {padding-left:26px;font-size:13px}
+.host-tree button:disabled {opacity:.6;cursor:default}
+
+.settings-page.devices h3 {
+  margin: 18px 0 8px;
+  font-size: 14px;
+  font-weight: 600;
+}
+.devices .remote-group {
+  padding: 0 14px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: var(--surface-raised);
+}
+.devices .remote-group:empty { display: none }
+.devices .remote-group > :is(.device-row, .remote-switch) {
+  margin: 0;
+  padding: 11px 0;
+  font-size: 13px;
+  line-height: 1.5;
+}
+.remote-group > :is(.device-row, .remote-switch) + :is(.device-row, .remote-switch) {
+  border-top: 1px solid var(--line-soft);
+}
+.remote-group .device-row :is(strong, b) { font-size: 14px; font-weight: 600 }
+.remote-group small { margin-top: 2px }
+.remote-group code { font-size: 12px; background: transparent; padding: 0 }
+.remote-group > p { font-size: 13px; margin: 12px 0 }
+.remote-group > button { margin-bottom: 12px }
+.remote-group > input:not([type=checkbox]) { margin: 0 0 8px }
+.remote-group .device-row > select { width: auto; flex: 0 1 auto }
+.remote-state {
+  margin-left: 8px;
+  display: inline-block;
+  padding: 1px 7px;
+  font-size: 11px;
+  font-weight: 500;
+  border-radius: 10px;
+  background: var(--surface-sunken);
+  color: var(--ink-muted);
+}
+.remote-state[data-online=true] {
+  color: var(--signal-green);
+  background: color-mix(in srgb, var(--signal-green) 9%, transparent);
+}
+.direct-access > small { margin: 0 0 12px }
+.settings-page.devices .relay-options { margin: 8px 0 0; border-top: 0; padding: 8px 0 14px }
+.settings-page .relay-options .device-row :is(input, select) { width: auto; margin: 0 }
+.settings-page .relay-options label { display: flex; align-items: center; gap: 6px; margin: 0; min-width: 0 }
+.settings-page .relay-options input[type=checkbox] { width: auto; margin: 0; flex: none }
+.devices .remote-switch {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  color: var(--ink);
+  cursor: pointer;
+}
+.remote-switch small { font-weight: 400 }
+.remote-switch input[type=checkbox] {
+  appearance: none;
+  width: 34px;
+  height: 20px;
+  flex: none;
+  margin: 0;
+  padding: 2px;
+  border: 0;
+  border-radius: 10px;
+  background: color-mix(in srgb, var(--ink-muted) 34%, var(--surface-raised));
+  cursor: pointer;
+}
+.remote-switch input:checked { background: var(--signal-green) }
+.remote-switch input::before {
+  content: "";
+  display: block;
+  width: 16px;
+  height: 16px;
+  border-radius: 50%;
+  background: white;
+  box-shadow: 0 1px 3px #0003;
+}
+.remote-switch input:checked::before { transform: translateX(14px) }
+.remote-switch input:disabled { opacity: .55; cursor: default }
+
+.fabric-user { position:relative; display:flex; gap:3px; align-items:center; margin:8px 6px; border-top:1px solid var(--line-soft); padding-top:10px }
+.fabric-user button { background:transparent; color:var(--ink); border:0; padding:7px; min-width:0; display:flex; gap:8px; align-items:center }
+.fabric-user button:hover { background:var(--surface-sunken) }
+.fabric-user .nav-item { flex:1; min-width:0; margin:0 }
+.fabric-user .nav-item b { background:var(--accent-soft); color:var(--ink-strong); border-radius:50%; width:28px; height:28px; display:grid; place-items:center; flex:none; overflow:hidden }
+.fabric-user span { overflow:hidden; text-overflow:ellipsis; white-space:nowrap }
+.fabric-user .user-count { font-size:12px; color:var(--signal-green); white-space:nowrap }
+.user-pop { position:absolute; bottom:100%; left:0; z-index:20; min-width:154px; padding:6px; background:var(--surface-raised); border-radius:12px; border:1px solid var(--line); box-shadow:0 4px 22px #0002 }
+.user-pop button { width:100% }
+.sidebar.collapsed .fabric-user { flex-direction:column; margin-inline:0 }
+.sidebar.collapsed .user-count,.sidebar.collapsed .fabric-user span { display:none }
+.devices .peer + .peer { border-top:1px solid var(--line-soft) }
+.peer summary { display:flex; align-items:center; justify-content:space-between; cursor:pointer; padding:13px 0; gap:8px }
+.peer summary div { min-width:0; flex:1 }
+.peer summary::after { content:"›"; color:var(--ink-muted); font-size:18px }
+.peer[open] summary::after { transform:rotate(90deg) }
+.devices .peer .device-row { padding-bottom:10px; margin-bottom:0; justify-content:flex-end }
+.devices .remote-form { display:grid; gap:8px; padding:0 0 14px; margin-bottom:14px }
+.remote-form .remote-switch { margin:6px 0 10px }
+.remote-form button { justify-self:start }
+.devices .remote-form input:not([type=checkbox]) { margin:4px 0 0 }
+.devices form.device-row input { min-width:0; margin:0 }
+.devices form.device-row [name=avatar] { flex:0 1 110px }
+
+.activity-list { max-height:65vh; overflow:auto; min-width:min(440px,70vw) }

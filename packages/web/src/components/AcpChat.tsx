@@ -1,3 +1,4 @@
+import { useLink, remoteBridge, offline } from "../remoteLink";
 import { useEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from "react";
 import { Icon } from "../components";
 import { Markdown } from "../markdown";
@@ -11,8 +12,8 @@ import type { AcpConfigOption, ChatItem, PermissionRequest } from "./board/types
  * The server owns the agent process (`dsh --profile acp`) and exposes it on
  * `/api/kanban/sessions/:id/agent` as JSON text frames: a replay snapshot on
  * attach, then item/status/permission/error frames. One socket per open card
- * detail — closing the detail detaches, the server keeps the session. No
- * auto-reconnect: same rule as BoardTerminal. A session whose process died
+ * detail — closing the detail detaches, the server keeps the session. A remote
+ * transport retry only attaches to this session. A session whose process died
  * (server restart, agent exit) still attaches: the server replays the saved
  * transcript and the chat offers to resume the agent's own session.
  */
@@ -315,6 +316,8 @@ export function AcpChat({ sessionId }: AcpChatProps) {
   /** Requests already answered locally: buttons stay disabled until replay. */
   const [answered, setAnswered] = useState<Record<string, true>>({});
   const [error, setError] = useState<string | null>(null);
+  const host = useLink();
+  const [attempt,reconnect] = useState(0);
   const [draft, setDraft] = useState("");
   /** Mirrors `error` so the socket-close handler can pick the right pill. */
   const errorRef = useRef<string | null>(null);
@@ -431,8 +434,12 @@ export function AcpChat({ sessionId }: AcpChatProps) {
       setLink("error");
     };
 
-    socket.onclose = () => {
+    let reconnectTimer: number | undefined;
+    socket.onclose = (event) => {
       if (disposed) return;
+      if (remoteBridge && event.code === 1006) {
+        reconnectTimer = window.setTimeout(()=>reconnect(n=>n+1),3000);
+      }
       setRunning(false);
       setResuming(false);
       // A close after an error frame is that error; a plain close is a detach.
@@ -441,6 +448,7 @@ export function AcpChat({ sessionId }: AcpChatProps) {
 
     return () => {
       disposed = true;
+      clearTimeout(reconnectTimer);
       socket.onopen = null;
       socket.onmessage = null;
       socket.onerror = null;
@@ -450,7 +458,7 @@ export function AcpChat({ sessionId }: AcpChatProps) {
       }
       if (socketRef.current === socket) socketRef.current = null;
     };
-  }, [sessionId]);
+  }, [sessionId, attempt]);
 
   useEffect(() => {
     const log = logRef.current;
@@ -460,7 +468,9 @@ export function AcpChat({ sessionId }: AcpChatProps) {
 
   const send = (frame: ClientFrame) => {
     const socket = socketRef.current;
-    if (socket && socket.readyState === WebSocket.OPEN) socket.send(JSON.stringify(frame));
+    if (offline() || !socket || socket.readyState !== WebSocket.OPEN) return false;
+    socket.send(JSON.stringify(frame));
+    return true;
   };
 
   const onLogScroll = () => {
@@ -470,7 +480,7 @@ export function AcpChat({ sessionId }: AcpChatProps) {
   };
 
   const pill = pillState(link, running, status, live);
-  const attached = link === "open";
+  const attached = link === "open" && !offline();
   const liveNow = attached && live === true;
   const paused = attached && live === false;
   const resumable = paused && canResume;
@@ -487,7 +497,7 @@ export function AcpChat({ sessionId }: AcpChatProps) {
   const submit = () => {
     const text = draft.trim();
     if (!text || !canType) return;
-    send({ type: "prompt", text });
+    if (!send({ type: "prompt", text })) return;
     setDraft("");
     if (paused) setResuming(true);
   };
@@ -516,7 +526,7 @@ export function AcpChat({ sessionId }: AcpChatProps) {
 
   const answerPermission = (request: PermissionRequest, optionId: string) => {
     if (request.requestId in answered) return;
-    send({ type: "permission", requestId: request.requestId, optionId });
+    if (!send({ type: "permission", requestId: request.requestId, optionId })) return;
     setAnswered((current) => ({ ...current, [request.requestId]: true }));
   };
 
@@ -588,6 +598,7 @@ export function AcpChat({ sessionId }: AcpChatProps) {
       </div>
 
       <div className="acp-composer">
+        {host && <div className="delivery-note">{host.label} 执行 · 审批仅对当前会话生效</div>}
         {error && (
           <div className="acp-error-line" role="alert">
             {error}

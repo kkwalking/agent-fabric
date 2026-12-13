@@ -15,7 +15,11 @@ import { createServer as createNetServer, type AddressInfo, type Socket } from "
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { WebSocket } from "ws";
-import { createServer } from "./app.js";
+import { createServer } from "./remote/transport.test-helper.js";
+import { createRemoteRelay } from "./remote/relay.js";
+import { configureHost, registry } from "./remote/registry.js";
+import { key } from "./remote/device-wire.js";
+import { digest } from "./remote/wire.js";
 
 const FAKE_DSH = String.raw`#!/usr/bin/env node
 import readline from "node:readline";
@@ -685,5 +689,55 @@ test("a model the agent does not offer fails the start loudly", { timeout: 40_00
     assert.match(record.session.error ?? "", /no-such-model/);
   } finally {
     await h.cleanup();
+  }
+});
+
+test("paired phone can approve a single ACP decision, pause idle and restore the same session", {timeout:25000}, async () => {
+  const h = await makeHarness();
+  const port = await getFreePort();
+  const origin = "http://127.0.0.1:" + port;
+  const relayKey = key();
+  const relay = createRemoteRelay({publicOrigin:origin,hostKeySha256:digest(relayKey)});
+  await new Promise<void>(resolve=>relay.server.listen(port,"127.0.0.1",resolve));
+  try {
+    const config = configureHost(h.dir,origin,relayKey,"Mini");
+    await h.restart();
+    const {workspace} = await api<any>(h,"POST","/api/kanban/workspaces",{rootPath:join(h.dir,"project")});
+    const {card} = await api<any>(h,"POST","/api/kanban/workspaces/"+workspace.id+"/cards",{
+      prompt:"list the files",agentId:"dsh",permissionModeId:"workspace-write",
+    });
+    const {session} = await api<any>(h,"POST","/api/kanban/cards/"+card.id+"/start",{});
+    const socket = await openAgentSocket(h,session.id);
+    await socket.waitFor(f=>f.type==="agent_permission" || f.type==="agent_snapshot" && Boolean((f.permissions as unknown[])?.length));
+    const run = await api<any>(h,"GET","/api/runs/"+session.id);
+    const grants = registry(h.dir,config);
+    const enroll = (approvals:boolean) => {
+      const invite = grants.invite("Phone",{kind:"browser",role:"operate",workspaceIds:[workspace.id],harnesses:[run.harness],approvals});
+      const deviceKey = key();
+      assert.ok(grants.pair("browser", JSON.parse(Buffer.from(invite.code.slice(5),"base64url").toString()).invite,deviceKey));
+      return async (op:string,args:unknown={}) => {
+        const res = await fetch(origin+"/rpc",{method:"POST",headers:{origin,"content-type":"application/json"},
+          body:JSON.stringify({route:config.route,op,args,deviceKey})});
+        return await res.json() as any;
+      };
+    };
+    const phone = enroll(true), limited = enroll(false);
+    assert.deepEqual((await limited("catalog")).data.approvals,[]);
+    const {request} = (await phone("catalog")).data.approvals[0];
+    const answer = {sessionId:session.id,requestId:request.requestId,at:request.at,optionId:"allow"};
+    assert.equal((await limited("decide",answer)).code,"approval-unavailable");
+    assert.equal((await phone("decide",{...answer,optionId:"invalid"})).code,"approval-unavailable");
+    const replies = await Promise.all([phone("decide",answer),phone("decide",answer)]);
+    assert.equal(replies.filter(r=>r.ok).length,1);
+    await socket.waitFor(f=>f.type==="agent_status" && f.status==="awaiting_review");
+    assert.equal((await phone("control",{sessionId:session.id,action:"pause"})).ok,true);
+    await socket.closed;
+    assert.equal((await phone("control",{sessionId:session.id,action:"resume"})).ok,true);
+    assert.equal((await phone("control",{sessionId:session.id,action:"stop"})).ok,true);
+  } finally {
+    await h.cleanup();
+    relay.disconnectHost();
+    relay.server.closeAllConnections();
+    relay.server.close();
   }
 });

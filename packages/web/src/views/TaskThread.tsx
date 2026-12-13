@@ -1,6 +1,9 @@
+import { CombinationPicker, useCombinations, supports, type Combination } from "../components/CombinationPicker";
+import { useDelivery } from "../remote";
+import { offline, remoteBridge } from "../remoteLink";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { isRetiredRuntime, type Runtime } from "../../../core/src/types";
-import { useHostHarnesses, HarnessAuthHint, checksHarnessAuth, type HostHarnessRow } from "../components/HostHarnessPicker";
+import { useHostHarnesses, HarnessAuthHint, checksHarnessAuth } from "../components/HostHarnessPicker";
 import { get, post, subscribeSSE, fmtCostShort, fmtDuration, fmtTime, fmtTokens, ApiError } from "../api";
 import { ErrorBox, Icon, Modal, StatusBadge, useAsync, AppLink } from "../components";
 import { AcpChat } from "../components/AcpChat";
@@ -207,8 +210,8 @@ export function TaskThreadView({ taskId }: { taskId: string }) {
   }, [taskId]);
   useEffect(() => {
     let alive = true;
-    get<ThreadData>(`/api/tasks/${taskId}/thread`)
-      .then((d) => alive && setThread(d))
+    get<ThreadData>(`/api/tasks/${taskId}/thread`, undefined, reloadTick > 0)
+      .then((d) => { if (alive) { setError(null); setThread(d); } })
       .catch((e) => alive && setError(e instanceof Error ? e.message : String(e)));
     return () => {
       alive = false;
@@ -264,7 +267,8 @@ export function TaskThreadView({ taskId }: { taskId: string }) {
       });
       if (TERMINAL_EVENTS.has(evt.type)) setTimeout(bump, 500);
     });
-    return unsub;
+    window.addEventListener("fabric:connected", bump);
+    return () => { unsub(); window.removeEventListener("fabric:connected", bump); };
   }, [taskId]);
 
   const isLive = Boolean(thread?.runs.some((t) => LIVE_STATUSES.has(t.run.status)));
@@ -279,10 +283,11 @@ export function TaskThreadView({ taskId }: { taskId: string }) {
     sigRef.current = (thread?.runs ?? []).map((t) => `${t.run.id}:${t.run.status}`).join("|") ?? "";
   }, [thread]);
   useEffect(() => {
-    if (!isLive) return;
+    if (!isLive && !remoteBridge && !window.fabricDevice) return;
     const id = setInterval(async () => {
+      if (offline()) return;
       try {
-        const runs = await get<any[]>(`/api/tasks/${taskId}/runs`);
+        const runs = await get<any[]>(`/api/tasks/${taskId}/runs`,undefined,true);
         const sig = runs.map((r) => `${r.id}:${r.status}`).join("|");
         if (sig !== sigRef.current) bump();
       } catch {
@@ -314,7 +319,7 @@ export function TaskThreadView({ taskId }: { taskId: string }) {
     el.scrollTo({ top: el.scrollHeight, behavior: "smooth" });
   };
 
-  if (error) {
+  if (error && !thread) {
     return (
       <div className="page-pad">
         <ErrorBox message={error} />
@@ -612,6 +617,7 @@ export function TaskThreadView({ taskId }: { taskId: string }) {
       )}
 
       {/* ---------- Continue composer (v5 §17/§18) ---------- */}
+      {error && <ErrorBox message={error} />}
       <Composer
         key={taskId}
         taskId={taskId}
@@ -1299,7 +1305,7 @@ function Composer({
 }) {
   const t = useT();
   // The server also enforces runtime eligibility when continuing a task.
-  const runtimes = useHostHarnesses();
+  const runtimes = useCombinations();
   // The message being written survives leaving the thread (switching task,
   // opening another view, reloading): losing a half-written follow-up is the
   // one thing a user cannot undo. Stored per task, dropped on submit.
@@ -1375,15 +1381,23 @@ function Composer({
     setPicker(choice ?? { harness: effectiveRuntimeId || runtimeList[0]?.id || "", model: "" });
   };
 
+  const delivery = useDelivery(`/api/tasks/${taskId}/continue`,prompt,(_,unchanged)=>{
+    if (unchanged) setPrompt("");
+    setError(null);
+    onSubmitted();
+  });
+  const [draftBase,setDraftBase] = useState<string>();
+  const changed = Boolean(prompt && draftBase && draftBase !== previousRunId);
   const submit = async (allowDegraded = false, forceHandoff = false) => {
-    if (!prompt.trim() || busy || live || !effectiveRuntime) return;
+    if (changed || delivery.blocked || !prompt.trim() || busy || live || !effectiveRuntime) return;
     setBusy(true);
     setError(null);
     try {
-      await post(`/api/tasks/${taskId}/continue`, {
+      await delivery.send({
         prompt: prompt.trim(),
         harness: effectiveRuntimeId,
         harnessModel: choice?.model || undefined,
+        combinationVersion: choice ? effectiveRuntime.version : undefined,
         fromRunId: previousRunId,
         ...(forceHandoff ? { mode: "handoff" }
           : switching ? { mode: "switch", ...(choice?.fresh ? { freshSession: true } : {}) } : {}),
@@ -1395,13 +1409,17 @@ function Composer({
       setHandoffGate(false);
       onSubmitted();
     } catch (e) {
+      if (e instanceof ApiError && e.code==="combination-unavailable") {runtimes.reload();openPicker();}
       if (e instanceof ApiError && e.code === "handoff-required") {
         setHandoffGate(true);
       } else if (e instanceof ApiError && e.allowDegraded) {
         setDegradedError({ message: e.message, forceHandoff });
       } else {
         setError(e instanceof Error ? e.message : String(e));
-        if (e instanceof ApiError && e.code === "task-state-invalid") onSubmitted();
+        if (e instanceof ApiError && ["task-state-invalid","task-busy"].includes(e.code ?? "")) {
+          setError("另一端已更新会话，草稿已保留。请核对最新消息。");
+          onSubmitted();
+        }
       }
     } finally {
       setBusy(false);
@@ -1410,6 +1428,8 @@ function Composer({
 
   return (
     <div className="thread-composer-wrap">
+      {delivery.badge}
+      {changed && <div className="delivery-note">另一端已更新会话，草稿已保留。<button onClick={()=>setDraftBase(previousRunId)}>已核对最新消息</button></div>}
       <ErrorBox message={error ?? runtimes.error ?? (!explicitRuntimeId ? options.error : null)} />
       {!runtimes.loading && !runtimes.error && runtimeList.length === 0 && (
         <div className="board-hint warn">{t("newtask.missingRuntime")}</div>
@@ -1438,10 +1458,10 @@ function Composer({
       <div className="composer thread-composer">
         <textarea
           ref={promptRef}
-          rows={2}
+          rows={2} disabled={busy}
           placeholder={live ? t("thread.placeholderLive") : t("thread.placeholderIdle")}
           value={prompt}
-          onChange={(e) => setPrompt(e.target.value)}
+          onChange={(e) => { if (!prompt) setDraftBase(previousRunId); setPrompt(e.target.value); }}
           onKeyDown={(e) => {
             if (e.key !== "Enter" || e.nativeEvent.isComposing || e.keyCode === 229) return;
             // Enter sends, Shift+Enter breaks the line — what a chat composer
@@ -1469,11 +1489,11 @@ function Composer({
           {choice && <button className="small" type="button" onClick={() => select(null)} disabled={busy}
             title={t("thread.undoCombination")}>{t("thread.undoCombination")}</button>}
           {live && liveRunId && (
-            <button className="small danger" onClick={() => onStop(liveRunId)} title={t("thread.stopTitle")}>
+            <button className="small danger" disabled={delivery.disconnected} onClick={() => onStop(liveRunId)} title={t("thread.stopTitle")}>
               <Icon name="stop" size={11} /> {t("thread.stop")}
             </button>
           )}
-          <button className="send" title={t("thread.sendTitle")} disabled={busy || live || !prompt.trim() || !effectiveRuntime} onClick={() => submit()}>
+          <button className="send" title={t("thread.sendTitle")} disabled={changed || delivery.blocked || busy || live || !prompt.trim() || !effectiveRuntime} onClick={() => submit()}>
             {busy ? <span className="spinner" /> : <Icon name="arrowUp" size={16} />}
           </button>
         </div>
@@ -1488,8 +1508,8 @@ function Composer({
         <Modal title={t("thread.chooseCombination")} onClose={() => setPicker(null)}>
           <div className="combination-dialog">
             <p className="muted">{t("thread.combinationHint")}</p>
-            <CombinationCatalog harnesses={runtimeList} value={picker}
-              currentHarness={previousRuntimeId} onChange={setPicker} />
+            <CombinationPicker hosts={runtimes.data ?? []} value={picker}
+              current={previousRuntimeId} onChange={setPicker} />
             {inSelectable(picker.harness) && checksHarnessAuth(picker.harness) &&
               <HarnessAuthHint key={picker.harness} harness={picker.harness} />}
             {parked && <label className="combination-fresh">
@@ -1499,7 +1519,7 @@ function Composer({
             </label>}
             <div className="modal-actions">
               <button onClick={() => setPicker(null)}>{t("common.cancel")}</button>
-              <button className="primary" disabled={!inSelectable(picker.harness)} onClick={() => {
+              <button className="primary" disabled={!runtimeList.some(h=>h.id===picker.harness && supports(h,picker.model))} onClick={() => {
                 select(picker);
                 setPicker(null);
                 promptRef.current?.focus();
@@ -1512,65 +1532,6 @@ function Composer({
   );
 }
 
-type Combination = { harness: string; model: string; fresh?: boolean };
-type CatalogModel = { value: string; label: string; group?: string };
-
-function CombinationCatalog({ harnesses, value, currentHarness, onChange }: {
-  harnesses: HostHarnessRow[];
-  value: Combination;
-  currentHarness?: string;
-  onChange: (value: Combination) => void;
-}) {
-  const t = useT();
-  const [search, setSearch] = useState("");
-  const [filter, setFilter] = useState("");
-  const catalog = useAsync(async () => Promise.all(harnesses.map(async (harness) => {
-    try {
-      const models = await get<CatalogModel[]>(`/api/harnesses/${encodeURIComponent(harness.id)}/models`);
-      return { harness, models, error: false };
-    } catch {
-      return { harness, models: [] as CatalogModel[], error: true };
-    }
-  })), [harnesses.map(harness => harness.id).join(",")]);
-  // Expose a default per Harness even if enumeration isn't available. A
-  // concrete model appears only alongside a Harness that reports that ID.
-  const catalogByHarness = new Map(catalog.data?.map(row => [row.harness.id, row]));
-  const rows = harnesses.flatMap(harness => {
-    const entry = catalogByHarness.get(harness.id);
-    return [
-      { harness, model: "", label: t(harness.id === currentHarness ? "thread.keepSessionModel" : "thread.harnessDefault"), group: "",
-        missing: Boolean(entry?.error) },
-      ...(entry?.models ?? []).map(model => ({ harness, model: model.value, label: model.label, group: model.group ?? "", missing: false })),
-    ];
-  }).filter(row =>
-    (!filter || row.harness.id === filter) &&
-    `${row.label} ${row.model} ${row.group} ${row.harness.name} ${row.harness.id}`.toLocaleLowerCase()
-      .includes(search.trim().toLocaleLowerCase())
-  );
-  return <>
-    <div className="combination-filters">
-      <input autoFocus aria-label={t("thread.searchCombinations")} placeholder={t("thread.searchCombinations")}
-        value={search} onChange={e => setSearch(e.target.value)} />
-      <select className="pill" aria-label={t("thread.filterHarness")} value={filter} onChange={e => setFilter(e.target.value)}>
-        <option value="">{t("thread.allHarnesses")}</option>
-        {harnesses.map(h => <option key={h.id} value={h.id}>{h.name}</option>)}
-      </select>
-    </div>
-    <div className="combination-options" aria-label={t("thread.chooseCombination")}>
-      {rows.map(({ harness, model, label, group, missing }) => {
-        const selected = value.harness === harness.id && value.model === model;
-        return <button key={JSON.stringify([harness.id, model])} type="button" aria-pressed={selected}
-          data-harness={harness.id} data-model={model} className="combination-option"
-          onClick={() => onChange({ harness: harness.id, model, fresh: value.harness === harness.id && value.fresh })}>
-          <strong>{label}</strong>
-          <small>{[harness.name, group || (missing ? t("thread.modelCatalogFailed") : "")].filter(Boolean).join(" · ")}</small>
-        </button>;
-      })}
-    </div>
-    {catalog.loading && <small role="status">{t("thread.loadingCombinations")}</small>}
-    {!catalog.loading && rows.length === 0 && <small role="status">{t("thread.noCombinations")}</small>}
-  </>;
-}
 const combinationKey = (taskId: string) => `af.composer.combination.${taskId}`;
 
 function readCombination(taskId: string): Combination | null {

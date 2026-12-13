@@ -337,6 +337,12 @@ export function useAsync<T>(
   // later pass is an explicit refresh.
   const [tick, setTick] = useState<number | null>(null);
   useEffect(() => {
+    if (!window.fabricDevice?.remote) return;
+    const reload = () => setTick(t => (t ?? 0) + 1);
+    window.addEventListener("fabric:connected", reload);
+    return () => window.removeEventListener("fabric:connected", reload);
+  }, []);
+  useEffect(() => {
     let alive = true;
     setLoading(true);
     fn(tick !== null)

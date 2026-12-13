@@ -1,3 +1,4 @@
+import { remoteBridge, offline } from "../remoteLink";
 import { FONT_SCALE_CHANGED, getFontScale } from "../fontScale";
 import { useEffect, useRef, useState } from "react";
 import { Terminal } from "@xterm/xterm";
@@ -13,8 +14,8 @@ import type { MessageKey } from "../i18n";
  *
  * One PTY per session, one xterm per open CardDetail: the server replays a
  * `restore` snapshot on every attach, so closing the detail and re-opening it
- * is a clean detach/attach rather than a lost terminal. No auto-reconnect —
- * matches the server's "no auto recapture" rule; the user restarts the card.
+ * is a clean detach/attach. Only a remote transport interruption retries the
+ * same session. Restarting a process always requires an explicit action.
  *
  * Frame split: binary frames are raw PTY bytes (both directions), text
  * frames are JSON control messages (`restore` / `exit` / `error`).
@@ -99,6 +100,7 @@ export function BoardTerminal({ sessionId, interactive, onExit }: BoardTerminalP
   const t = useT();
   const hostRef = useRef<HTMLDivElement | null>(null);
   const [state, setState] = useState<TermState>("connecting");
+  const [attempt, reconnect] = useState(0);
   const [error, setError] = useState<string | null>(null);
   const onExitRef = useRef(onExit);
   onExitRef.current = onExit;
@@ -136,6 +138,10 @@ export function BoardTerminal({ sessionId, interactive, onExit }: BoardTerminalP
     let size = { cols: 0, rows: 0 };
     let fitTimer: number | undefined;
     let sawExit = false;
+    let reconnectTimer: number | undefined;
+    let rejected = false;
+    setError(null);
+    setState("connecting");
 
     const sendJson = (message: unknown) => {
       const ws = socket;
@@ -175,7 +181,7 @@ export function BoardTerminal({ sessionId, interactive, onExit }: BoardTerminalP
     const encoder = new TextEncoder();
     term.onData((data) => {
       const ws = socket;
-      if (!ws || ws.readyState !== WebSocket.OPEN) return;
+      if (offline() || !ws || ws.readyState !== WebSocket.OPEN) return;
       // Binary frames carry raw PTY input: xterm gives us decoded text, the
       // server's PTY expects UTF-8 bytes (v13 §5.2).
       ws.send(encoder.encode(data));
@@ -259,6 +265,7 @@ export function BoardTerminal({ sessionId, interactive, onExit }: BoardTerminalP
               : tRef.current("board.term.genericError");
           setError(code ? `${text} (${code})` : text);
           setState("error");
+          rejected = true;
           term.options.disableStdin = true;
         }
       } else if (data instanceof ArrayBuffer) {
@@ -280,13 +287,17 @@ export function BoardTerminal({ sessionId, interactive, onExit }: BoardTerminalP
       setState("error");
     };
 
-    socket.onclose = () => {
+    socket.onclose = (event) => {
       if (disposed) return;
+      if (remoteBridge && !sawExit && !rejected && event.code === 1006) {
+        reconnectTimer = window.setTimeout(() => reconnect(n=>n+1), 3000);
+      }
       setState((current) => (current === "exited" || current === "error" ? current : "closed"));
     };
 
     return () => {
       disposed = true;
+      clearTimeout(reconnectTimer);
       if (fitTimer !== undefined) window.clearTimeout(fitTimer);
       resizeObserver.disconnect();
       window.removeEventListener(FONT_SCALE_CHANGED, resizeFont);
@@ -299,7 +310,7 @@ export function BoardTerminal({ sessionId, interactive, onExit }: BoardTerminalP
       }
       term.dispose();
     };
-  }, [sessionId]);
+  }, [sessionId, attempt]);
 
   return (
     <div className="board-term">

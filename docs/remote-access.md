@@ -1,130 +1,49 @@
-# Fabric Remote Access v1
+# 个人账号服务与手机访问
 
-This guide is for the limited browser console. For a paired macOS app with the
-full host workbench, see [Desktop Remote Workbench](desktop-remote.md). The two
-features have separate host configuration and device credentials.
+服务支持单用户自托管。使用 Node.js 24 或更新版本，在仓库根目录安装依赖。仅将可信 HTTPS 入口转发至服务的回环端口，包括 WebSocket 升级请求。反向代理应保留 Origin，禁止记录请求正文和认证头。首次登记只向自己的设备开放。服务运营者可以控制设备目录、分发手机网页和处理账号密码，请仅使用自己信任的部署。
 
-Remote Access is **off by default**. It lets one paired browser send requests to one
-Agent Fabric host through a **self-hosted, trusted relay**. Fabric initiates the
-outbound WebSocket; do not expose Fabric's normal UI, admin API, token, or MCP
-port. Use a dedicated relay hostname. The relay serves only its small remote
-console, health check, host WebSocket and a fixed RPC entry point.
+## macOS 常驻服务
 
-This is a trusted-device feature, not team sharing: the remote browser can run
-natural-language instructions in the explicitly allowed local workspaces through
-the selected Codex, Claude Code or Pi Harness. Use a scratch workspace first.
-The Harness retains its usual permissions and provider configuration. A
-workspace allowlist is not an OS sandbox, and an agent can include sensitive
-information in its output. Anything in the shared remote console should be
-appropriate for both the paired device and the relay operator.
-
-## 1. Start a relay you control
-
-Generate **two independent** random values locally, one as the host registration
-key and one for browser pairing. This command prints an example; do not post the
-generated values in an issue, commit, or chat:
-
-```sh
-node --input-type=module -e '
-  import { createHash, randomBytes } from "node:crypto";
-  const sha = (s) => createHash("sha256").update(s).digest("hex");
-  const relayKey = randomBytes(32).toString("hex");
-  const invite = randomBytes(32).toString("hex");
-  console.log(JSON.stringify({
-    relayKey, relayKeySha256: sha(relayKey), invite, pairingSha256: sha(invite),
-    pairingExpiresAt: new Date(Date.now() + 15 * 60_000).toISOString()
-  }, null, 2));
-'
+```bash
+npm run control:build
+export FABRIC_ACCOUNT_EMAIL='owner@example.com'
+export FABRIC_RELAY_ORIGIN='https://your-host.example.com'
+export FABRIC_RELAY_PORT=18787
+# 首次安装从标准输入读取密码，文件需仅本人可读
+npm run control:install < /path/to/password-file
+npm run control:status
+curl -fsS http://127.0.0.1:18787/healthz
+npm run control:backup
 ```
 
-On the relay server, run from the checkout after installing dependencies. Replace
-`REPLACE_WITH_RELAY_KEY_SHA256` with the generated hash, not the raw key:
+默认目录为 ~/Library/Application Support/AgentFabricControl，包含 control.db、logs 和 backups。LaunchAgent 名称为 com.agentfabric.control，用户登录后常驻，独立于桌面应用。更新时重新构建和安装，已有数据库自动备份。支持 control:start、control:stop、control:backup、control:restore 和 control:reset-password。
 
-```sh
-FABRIC_RELAY_ORIGIN=https://relay.example.com \
-FABRIC_RELAY_HOST_KEY_SHA256='REPLACE_WITH_RELAY_KEY_SHA256' npm run remote:relay
+```bash
+npm run control:restore -- /absolute/path/to/backup.db
+npm run control:reset-password < /path/to/new-password-file
 ```
 
-Terminate TLS at a reverse proxy on the relay server and pass HTTP and WebSocket
-upgrades to `127.0.0.1:8787` (for example, a Caddy site with
-`reverse_proxy 127.0.0.1:8787`). Keep the backend private, preserve the
-Authorization and Origin headers, and disable proxy request/response body
-logging. Store only the SHA-256 of the host registration key on the relay.
-`FABRIC_RELAY_ORIGIN` must be the exact browser origin, without a trailing slash.
+恢复和重置均会清空设备授权，需在受信任网络重新登记。不能恢复旧 JSON 账号文件。账号数据库包含密码校验值、设备公钥、路由、授权、会话租约和操作记录。妥善保管备份。切勿暴露本机工作台端口。
 
-Docker option from the repository root:
+## Docker Compose
 
-```sh
-docker build -f deploy/relay/Dockerfile -t fabric-relay .
-docker run --rm -p 127.0.0.1:8787:8787 \
-  -e FABRIC_RELAY_ORIGIN=https://relay.example.com \
-  -e FABRIC_RELAY_HOST_KEY_SHA256='REPLACE_WITH_RELAY_KEY_SHA256' fabric-relay
+先执行 control:build，设置 FABRIC_RELAY_ORIGIN、FABRIC_ACCOUNT_EMAIL 和指向空目录的 FABRIC_CONTROL_DATA。设置 FABRIC_UID 和 FABRIC_GID，使容器可读构建产物、可写数据库目录。
+
+```bash
+docker compose -f deploy/compose/control.yaml run --rm -T -e FABRIC_ACCOUNT_EMAIL control node /app/provision.cjs < /path/to/password-file
+docker compose -f deploy/compose/control.yaml up -d
 ```
 
-For local testing only, use `http://127.0.0.1:8787` with the Node command
-and a matching `ws://127.0.0.1:8787/host` host link.
+只有首次初始化需要执行第一条命令。Compose 默认绑定 127.0.0.1:18787，外部使用受信任的 HTTPS 反向代理。
 
-## 2. Enroll the Fabric host and pair a browser
+## 桌面与手机
 
-In the Fabric host's own data directory (normally `~/.fabric` for
-`npm start`), create `remote-access.json` with permissions `0600`.
-Use existing workspace/Harness IDs from your local Fabric UI or CLI.
+[桌面登记与授权](desktop-remote.md)完成后，手机用浏览器打开同一 HTTPS 地址，登录并在可信电脑核对设备码。选择只读、操作与停止或操作与审批。授权覆盖所有共享主机及其本地工作区。支持添加到主屏幕。手机页面需要支持 Ed25519 和 X25519 的安全上下文。设备私钥保存在当前浏览器的站点存储中，请勿使用公共设备。
 
-```json
-{
-  "relayUrl": "wss://relay.example.com/host",
-  "relayKey": "<relayKey>",
-  "pairingSha256": "<pairingSha256>",
-  "pairingExpiresAt": "<pairingExpiresAt>",
-  "workspaceIds": ["<local workspace id>"],
-  "harnesses": ["codex", "claude-code", "pi"]
-}
-```
+手机 RPC 通过 X25519 派生密钥和 AES-GCM 加密。中继仍能看到连接时间、路由和流量大小。网页由服务提供，仍需要信任服务。Service Worker 只缓存应用静态文件。手机需联网读取正文及处理审批。浏览器另存按设备和主机隔离的加密索引，只含工作区名称、会话标题、状态和关联标识，离线最多展示 24 小时。密钥材料也位于同一浏览器，需保护设备和站点存储。退出、发现撤销或失去主机授权后清理对应索引。离线设备只有联网后才能收到撤销通知。
 
-Start or restart Fabric on the execution machine. Keep it awake. Open the relay
-URL in a trusted browser and paste **only the invite**, not the host registration
-key. The invite can enroll one browser, expires for new enrollments, and is not
-a device credential. Each tab in the same browser profile shares the enrolled
-browser credential; this is not suitable for a shared browser.
+手机在前台通过同源 WebSocket 订阅目录变化。订阅使用 30 秒有效的一次性票据。只有获批手机可收到工作区或会话变更提示，提示不含会话内容。手机合并短时间内的提示并重新请求主机。运行中仍会读取输出，回到前台和恢复连接时主动同步。
 
-To **revoke**, remove `remote-access.json` or replace `pairingSha256` and
-`pairingExpiresAt` with a freshly generated invite (keep the relay key and URL).
-The next request rechecks the host policy, including on an existing browser
-session. Revocation does not cancel work already accepted. Replace the policy
-atomically when editing a running host. Changing the relay address/key or
-reenabling after boot with the file absent requires restarting the host. To rotate
-the registration key, update the relay's configured hash too and restart the relay.
-“Forget this browser” only drops the local credential; revoke on the host before
-re-pairing.
+## 协议
 
-## What the remote console supports
-
-- List authorized workspaces, Harnesses and recent headless tasks; start Codex,
-  Claude Code and Pi and read bounded conversation/progress output.
-- Stop an individual run without undoing workspace changes.
-- Continue the same task only if its current adapter has a compatible native
-  session and can resume locally. There is no implicit handoff or new harness
-  selection on follow-up. Use local Fabric for cross-harness handoff.
-- Reconnect/catch up by event sequence; losing the browser or relay link does
-  not itself stop work already accepted. Browser output is capped and recovers
-  from Fabric, not the relay. If a write's reply is lost, submit the same action
-  and unchanged instruction again in the same tab so it reuses its request ID.
-  The host checks persisted receipts and run records. If it reports an unknown
-  outcome, check local Fabric before submitting a different request.
-
-There is no remote desktop, arbitrary PTY input, file browser, or remote approval
-routing in this version. Existing Kanban PTY/ACP live controls remain in the
-local UI; headless execution does not gain approval capability from the relay.
-This feature does not change or forward the Skills-over-MCP endpoint.
-
-Do not use an untrusted hosted relay. HTTPS/WSS protects the two transport hops,
-not payloads from the relay operator; this version has no end-to-end encryption.
-The relay keeps bounded in-memory request routing only. It never writes
-transcripts to disk, but it handles plaintext in memory and serves the browser
-code. Use a private tailnet/HTTPS endpoint or your own dedicated TLS reverse
-proxy and authenticate any administrative access independently. Browser pairing
-enables the explicit capability scope, not general administrative access.
-
-### Upgrading older host configurations
-
-See the [Host Harness upgrade guide](host-harnesses.md#从旧版升级) before restarting the host. Desktop pairing is separate. Direct start RPCs use `harness` and optionally `harnessModel`.
+桌面及手机用签名 POST 调用 /v1/auth/login、/v1/auth/refresh、/v1/auth/logout。账号更新使用 /v1/me、/v1/auth/password，设备操作使用 /v1/devices/approve、/v1/devices/revoke、/v1/devices/rename。刷新响应返回调用方获准查看的目录，可信桌面同时获得最近账号活动。每次调用校验设备签名、时间窗口和唯一随机数。桌面和手机订阅 /v1/events 获取目录变更通知，重新获取签名快照。代理需允许 /host、/v1/events 和 /desktop/v1/ 下的 WebSocket 连接，以及 /rpc、/v1/ 下的 HTTPS 请求。

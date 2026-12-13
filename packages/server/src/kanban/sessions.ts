@@ -162,6 +162,52 @@ export class KanbanSessionRuntime {
     this.transcripts = new KanbanTranscriptStore(options.dataDir);
   }
 
+  remoteSessions() {
+    return this.kanban.listSessions().flatMap(session => {
+      if (session.transport !== "acp" || this.kanban.latestSessionForCard(session.cardId)?.id !== session.id) return [];
+      const card = this.kanban.getCard(session.cardId);
+      if (card.column === "trash") return [];
+      const state = this.acpStates.get(session.id);
+      const live = this.isLive(session.id);
+      return [{ sessionId: session.id, workspaceId: card.workspaceId, title: card.title.slice(0,120),
+        status: session.status, live, agent: session.agentId,
+        canPause: !!session.nativeSessionId && live && !!state?.ready && !state.running && !state.permissions.size,
+        canResume: !!session.nativeSessionId && !live && (!state || this.canResume(state)) }];
+    });
+  }
+
+  async remoteControl(sessionId: string, action: string, allowed: () => boolean) {
+    const row = this.remoteSessions().find(r => r.sessionId === sessionId);
+    if (!row || !allowed()) return false;
+    if (action === "resume" && row.canResume) {
+      const state = await this.loadAcpState(this.kanban.getSession(sessionId));
+      if (!allowed() || this.kanban.latestSessionForCard(state.card.id)?.id !== sessionId) return false;
+      return this.resumeAcpSession(state);
+    }
+    if (action === "pause" && row.canPause || action === "stop" && row.live) {
+      await this.stop(sessionId);
+      return true;
+    }
+    return false;
+  }
+
+  pendingPermissions() {
+    return [...this.acpStates.values()].flatMap(state =>
+      this.stateLive(state) && !state.stopping ? [...state.permissions.values()].map(request => ({
+        sessionId: state.session.id, workspaceId: state.card.workspaceId, agent: state.session.agentId,
+        title: state.card.title, request,
+      })) : []);
+  }
+
+  async decide(sessionId: string, requestId: string, optionId: string, at: string) {
+    const state = this.acpStates.get(sessionId);
+    const pending = state?.permissions.get(requestId);
+    if (!state || !this.stateLive(state) || state.stopping || pending?.at !== at ||
+        !pending.options.some(option => option.optionId === optionId)) return false;
+    await this.answerAcpPermission(state, requestId, optionId);
+    return true;
+  }
+
   /** Live PTY for a session, if this process still owns one. */
   terminalFor(sessionId: ID): TerminalSession | undefined {
     return this.terminals.get(sessionId);
@@ -1036,6 +1082,11 @@ export class KanbanSessionRuntime {
       } else if (message.type === "permission") {
         const requestId = typeof message.requestId === "string" ? message.requestId : "";
         const optionId = typeof message.optionId === "string" ? message.optionId : null;
+        const pending = state.permissions.get(requestId);
+        if (!pending || (optionId !== null && !pending.options.some(o => o.optionId === optionId))) {
+          this.sendJson(socket, {type:"agent_error",code:"approval-unavailable",message:"审批已处理或选项无效"});
+          return;
+        }
         this.background(this.answerAcpPermission(state, requestId, optionId), "ACP permission answer");
       } else if (message.type === "stop") {
         this.background(this.stop(sessionId), "ACP session stop");
@@ -1675,7 +1726,9 @@ export class KanbanSessionRuntime {
 
   /** Answer a pending permission request; unknown ids are no-ops. */
   private async answerAcpPermission(state: AcpState, requestId: string, optionId: string | null): Promise<void> {
-    if (!state.permissions.delete(requestId)) return;
+    const pending = state.permissions.get(requestId);
+    if (!pending || (optionId !== null && !pending.options.some(o => o.optionId === optionId))) return;
+    state.permissions.delete(requestId);
     state.acp?.respondPermission(requestId, optionId);
     // Tabs hold the pending question on the card; tell them the answer is
     // recorded. Sent after the state write below so a client that reacts by
@@ -1683,7 +1736,7 @@ export class KanbanSessionRuntime {
     const announce = (): void => {
       this.broadcast(state, { type: "agent_permission_answered", requestId });
     };
-    if (state.exited || state.stopping) {
+    if (state.exited || state.stopping || state.permissions.size) {
       announce();
       return;
     }

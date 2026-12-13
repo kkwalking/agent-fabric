@@ -57,22 +57,34 @@ export async function cachedGet<T>(path: string, load: () => Promise<T>, force =
     if (pending) return (await pending) as T;
   }
   const request = load().then((value) => {
-    fresh.set(path, { at: Date.now(), value });
-    inFlight.delete(path);
+    if (inFlight.get(path) === request) {
+      fresh.set(path, { at: Date.now(), value });
+      inFlight.delete(path);
+    }
     return value;
   });
   // A failure must not be cached: the next view should retry, not reuse an error.
-  request.catch(() => inFlight.delete(path));
+  request.catch(() => { if (inFlight.get(path) === request) inFlight.delete(path); });
   inFlight.set(path, request);
   return request;
 }
+
+import { disconnected, offline, remoteBridge, retry } from "./remoteLink";
+if (remoteBridge) window.addEventListener("fabric:connected", invalidateApiCache);
 
 export async function api<T>(path: string, options?: RequestInit): Promise<T> {
   const headers = new Headers(options?.headers);
   if (options?.body && !headers.has("Content-Type")) {
     headers.set("Content-Type", "application/json");
   }
-  const res = await fetch(path, { ...options, headers });
+  if (options?.method && options.method !== "GET" && offline()) {
+    throw new ApiError("连接已中断，操作未发送", 409, "host-offline");
+  }
+  const res = await fetch(path, { ...options, headers }).catch(error => {
+    if (remoteBridge && !options?.signal?.aborted) { disconnected(); void retry(); }
+    throw error;
+  });
+  if (remoteBridge && res.status === 502) { disconnected(); void retry(); }
   const text = await res.text();
   let data: unknown = null;
   try {

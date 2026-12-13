@@ -5209,6 +5209,11 @@ button.switch-link {
   color: var(--ink-muted);
   font-size: var(--fs-sm);
 }
+.combination-dialog .modal-actions { flex-wrap: wrap; }
+.preset-list { display: grid; gap: 4px; max-height: 140px; overflow-y: auto; }
+.preset-list > div { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.preset-list .pill { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.preset-list button:last-child { flex: none; }
 .combination-dialog,
 .combination-dialog label {
   display: grid;

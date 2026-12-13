@@ -34,7 +34,7 @@ export function waitOpen(ws: WebSocket): Promise<void> {
   return new Promise((resolve, reject) => {
     const clear = () => { ws.off("open", open); ws.off("close", fail); ws.off("error", fail); };
     const open = () => { clear(); resolve(); };
-    const fail = () => { clear(); reject(new Error("relay-unavailable: cannot reach the configured desktop Relay or host")); };
+    const fail = (err?: unknown) => { clear(); reject(new Error(err instanceof Error && /404/.test(err.message) ? "host-offline: 主机未连接中继" : "relay-unavailable: cannot reach the configured desktop Relay or host")); };
     // Keep one error listener through shutdown, even before a stream is attached.
     ws.on("error", () => {});
     ws.once("open", open);
@@ -76,7 +76,7 @@ export function isKey(value: unknown): value is string {
 }
 
 /** Wait for the bounded, versioned line preceding encrypted HTTP, then restore any remaining bytes. */
-export async function line(socket: Duplex): Promise<string> {
+export async function line(socket: Duplex, limit = 220, timeout = 8000): Promise<string> {
   let pending = Buffer.alloc(0);
   return new Promise((resolve, reject) => {
     const clear = () => {
@@ -88,10 +88,10 @@ export async function line(socket: Duplex): Promise<string> {
       socket.pause();
     };
     const fail = () => { clear(); reject(new Error("device-handshake: incomplete or invalid response")); };
-    const timer = setTimeout(fail, 8000);
+    const timer = setTimeout(fail, timeout);
     const read = (chunk: Buffer) => {
       const end = chunk.indexOf(10);
-      if (pending.length + (end < 0 ? chunk.length : end) > 220) { fail(); return; }
+      if (pending.length + (end < 0 ? chunk.length : end) > limit) { fail(); return; }
       if (end < 0) { pending = Buffer.concat([pending, chunk]); return; }
       clear();
       if (end + 1 < chunk.length) socket.unshift(chunk.subarray(end + 1));

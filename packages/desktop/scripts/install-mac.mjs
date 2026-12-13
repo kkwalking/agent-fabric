@@ -10,20 +10,16 @@
  * 2. An `identity: null` build (see electron-builder.yml.js) carries Electron's
  *    own ad-hoc signature on the binary but no `Contents/_CodeSignature`, which
  *    does not verify and can make the app refuse to start. Re-signing ad-hoc
- *    after the copy fixes it, and this script always does that rather than
- *    leaving it as a "known limitation" someone has to remember.
+ *    only for unsigned local builds preserves certificate-signed releases.
  *
- * Steps: quit → copy the .app from the (verified) build output → ad-hoc re-sign
- * → clear quarantine → prove the installed bundle serves its API → drive the
- * installed window end to end (`verify-ui.mjs`).
- *
- * Options:
+ * Stage and verify before closing the previous installation.
  *   --dmg         install from the built dmg instead of release/mac-<arch>/.app
  *   --no-launch   copy and verify without starting the app afterwards
  *   --no-ui       skip the window-level check (smoke launch only)
  */
-import { execFileSync } from "node:child_process";
-import { existsSync, readFileSync, rmSync } from "node:fs";
+import { execFileSync, spawnSync } from "node:child_process";
+import { existsSync, readFileSync, rmSync, renameSync, mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -33,7 +29,7 @@ const target = "/Applications/AgentFabric.app";
 const args = process.argv.slice(2);
 const fromDmg = args.includes("--dmg");
 const launch = !args.includes("--no-launch");
-const uiCheck = !args.includes("--no-ui");
+const uiCheck = launch && !args.includes("--no-ui");
 const arch = process.arch === "arm64" ? "arm64" : "x64";
 
 if (process.platform !== "darwin") {
@@ -65,25 +61,6 @@ async function waitFor(predicate, timeoutMs, stepMs = 250) {
   return false;
 }
 
-// 1. Quit the running copy. `osascript` asks the app itself to quit, which runs
-//    its `before-quit` handler (server shutdown, window state saved); killing the
-//    process would skip that and leave the server socket held for a moment.
-if (existsSync(target)) {
-  if (tryRun("pgrep", ["-f", `${target}/Contents/MacOS/AgentFabric`]).trim()) {
-    console.log("[install] quitting the running app");
-    tryRun("osascript", ["-e", 'tell application id "com.agentfabric.desktop" to quit']);
-    const gone = await waitFor(() => !tryRun("pgrep", ["-f", `${target}/Contents/MacOS/AgentFabric`]).trim(), 15_000);
-    if (!gone) {
-      // A wedged instance still holds the bundle: stop it, since the copy below
-      // would otherwise produce an app that cannot start (single-instance lock).
-      console.log("[install] it did not quit in 15s — terminating it");
-      tryRun("pkill", ["-f", `${target}/Contents/MacOS/AgentFabric`]);
-      await waitFor(() => !tryRun("pgrep", ["-f", `${target}/Contents/MacOS/AgentFabric`]).trim(), 5000);
-    }
-  }
-}
-
-// 2. Copy the bundle to /Applications.
 let sourceApp;
 let mountPoint;
 if (fromDmg) {
@@ -92,7 +69,7 @@ if (fromDmg) {
     console.error(`[install] no dmg at ${dmg} — run \`npm run desktop:dmg\` first`);
     process.exit(1);
   }
-  mountPoint = join(tryRun("mktemp", ["-d"]).trim(), "mnt");
+  mountPoint = join(mkdtempSync(join(tmpdir(),"agentfabric-install-")), "mnt");
   run("mkdir", ["-p", mountPoint]);
   run("hdiutil", ["attach", "-nobrowse", "-readonly", "-mountpoint", mountPoint, dmg]);
   sourceApp = join(mountPoint, "AgentFabric.app");
@@ -104,24 +81,40 @@ if (!existsSync(sourceApp)) {
   process.exit(1);
 }
 
-console.log(`[install] copying ${sourceApp} → ${target}`);
-rmSync(target, { recursive: true, force: true });
-// `ditto` keeps the bundle layout and extended attributes intact; `cp -R` has
-// historically dropped things inside .app trees.
-run("ditto", [sourceApp, target]);
-if (mountPoint) {
-  tryRun("diskutil", ["eject", mountPoint]);
-  rmSync(dirname(mountPoint), { recursive: true, force: true });
+const stage = mkdtempSync("/Applications/.agentfabric-");
+const candidate = join(stage, "AgentFabric.app");
+const previous = join(stage, "previous.app");
+try {
+  run("ditto", [sourceApp, candidate]);
+  const info = spawnSync("codesign", ["-dv", "--verbose=4", candidate], { encoding: "utf8" });
+  if (/^Authority=|^TeamIdentifier=(?!not set)/m.test(info.stderr)) {
+    console.log("[install] preserving certificate signature");
+  } else {
+    if (process.env.FABRIC_SIGN_IDENTITY) throw Error("Missing certificate signature in build");
+    console.log("[install] ad-hoc development build, macOS may request Keychain access");
+    run("codesign", ["--force", "--deep", "--sign", "-", candidate]);
+  }
+  run("codesign", ["--verify", "--deep", "--strict", candidate]);
+  const running = () => tryRun("pgrep", ["-f", target + "/Contents/MacOS/AgentFabric"]).trim();
+  if (running()) {
+    tryRun("osascript", ["-e", 'tell application id "com.agentfabric.desktop" to quit']);
+    if (!await waitFor(() => !running(), 15000)) throw Error("AgentFabric still running, update cancelled");
+  }
+  if (existsSync(target)) renameSync(target, previous);
+  try {
+    renameSync(candidate, target);
+  } catch (error) {
+    if (existsSync(previous)) renameSync(previous, target);
+    throw error;
+  }
+  rmSync(previous, { recursive: true, force: true });
+} finally {
+  if (!existsSync(previous)) rmSync(stage, {recursive:true, force:true});
+  if (mountPoint) {
+    run("diskutil", ["eject", mountPoint]);
+    rmSync(dirname(mountPoint), {recursive:true, force:true});
+  }
 }
-
-// 3. Ad-hoc re-sign. Without this the copy carries a signature that does not
-//    verify (see the file header), and macOS may refuse to start it.
-console.log("[install] signing ad-hoc");
-run("codesign", ["--force", "--deep", "--sign", "-", target]);
-tryRun("codesign", ["--verify", "--deep", "--strict", target]);
-
-// 4. Quarantine: the bundle was built locally, but a dmg path can still carry it.
-tryRun("xattr", ["-dr", "com.apple.quarantine", target]);
 
 // 5. Prove the installed bundle actually serves its API. The app picks a free
 //    port, so the port is read from its own log line rather than guessed.

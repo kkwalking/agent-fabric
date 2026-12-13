@@ -98,7 +98,7 @@ async function main(): Promise<{ restart: () => void }> {
     await rm(appliedFlagPath, { force: true });
   }
 
-  const { app, shutdown, upgrade } = await createServer({
+  const { app, shutdown, upgrade, summary } = await createServer({
     dataDir,
     appliedFromRestart: appliedKeys,
     staticDir,
@@ -127,7 +127,7 @@ async function main(): Promise<{ restart: () => void }> {
   // kanban terminal websocket share the same port and auth token (v13 §5.1).
   const server = createHttpServer(app);
   server.on("upgrade", upgrade);
-  const stopDesktop = await connectDesktopHost(dataDir, port, host);
+  const stopDesktop = await connectDesktopHost(dataDir, port, host, summary);
   server.listen(port, host, () => {
     console.log(`[agent-fabric] API server listening on http://${host}:${port}`);
     console.log(`[agent-fabric] Data directory: ${dataDir}`);

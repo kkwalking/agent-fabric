@@ -1,34 +1,43 @@
-import { readFile, writeFile } from "node:fs/promises";
-import { connect as tcp, type Socket } from "node:net";
+import { equalHash } from "./wire.js";
+import { readFile } from "node:fs/promises";
+import { connect as tcp } from "node:net";
 import { join } from "node:path";
 import { createSecureContext, TLSSocket } from "node:tls";
 import type { WebSocket } from "ws";
 import { bridge, bytes, dial, HOST_PATH, isKey, LIMIT, line, relayOrigin, STREAM_PATH, waitOpen } from "./device-wire.js";
-import { digest, equalHash } from "./wire.js";
+import { DEVICE_CERT, DEVICE_PRIVATE_KEY, hostConfig, registry } from "./registry.js";
 
-export const DEVICE_CONFIG = "desktop-relay.json";
-export const DEVICE_CERT = "desktop-relay.crt";
-export const DEVICE_PRIVATE_KEY = "desktop-relay.key";
-export const deviceGrantFile = (dataDir: string, inviteHash: string) => join(dataDir, `desktop-device-${inviteHash}.sha256`);
-
-async function optional(file: string): Promise<string | undefined> {
-  try { return await readFile(file, "utf8"); }
-  catch (e) { if ((e as NodeJS.ErrnoException).code !== "ENOENT") throw e; }
+/** Only an authenticated channel may reach the host's loopback workbench. */
+export async function attachWorkbench(socket: TLSSocket, port: number, authorized: () => boolean) {
+  const upstream = tcp(port, "127.0.0.1");
+  socket.once("close", () => upstream.destroy());
+  upstream.on("error", () => socket.destroy());
+  await new Promise<void>((resolve, reject) => {
+    upstream.once("connect", resolve);
+    upstream.once("error", reject);
+    upstream.once("close", reject);
+  });
+  if (socket.destroyed || !authorized()) { upstream.destroy(); socket.destroy(); return; }
+  socket.write("OK\n");
+  bridge(socket, upstream);
+  socket.resume();
 }
 
 /** An enrolled desktop is a trusted workstation, with the authority of the host's local UI. */
-export async function connectDesktopHost(dataDir: string, port: number, bind = "127.0.0.1") {
-  const file = join(dataDir, DEVICE_CONFIG);
-  const raw = await optional(file);
-  if (raw === undefined) return;
+export async function connectDesktopHost(dataDir: string, port: number, bind = "127.0.0.1", summary: () => unknown = () => ({ tasks: [] }),
+    group?: () => Map<string,string>) {
+
+  const config = hostConfig(dataDir);
+  if (!config) return;
   if (bind !== "127.0.0.1") throw new Error("desktop-relay-bind: keep the Fabric host bound to 127.0.0.1");
-  const config = JSON.parse(raw);
-  const { origin, relayKey, route, inviteHash, expires } = config;
-  if (!isKey(relayKey) || !isKey(route) || !isKey(inviteHash) || !Number.isSafeInteger(expires)) {
-    throw new Error("desktop-relay-config: invalid configuration; regenerate the pairing code on the host");
-  }
+  const { origin, relayKey, route } = config;
   const endpoint = relayOrigin(origin);
-  const grantFile = deviceGrantFile(dataDir, inviteHash);
+  const grants = registry(dataDir, config);
+  let state = "connecting";
+  const owners = new Map<WebSocket, string>();
+  function revoke(device: string) {
+    for (const [ws, owner] of owners) if (owner === device) ws.terminate();
+  }
   const context = createSecureContext({
     cert: await readFile(join(dataDir, DEVICE_CERT)),
     key: await readFile(join(dataDir, DEVICE_PRIVATE_KEY)),
@@ -48,23 +57,23 @@ export async function connectDesktopHost(dataDir: string, port: number, bind = "
     control?.terminate();
     for (const ws of links.values()) ws.terminate();
   };
-  const allowed = async () => !stopped && await optional(file) === raw && !stopped;
+  const allowed = () => !stopped && JSON.stringify(hostConfig(dataDir)) === JSON.stringify(config);
+
   // Disabling/rotating the host config also drops already authenticated HTTP/WS streams.
-  let checking = false;
   const watch = setInterval(() => {
-    if (checking) return;
-    checking = true;
-    void allowed().then((yes) => { if (!yes) stop(); }, stop).finally(() => { checking = false; });
+    try {
+      if (!allowed()) return stop();
+      for (const id of new Set(owners.values())) if (group ? !group().has(id) : !grants.read(id)?.deviceHash) revoke(id);
+    } catch { stop(); }
   }, 2000);
   watch.unref();
 
   async function open(id: string) {
     if (stopped || links.size >= LIMIT || links.has(id)) return;
-    const ws = dial(endpoint, STREAM_PATH + id, relayKey);
+    const ws = dial(endpoint, STREAM_PATH + id, relayKey, route);
     links.set(id, ws);
-    ws.once("close", () => { if (links.get(id) === ws) links.delete(id); });
+    ws.once("close", () => { owners.delete(ws); if (links.get(id) === ws) links.delete(id); });
     let secure: TLSSocket | undefined;
-    let upstream: Socket | undefined;
     try {
       const channel = bytes(ws);
       channel.on("error", () => secure?.destroy());
@@ -72,33 +81,25 @@ export async function connectDesktopHost(dataDir: string, port: number, bind = "
       await waitOpen(ws);
       secure = new TLSSocket(channel, { isServer: true, secureContext: context });
       secure.on("error", () => secure?.destroy());
-      secure.once("close", () => { channel.destroy(); upstream?.destroy(); });
+      secure.once("close", () => channel.destroy());
       const fields = (await line(secure)).split(" ");
       const deny = () => secure!.end("DENIED\n");
-      if (!await allowed()) { deny(); return; }
-      if (fields[0] === "PAIR" && fields.length === 3 && equalHash(inviteHash, fields[1]) && isKey(fields[2])) {
-        const device = digest(fields[2]);
-        const saved = await optional(grantFile);
-        if (saved === undefined && expires > Date.now()) {
-          try { await writeFile(grantFile, device, { mode: 0o600, flag: "wx" }); }
-          catch (error) { if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error; }
-        }
-        secure.end((await optional(grantFile)) === device && await allowed() ? "OK\n" : "DENIED\n");
+      if (!allowed()) { deny(); return; }
+      if (!group && fields[0] === "PAIR" && fields.length === 3) {
+        secure.end(grants.pair("desktop", fields[1], fields[2]) ? "OK\n" : "DENIED\n");
         return;
       }
-      if (fields[0] !== "OPEN" || fields.length !== 2 || !equalHash(await optional(grantFile), fields[1]) || !await allowed()) {
-        deny();
+      const member = group && [...group()].find(([,hash])=>equalHash(hash,fields[1]));
+      const grant = ["OPEN", "INFO"].includes(fields[0]) && fields.length === 2 &&
+        (group ? member && {id:member[0]} : grants.authorize("desktop", fields[1]));
+      if (!grant) { deny(); return; }
+      if (fields[0] === "INFO") {
+        secure.end("OK " + Buffer.from(JSON.stringify(summary())).toString("base64url") + "\n");
         return;
       }
-      upstream = tcp(port, "127.0.0.1");
-      upstream.on("error", () => secure?.destroy());
-      await new Promise<void>((resolve, reject) => { upstream!.once("connect", resolve); upstream!.once("error", reject); upstream!.once("close", reject); });
-      if (!await allowed() || secure.destroyed) { upstream.destroy(); secure.destroy(); return; }
-      secure.write("OK\n");
-      bridge(secure, upstream);
-      secure.resume();
+      owners.set(ws, grant.id);
+      await attachWorkbench(secure, port, () => allowed() && (group ? group().has(grant.id) : !!grants.read(grant.id)?.deviceHash));
     } catch {
-      upstream?.destroy();
       secure?.destroy();
       ws.terminate();
     }
@@ -112,16 +113,20 @@ export async function connectDesktopHost(dataDir: string, port: number, bind = "
       deadline = setTimeout(() => ws.terminate(), 45000);
       deadline.unref();
     };
-    ws.on("open", pulse);
+    ws.on("open", () => { state = "online"; pulse(); });
     ws.on("ping", pulse);
-    ws.on("error", () => {});
+    ws.on("error", (error) => { state = /401/.test(error.message) ? "registration-denied" : "relay-unavailable"; });
     ws.on("message", (value, binary) => { const id = value.toString(); if (!binary && isKey(id)) void open(id); });
     ws.once("close", () => {
+      if (state === "online") state = "reconnecting";
       clearTimeout(deadline);
       for (const stream of links.values()) stream.terminate();
       if (!stopped) { retry = setTimeout(register, 1500 + Math.random() * 1000); retry.unref(); }
     });
   }
   register();
-  return stop;
+  return Object.assign(stop, { revoke, status: () => ({
+    state: stopped ? "disabled" : state,
+    active: [...new Set(owners.values())],
+  }) });
 }

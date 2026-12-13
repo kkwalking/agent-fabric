@@ -23,8 +23,8 @@
  */
 const { mkdirSync, writeFileSync } = require("node:fs");
 const { join } = require("node:path");
-const { remoteWindows } = require("./remote-window.js");
-const { app, BrowserWindow, dialog, ipcMain, Menu, screen, shell } = require("electron");
+const { remoteWindows, notifyChanges } = require("./remote-window.js");
+const { app, BrowserWindow, dialog, ipcMain, Menu, screen, shell, safeStorage, powerMonitor, powerSaveBlocker } = require("electron");
 
 // Chromium switches tuned for a long-lived local app rather than a browser
 // tab: never go dormant on the renderer (the window must stay interactive even
@@ -52,7 +52,7 @@ const HOST = "127.0.0.1";
  * own loopback page may call this.
  */
 ipcMain.handle("agentfabric:pick-directory", async (event, defaultPath) => {
-  if (!/^http:\/\/127\.0\.0\.1:\d+\//.test(event.senderFrame?.url ?? "")) return null;
+  assertLocal(event);
   const options = {
     properties: ["openDirectory", "createDirectory"],
     defaultPath:
@@ -80,10 +80,50 @@ const dataDir = process.env.AGENTFABRIC_DATA_DIR ?? join(app.getPath("home"), ".
 
 /** One window at a time: a second launch focuses the running one. */
 let mainWindow = null;
-const remote = remoteWindows({ load: () => require(backendEntry), localWindow: () => mainWindow, refreshMenu: buildMenu });
+const remote = remoteWindows({ load: () => require(backendEntry), localWindow: () => mainWindow, refreshMenu: buildMenu, notify: () => preferences.notifications });
 
 /** The running in-process server, so a configuration restart can replace it. */
 let backend = null;
+const preferencePath = () => join(app.getPath("userData"), "host-preferences.json");
+let preferences = { background: false, awake: false, notifications: true };
+let lastSummary, blocker;
+function assertLocal(event) {
+  if (!backend || event.sender !== mainWindow?.webContents || event.senderFrame !== event.sender.mainFrame ||
+      new URL(event.senderFrame.url).origin !== `http://${HOST}:${backend.port}`) throw new Error("local-window-required");
+}
+function monitor() {
+  if (!backend || quitting) return;
+  const next = { ...backend.server.summary(), state: "online", lastSync: Date.now() };
+  if (preferences.awake && next.active) {
+    if (blocker === undefined) blocker = powerSaveBlocker.start("prevent-app-suspension");
+  } else if (blocker !== undefined) {
+    powerSaveBlocker.stop(blocker);
+    blocker = undefined;
+  }
+  if (lastSummary && preferences.notifications) notifyChanges("本机", lastSummary, next, () => {
+    mainWindow?.show();
+    mainWindow?.focus();
+  });
+  lastSummary = next;
+}
+ipcMain.handle("fabric:manage", async (event, action, args = {}) => {
+  assertLocal(event);
+  if (action.startsWith("account-")) return backend.account.command(action,args);
+  if (["catalogs","activity","capabilities","panel-bounds","hide-panel","open","retry","list"].includes(action)) return remote.command(action, args);
+  if (action === "overview") return { local: backend.server.summary(), hosts: await remote.command("list") };
+  if (action === "preferences") {
+    if (typeof args.login === "boolean") app.setLoginItemSettings({ openAtLogin: args.login });
+    const next = { ...preferences };
+    for (const key of ["background","awake","notifications"]) if (typeof args[key] === "boolean") next[key] = args[key];
+    writeFileSync(preferencePath(), JSON.stringify(next), {mode: 0o600});
+    preferences = next;
+    monitor();
+    return;
+  }
+  if (action === "status") return { label: require("node:os").hostname(),
+    preferences: { ...preferences, login: app.getLoginItemSettings().openAtLogin } };
+  throw new Error("unknown-device-action");
+});
 
 /**
  * Window geometry is remembered between launches: a desktop app that forgets
@@ -232,7 +272,33 @@ async function startBackend() {
     // hand us this line, so calling it back would recurse.
     onLog: (line) => process.stderr.write(`[server] ${line}\n`),
   });
-  return { server, port };
+  const vault = {
+    async encryptString(value) {
+      if (!await safeStorage.isAsyncEncryptionAvailable()) throw new Error("keychain-unavailable");
+      return safeStorage.encryptStringAsync(value);
+    },
+    async decryptString(bytes) {
+      if (!await safeStorage.isAsyncEncryptionAvailable()) throw new Error("keychain-unavailable");
+      return (await safeStorage.decryptStringAsync(bytes)).result;
+    },
+  };
+  process.env.FABRIC_DESKTOP_VERSION = app.getVersion();
+  const account = require(backendEntry).accountClient(dataDir,port,server.summary,vault,remote.accountProfiles,server.accountMobile);
+  // Explicit, one-shot unattended enrollment. Approval is always separate.
+  if(process.argv.includes("--enroll-device")){
+    const fs=require("node:fs");
+    const file=join(dataDir,"enroll-device.json");
+    if(fs.existsSync(file)){
+      try {
+        const st=fs.lstatSync(file);
+        if(!st.isFile() || st.uid!==process.getuid() || (st.mode&0o077)!==0 || Date.now()-st.mtimeMs>300000) throw Error("invalid-enrollment-file");
+        const input=JSON.parse(fs.readFileSync(file,"utf8"));
+        fs.unlinkSync(file);
+        void account.command("account-login",input).catch(e=>console.error("device-enrollment-failed",e.message));
+      } catch(error){console.error("device-enrollment-failed",error.message);}
+    }
+  }
+  return { server, port, account };
 }
 
 /**
@@ -246,6 +312,7 @@ async function restartBackend() {
   const previous = backend;
   backend = null;
   try {
+    previous?.account.close();
     previous?.server.shutdown();
     previous?.server.server?.close();
   } catch (err) {
@@ -295,6 +362,11 @@ async function createWindow(url) {
     event.preventDefault();
     win.webContents[command]();
   });
+  const restrict = (event, target) => {
+    if (new URL(target).origin !== `http://${HOST}:${backend?.port}`) event.preventDefault();
+  };
+  win.webContents.on("will-navigate", restrict);
+  win.webContents.on("will-redirect", restrict);
   win.webContents.setWindowOpenHandler(({ url: target }) => {
     void shell.openExternal(target);
     return { action: "deny" };
@@ -303,8 +375,8 @@ async function createWindow(url) {
     if (!quitting) rememberBounds(win);
     if (quitting) return;
     event.preventDefault();
-    quitting = true;
-    app.quit();
+    if (preferences.background) win.hide();
+    else app.quit();
   });
   await win.loadURL(url);
   return win;
@@ -335,19 +407,38 @@ if (!app.requestSingleInstanceLock()) {
   app.quit();
 } else {
   app.on("second-instance", () => {
+    mainWindow?.show();
     if (mainWindow?.isMinimized()) mainWindow.restore();
     mainWindow?.focus();
   });
-  app.whenReady().then(() => {
+  app.on("activate", () => { mainWindow?.show(); mainWindow?.focus(); });
+  app.whenReady().then(async () => {
+    const fs = require("node:fs");
+    if (fs.existsSync(preferencePath())) {
+      try { Object.assign(preferences, JSON.parse(fs.readFileSync(preferencePath(), "utf8"))); }
+      catch (error) { dialog.showErrorBox("host-preferences-invalid", error.message); }
+    }
     buildMenu();
-    return boot();
+    await boot();
+    remote.start();
+    const resume=()=>backend?.account.resume();
+    powerMonitor.on("resume",resume);
+    powerMonitor.on("unlock-screen",resume);
+    monitor();
+    setInterval(monitor, 4000).unref();
   });
   // Quitting must go through the server's own teardown (kill harness and git
   // child processes). Electron would otherwise exit on the spot, leaving that
   // work orphaned — which is exactly what `shutdown()` exists to prevent.
   // Synchronous on purpose: it has to finish before the process ends.
-  app.on("before-quit", () => {
+  app.on("before-quit", (event) => {
+    const count = backend?.server.summary().active;
+    if (!quitting && count && dialog.showMessageBoxSync({
+      type: "warning", buttons: ["继续运行", "退出并停止"], defaultId: 0, cancelId: 0,
+      message: "本机有 " + count + " 个活动会话，退出将中断执行。", detail: "其他主机上的任务会继续运行。",
+    }) !== 1) { event.preventDefault(); return; }
     quitting = true;
+    backend?.account.close();
     remote.close();
     try {
       backend?.server.shutdown();

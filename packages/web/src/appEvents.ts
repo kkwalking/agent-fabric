@@ -4,8 +4,8 @@
  * The GET cache in `api.ts` is invalidated by a write, but that only makes the
  * *next* read fresh — it cannot tell a view that is already on screen to read
  * again. Views that show Tasks therefore reload when another view says Tasks
- * changed. These events never leave this window; a second window still picks
- * up changes on its own navigation (or its next write).
+ * changed. App also translates the host catalog stream
+ * into these signals for writes made by other clients.
  *
  * Every writer announces what it wrote. Before this, only the board did: a
  * delete from the task list left the rail stale, a restore from Trash left both

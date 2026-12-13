@@ -20,6 +20,7 @@ export type ErrorCode =
   | "workspace-not-found"
   | "workspace-duplicate"
   /* Runtime */
+  | "combination-unavailable"
   | "runtime-unavailable"
   | "resume-unavailable"
   | "runtime-create-failed"
@@ -98,6 +99,7 @@ const STAGE_BY_CODE: Partial<Record<ErrorCode, FailureStage>> = {
   "workspace-unavailable": "workspace",
   "workspace-invalid": "workspace",
   "workspace-duplicate": "workspace",
+  "combination-unavailable": "runtime",
   "runtime-unavailable": "runtime",
   "resume-unavailable": "runtime",
   "runtime-create-failed": "runtime",
@@ -153,6 +155,7 @@ export function isDomainError(err: unknown): err is DomainError {
 export function httpStatusForCode(code: ErrorCode): number {
   if (code.endsWith("-not-found")) return 404;
   if (
+    code === "combination-unavailable" ||
     code === "workspace-duplicate" ||
     code === "task-busy" ||
     // The action is refused because of what the record currently is (a board

@@ -14,6 +14,7 @@
     "dev": "tsx watch src/index.ts",
     "start": "tsx src/index.ts",
     "test": "node --import tsx --test --test-concurrency=1 src/*.test.ts",
+    "remote:account": "tsx src/remote/provision.ts",
     "remote:relay": "tsx src/remote/main.ts"
   },
   "dependencies": {

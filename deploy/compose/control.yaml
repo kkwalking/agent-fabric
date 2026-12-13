@@ -1,0 +1,17 @@
+services:
+  control:
+    image: node:24-slim
+    restart: unless-stopped
+    read_only: true
+    user: "${FABRIC_UID:-1000}:${FABRIC_GID:-1000}"
+    volumes:
+      - ../../packages/control-server/dist:/app:ro
+      - ${FABRIC_CONTROL_DATA:?set data directory}:/data
+    environment:
+      FABRIC_ACCOUNT_FILE: /data/control.db
+      FABRIC_RELAY_ORIGIN: ${FABRIC_RELAY_ORIGIN:?set https origin}
+      FABRIC_RELAY_BIND: 0.0.0.0
+      FABRIC_RELAY_PORT: 8787
+    ports:
+      - "127.0.0.1:18787:8787"
+    command: ["node", "/app/control.cjs"]

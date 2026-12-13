@@ -113,6 +113,22 @@ export function emptyDatabase(): Database {
  * and trivially replaceable by a real database later.
  */
 export class Store {
+  private readonly observers = new Set<(collection: CollectionName, id?: ID, taskId?: ID) => void>();
+
+  onCommitted(listener: (collection: CollectionName, id?: ID, taskId?: ID) => void) {
+    this.observers.add(listener);
+    return () => this.observers.delete(listener);
+  }
+
+  private committed(collection: CollectionName, row?: { id: ID }) {
+    const taskId = collection === "tasks" ? row?.id :
+      row && "taskId" in row && typeof row.taskId === "string" ? row.taskId : undefined;
+    for (const listener of this.observers) {
+      try { listener(collection, row?.id, taskId); }
+      catch (error) { console.error("store-observer-failed", error); }
+    }
+  }
+
   private db: Database = emptyDatabase();
   /** Opaque legacy JSON kept out of the database model and carried only into disk writes. */
   #retiredNativeStates: unknown;
@@ -240,6 +256,7 @@ export class Store {
   async replaceCollection<T extends { id: ID }>(col: CollectionName, items: T[]): Promise<void> {
     (this.db[col] as unknown as T[]) = items;
     await this.persist();
+    this.committed(col);
   }
 
   async updateConfig(patch: AppConfig): Promise<AppConfig> {
@@ -342,6 +359,7 @@ export class Store {
     if (col === "runtimes" && this.db.runtimes === undefined) this.db.runtimes = arr as unknown as Runtime[];
     arr.push(item);
     await this.persist();
+    this.committed(col, item);
     return item;
   }
 
@@ -349,17 +367,20 @@ export class Store {
     const arr = this.list<T>(col);
     const idx = arr.findIndex((x) => x.id === id);
     if (idx === -1) return undefined;
-    arr[idx] = { ...arr[idx], ...patch };
+    const updated = { ...arr[idx], ...patch };
+    arr[idx] = updated;
     await this.persist();
-    return arr[idx];
+    this.committed(col, updated);
+    return updated;
   }
 
   async remove(col: CollectionName, id: ID): Promise<boolean> {
     const arr = this.list<{ id: ID }>(col);
     const idx = arr.findIndex((x) => x.id === id);
     if (idx === -1) return false;
-    arr.splice(idx, 1);
+    const [removed] = arr.splice(idx, 1);
     await this.persist();
+    this.committed(col, removed);
     return true;
   }
 

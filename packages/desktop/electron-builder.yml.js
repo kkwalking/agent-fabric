@@ -20,7 +20,7 @@ export default {
   productName: "AgentFabric",
   // Pinned so the binary electron-builder downloads matches the Electron in
   // node_modules (electron-builder cannot resolve a "^" range on its own).
-  electronVersion: "39.8.10",
+  electronVersion: "45.7.0",
   // The app has no dependencies of its own to install: the server is a single
   // bundle and the only native module (node-pty) is copied in by
   // `extraResources`. Without this electron-builder tries to rebuild a
@@ -29,7 +29,7 @@ export default {
   copyright: "AgentFabric",
   // Only the Electron main process is packed into the asar; the server bundle,
   // web assets and native addon are unpacked resources (see extraResources).
-  files: ["src/main.js", "src/preload.js", "src/remote-window.js", "package.json"],
+  files: ["src/main.js", "src/preload.js", "src/remote-preload.js", "src/remote-window.js", "package.json"],
   asar: true,
   directories: {
     output: "release",
@@ -58,9 +58,8 @@ export default {
     // without any download. One architecture per run: the Node runtime the app
     // ships is Electron's binary for that arch.
     target: ["dir"],
-    // Unsigned ad-hoc build: no Apple Developer identity is assumed. Users open
-    // it with right-click → Open, or xattr -dr com.apple.quarantine.
-    identity: null,
+    // Local builds are signed ad hoc by the installer unless a certificate was specified.
+    identity: process.env.FABRIC_SIGN_IDENTITY || null,
     hardenedRuntime: false,
     darkModeSupport: true,
   },

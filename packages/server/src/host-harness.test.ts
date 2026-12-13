@@ -41,6 +41,9 @@ test("host Harnesses discover native models, preserve native resume, and reject 
   };
   try {
     assert.equal((await call("/api/runtimes")).status, 410);
+    const combinations = (await call("/api/combinations")).data;
+    const pi = combinations.find((row:{id:string})=>row.id==="pi");
+    assert.ok(pi.installed && pi.models.some((m:{provider:string;value:string})=>m.provider==="local" && m.value==="local/pi-fixture-model"));
     const catalog = (await call("/api/harnesses")).data;
     assert.equal(catalog.find((row: { id: string }) => row.id === "pi")?.installed, true);
     assert.deepEqual((await call("/api/harnesses/codex/models")).data, [{ value: "codex-fixture", label: "Codex fixture" }]);
@@ -49,12 +52,15 @@ test("host Harnesses discover native models, preserve native resume, and reject 
     process.env.FAKE_CODEX_LOGGED_OUT = "";
     const workspace = (await call("/api/workspaces", { type: "local", name: "Work", path })).data;
     const input = { workspaceId: workspace.id, prompt: "Harmless fixture" };
+    const staleCombination = await call("/api/runs",{...input,harness:"pi",combinationVersion:"staleCombination"});
+    assert.equal(staleCombination.status,409);
+    assert.equal(staleCombination.data.code,"combination-unavailable");
     const missing = await call("/api/runs", input);
     assert.equal(missing.status, 400);
     assert.equal((await call("/api/runs", { ...input, harness: "pi", harnessModel: "unknown/model" })).status, 400);
     assert.equal((await call("/api/runs", { ...input, runtimeId: "rt_retired" })).status, 400);
     assert.deepEqual((await call("/api/runs")).data, []);
-    const started = await call("/api/runs", { ...input, harness: "pi", harnessModel: "local/pi-fixture-model" });
+    const started = await call("/api/runs", { ...input, combinationVersion:pi.version, harness: "pi", harnessModel: "local/pi-fixture-model" });
     assert.equal(started.status, 201, JSON.stringify(started.data));
     const first = await settled(started.data.run.id);
     assert.equal(first.status, "completed", first.error);

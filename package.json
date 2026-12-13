@@ -27,7 +27,14 @@
     "desktop:verify:empty": "npm run verify:ui:empty -w @agentfabric/desktop",
     "e2e": "node scripts/e2e-workspace-board-task.mjs",
     "remote:relay": "npm run remote:relay -w @agentfabric/server",
-    "remote:invite": "tsx packages/server/src/remote/device-invite.ts"
+    "control:build": "node packages/control-server/control.mjs build",
+    "control:install": "node packages/control-server/control.mjs install",
+    "control:start": "node packages/control-server/control.mjs start",
+    "control:stop": "node packages/control-server/control.mjs stop",
+    "control:status": "node packages/control-server/control.mjs status",
+    "control:backup": "node packages/control-server/control.mjs backup",
+    "control:restore": "node packages/control-server/control.mjs restore",
+    "control:reset-password": "node packages/control-server/control.mjs reset-password"
   },
   "devDependencies": {
     "@types/node": "^24.0.0",

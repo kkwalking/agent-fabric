@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { once } from "node:events";
@@ -10,9 +11,9 @@ import { test } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { WebSocket } from "ws";
 import { makeFixtures } from "@agentfabric/core/testkit";
-import { createServer } from "./app.js";
+import { createServer } from "./remote/transport.test-helper.js";
 import { withTestChromium } from "./remote/browser.test-helper.js";
-import { openDesktopProxy, pairDesktop } from "./remote/device-client.js";
+import { openDesktopProxy, pairDesktop, probeDesktop } from "./remote/device-client.js";
 import { key } from "./remote/device-wire.js";
 import { createRemoteRelay } from "./remote/relay.js";
 import { digest } from "./remote/wire.js";
@@ -57,19 +58,47 @@ test("paired desktop workbench creates a session on the host, sends live input a
       const device = key();
       for (let i = 0; ; i++) {
         try { return await pairDesktop(output.trim(), device); }
-        catch (e) { if (i >= 40 || !/relay-unavailable/.test(String(e))) throw e; await delay(65); }
+        catch (e) { if (i >= 40 || !/host-offline|relay-unavailable/.test(String(e))) throw e; await delay(65); }
       }
     };
-    proxy = await openDesktopProxy(await pair());
+    const air = await pair();
+    proxy = await openDesktopProxy(air);
+    const manage = host.manage as (action:string,args?:unknown)=>Promise<any>;
+    const status = await manage("status");
+    assert.equal(status.state, "online");
+    assert.ok(!JSON.stringify(status).includes(relayKey));
+    assert.ok(!JSON.stringify(status).includes(air.deviceKey));
+    const issued = await manage("invite", {label:"Second Air",access:{kind:"desktop"}});
+    const other = await pairDesktop(issued.code,key());
+    assert.deepEqual(await probeDesktop(other),{tasks:[],active:0});
+    await manage("revoke",{id:issued.id});
+    await assert.rejects(probeDesktop(other),/device-denied/);
+    const second = await createServer({dataDir:join(dir,"secondary"),port:0});
+    try {
+      const command = second.manage as typeof manage;
+      await command("configure",{origin,relayKey,label:"Studio"});
+      const invite = await command("invite",{label:"Air",access:{kind:"desktop"}});
+      for (let i=0;(await command("status")).state !== "online" && i<50;i++) await delay(40);
+      const studio = await pairDesktop(invite.code,key());
+      assert.notEqual(air.route,studio.route);
+      await assert.rejects(probeDesktop({...studio,deviceKey:air.deviceKey}),/device-denied/);
+      await command("disable");
+      await assert.rejects(probeDesktop(studio),/host-offline|relay-unavailable|device-handshake|host-tls/);
+      assert.deepEqual(await probeDesktop(air),{tasks:[],active:0});
+    } finally {
+      second.shutdown();
+      second.server?.close();
+      second.server?.closeAllConnections();
+    }
     const extra = { [proxy.header]: proxy.windowKey };
     const page = await fetch(proxy.origin, { headers: extra });
     const cookie = page.headers.get("set-cookie")?.split(";")[0];
     assert.match(cookie ?? "", /^af_token=/);
     await page.text();
-    const api = async (path: string, data?: unknown) => {
+    const api = async (path: string, data?: unknown, request?: string) => {
       const response = await fetch(proxy!.origin + path, {
         method: data === undefined ? "GET" : "POST",
-        headers: { ...extra, cookie: cookie!, "content-type": "application/json" },
+        headers: { ...extra, cookie: cookie!, "content-type": "application/json", ...(request ? {"x-fabric-request":request} : {}) },
         body: data === undefined ? undefined : JSON.stringify(data),
       });
       const result = await response.text();
@@ -128,7 +157,13 @@ test("paired desktop workbench creates a session on the host, sends live input a
     assert.equal(pi.installed, true);
     const models = await api("/api/harnesses/pi/models");
     assert.ok(models.some((option: { value: string }) => option.value === "local/pi-fixture-model"));
-    const { run: headless } = await api("/api/runs", { workspaceId: workspace.id, harness: pi.id, harnessModel: "local/pi-fixture-model", prompt: "Standard remote task" });
+    const request = digest(air.deviceKey) + "." + randomUUID();
+    const input = { workspaceId: workspace.id, harness: pi.id, harnessModel: "local/pi-fixture-model", prompt: "Standard remote task" };
+    const { run: headless } = await api("/api/runs",input,request);
+    assert.equal((await api("/api/message-receipts/"+request)).run.id,headless.id);
+    assert.equal((await api("/api/runs",input,request)).run.id,headless.id);
+    await assert.rejects(api("/api/runs",{...input,prompt:"Different"},request),/request-conflict/);
+    assert.ok((await probeDesktop(air) as any).tasks.some((t:any)=>t.runId===headless.id));
     assert.equal(headless.harnessModel, "local/pi-fixture-model");
     for (let i = 0; ; i++) {
       const result = await api(`/api/runs/${headless.id}`);
@@ -139,6 +174,22 @@ test("paired desktop workbench creates a session on the host, sends live input a
     const events = await api(`/api/runs/${headless.id}/events`);
     assert.ok(events.some((event: { type: string; data: { role?: string } }) => event.type === "agent.message" && event.data.role === "assistant"));
 
+    const followId = digest(air.deviceKey) + "." + randomUUID();
+    const follow = {prompt:"Continue on the mini",fromRunId:headless.id,harness:pi.id,mode:"resume"};
+    const path = "/api/tasks/" + headless.taskId + "/continue";
+    const accepted = await api(path,follow,followId);
+    assert.equal((await api(path,follow,followId)).run.id,accepted.run.id);
+    assert.equal((await api("/api/message-receipts/"+followId)).run.id,accepted.run.id);
+    await assert.rejects(api(path,follow,digest(other.deviceKey)+"."+randomUUID()),/task-busy|task-state-invalid/);
+    assert.equal((await api("/api/tasks/"+headless.taskId+"/runs")).length,2);
+    // The relay can acknowledge a continuation before the native process
+    // finishes. Wait for the host to persist the reply before removing its store.
+    for (let i = 0; ; i++) {
+      const result = await api("/api/runs/" + accepted.run.id);
+      if (result.status === "completed" && host.summary().active === 0) break;
+      if (i === 80 || result.status === "failed") assert.fail(JSON.stringify(result));
+      await delay(70);
+    }
     const chromium = process.env.FABRIC_TEST_CHROMIUM;
     if (chromium) {
       // Electron adds this exact header for the isolated workbench partition.

@@ -13,7 +13,8 @@ import { test } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { WebSocket, WebSocketServer } from "ws";
 import { openDesktopProxy, pairDesktop } from "./remote/device-client.js";
-import { connectDesktopHost, DEVICE_CERT, DEVICE_CONFIG, DEVICE_PRIVATE_KEY } from "./remote/device-host.js";
+import { connectDesktopHost } from "./remote/device-host.js";
+import { registry, DEVICE_CERT, DEVICE_CONFIG, DEVICE_PRIVATE_KEY } from "./remote/registry.js";
 import { key } from "./remote/device-wire.js";
 import { createRemoteRelay } from "./remote/relay.js";
 import { digest } from "./remote/wire.js";
@@ -38,7 +39,7 @@ test("desktop pairing pins the host and conveys authenticated HTTP, SSE and WebS
   const port = await listen(reservation);
   await new Promise<void>((resolve) => reservation.close(() => resolve()));
   const origin = `https://127.0.0.1:${port}`;
-  const relayKey = key(), invite = key(), route = key(), device = key();
+  const relayKey = key(), route = key(), device = key();
   const relay = createRemoteRelay({ publicOrigin: origin, hostKeySha256: digest(relayKey) });
   const outerKey = join(dir, "outer.key"), outerCert = join(dir, "outer.crt"), outerConfig = join(dir, "outer.cnf");
   await writeFile(outerConfig, "[req]\ndistinguished_name=dn\nx509_extensions=ext\n[dn]\n[ext]\nsubjectAltName=IP:127.0.0.1\n");
@@ -77,12 +78,16 @@ test("desktop pairing pins the host and conveys authenticated HTTP, SSE and WebS
     execFileSync("openssl", ["req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes", "-days", "1",
       "-keyout", join(dir, DEVICE_PRIVATE_KEY), "-out", join(dir, DEVICE_CERT), "-subj", "/CN=Fabric Test"], { stdio: "pipe" });
     const fingerprint = new X509Certificate(await readFile(join(dir, DEVICE_CERT))).fingerprint256.replaceAll(":", "").toLowerCase();
-    await writeFile(join(dir, DEVICE_CONFIG), JSON.stringify({ origin, route, relayKey, inviteHash: digest(invite), expires: Date.now() + 60000 }));
+    const config = { origin, route, relayKey, label: "mini" };
+    await writeFile(join(dir, DEVICE_CONFIG), JSON.stringify(config));
+    const devices = registry(dir, config);
+    const issued = devices.invite("Air", { kind: "desktop" });
+    const invite = JSON.parse(Buffer.from(issued.code.slice(4), "base64url").toString()).invite;
     const code = (pin: string, secret = invite) => "af1." + Buffer.from(JSON.stringify({
       origin, route, invite: secret, fingerprint: pin, label: "mini",
     })).toString("base64url");
     stop = await connectDesktopHost(dir, hostPort);
-    await assert.rejects(until(() => pairDesktop(code(key()), device), /relay-unavailable/), /host-identity-mismatch/);
+    await assert.rejects(until(() => pairDesktop(code(key()), device), /host-offline|relay-unavailable/), /host-identity-mismatch/);
     await assert.rejects(pairDesktop(code(fingerprint, key()), device), /device-denied/);
     const profile = await pairDesktop(code(fingerprint), device);
     assert.deepEqual(await pairDesktop(code(fingerprint), device), profile);
@@ -116,7 +121,7 @@ test("desktop pairing pins the host and conveys authenticated HTTP, SSE and WebS
     const revoked = once(terminal, "close");
     await rm(join(dir, DEVICE_CONFIG));
     await revoked;
-    await assert.rejects(openDesktopProxy(profile), /relay-unavailable/);
+    await assert.rejects(openDesktopProxy(profile), /host-offline|relay-unavailable/);
   } finally {
     terminal?.terminate();
     proxy?.close();

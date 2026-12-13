@@ -777,7 +777,7 @@ export class RunService {
       timeoutMs: input.timeoutMs,
       policy: mergedPolicy,
       systemInstructions: profile?.systemInstructions,
-    });
+    }, undefined, options?.nativeRunId);
     // The next turn happened, so nothing is awaiting it any more: retire
     // every armed handoff of the task, which is the exit condition of the
     // invariant arming maintains. Retiring only the consumed record would

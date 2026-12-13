@@ -1,3 +1,7 @@
+import {localBridge} from "./remoteLink";
+import { useHostRail } from "./HostRail";
+import { remoteBridge } from "./remoteLink";
+import { DeviceRail } from "./remote";
 import { Suspense, lazy, useEffect, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type PointerEvent as ReactPointerEvent } from "react";
 import { Icon, IconName } from "./components";
 import { LanguageContext, useLanguageState } from "./i18n-react";
@@ -6,7 +10,7 @@ import { navigate, parsePath, usePath, type Route, type SettingsSection } from "
 import { BrandMark } from "./brand";
 import { WorkspaceTaskList } from "./views/WorkspaceTaskList";
 import { invalidateApiCache } from "./api";
-import { notifyTasksChanged } from "./appEvents";
+import { notifyRunsChanged, notifyWorkspacesChanged } from "./appEvents";
 
 /**
  * Every view is its own chunk: the shell (sidebar, router) is what a page load
@@ -200,18 +204,39 @@ function useSettingsReturn(open: boolean): { close: () => void } {
 
 export function App() {
   useEffect(() => {
-    const stream = new EventSource("/api/tasks/title-events/stream");
-    stream.onopen = () => {
-      // Catch up after an event missed during a remote connection drop.
+    const stream = new EventSource("/api/catalog/stream");
+    let timer: number | undefined;
+    let workspaces = false;
+    let all = false;
+    const tasks = new Set<string>();
+    function refresh() {
+      timer = undefined;
       invalidateApiCache();
-      notifyTasksChanged();
-    };
+      if (workspaces || all) notifyWorkspacesChanged();
+      if (all || tasks.size) notifyRunsChanged({ taskId: !all && tasks.size === 1 ? [...tasks][0] : undefined });
+      workspaces = all = false;
+      tasks.clear();
+    }
+    const schedule = () => { timer ??= window.setTimeout(refresh, 120); };
+    const catchUp = () => { all = true; schedule(); };
     stream.onmessage = ({ data }) => {
-      const { taskId } = JSON.parse(data) as { taskId: string };
-      invalidateApiCache();
-      notifyTasksChanged({ taskId });
+      const change = JSON.parse(data);
+      if (change.ready) return catchUp();
+      if (change.collection === "workspaces") workspaces = true;
+      else if (change.taskId) tasks.add(change.taskId);
+      else all = true;
+      schedule();
     };
-    return () => stream.close();
+    window.addEventListener("pageshow", catchUp);
+    window.addEventListener("online", catchUp);
+    window.addEventListener("fabric:connected", catchUp);
+    return () => {
+      window.clearTimeout(timer);
+      stream.close();
+      window.removeEventListener("pageshow", catchUp);
+      window.removeEventListener("online", catchUp);
+      window.removeEventListener("fabric:connected", catchUp);
+    };
   }, []);
 
   const language = useLanguageState();
@@ -249,6 +274,14 @@ export function App() {
     catch { /* A preference must not break the sidebar. */ }
   }, [inboxMode]);
   const [newWorkspaceOpen, setNewWorkspaceOpen] = useState(false);
+  const rail = useHostRail(() => setNewWorkspaceOpen(true));
+  const [targetWorkspace, setTargetWorkspace] = useState<string>();
+  useEffect(() => remoteBridge?.onNavigate(({task,action,workspaceId}) => {
+    setNewWorkspaceOpen(action==="add");
+    if (action==="add") return;
+    setTargetWorkspace(workspaceId);
+    navigate(task ? "/tasks/"+encodeURIComponent(task) : action==="board" ? "/kanban" : "/new");
+  }), []);
   const [sidebarCollapsed, setSidebarCollapsed] = useState<boolean>(() => {
     try {
       return window.localStorage.getItem(SIDEBAR_COLLAPSED_KEY) === "1";
@@ -396,7 +429,7 @@ export function App() {
           (`.app` is a flex row, so `flex: 1` on the page and a fixed rail width
           are the whole layout). The collapsed rail is still an icon column, and
           its width is the stylesheet's. */}
-      <aside
+      {!remoteBridge && <aside
         className={`sidebar ${sidebarCollapsed ? "collapsed" : ""}`}
         style={sidebarCollapsed ? undefined : { width: railWidth }}
       >
@@ -442,7 +475,7 @@ export function App() {
                 in the reference UI: a full-width button, not an icon. */}
             <button
               className={`rail-new ${route.view === "new-task" ? "active" : ""}`}
-              onClick={() => navigate("/new")}
+              onClick={() => rail.launch("new",inboxMode?"local":rail.scope)}
             >
               <Icon name="plus" size={15} />
               <span>{t("sidebar.newSession")}</span>
@@ -452,7 +485,7 @@ export function App() {
                 in the overflow menu. */}
             <button
               className={`nav-item rail-kanban ${route.view === "kanban" ? "active" : ""}`}
-              onClick={() => navigate("/kanban")}
+              onClick={() => rail.launch("board",inboxMode?"local":rail.scope)}
             >
               <Icon name="grid" size={15} />
               <span>{t("nav.kanban")}</span>
@@ -468,17 +501,22 @@ export function App() {
                   className="icon-btn"
                   title={t("sidebar.newWorkspace")}
                   aria-label={t("sidebar.newWorkspace")}
-                  onClick={() => setNewWorkspaceOpen(true)}
+                  onClick={() => rail.launch("add",inboxMode?"local":rail.scope)}
                 >
                   <Icon name="plus" size={16} />
                 </button>
               </span>
             </div>
+            {!inboxMode ? rail.tabs : <small className="host-local">本机收件箱</small>}
             <nav className="rail-scroll" aria-label={t(inboxMode ? "sidebar.inbox" : "sidebar.workspaces")}>
+              {!inboxMode && rail.trees}
+              {(rail.showLocal || inboxMode) && <div onClickCapture={rail.home}>
+              {!inboxMode && rail.scope==="all" && <strong className="host-local">本机</strong>}
               <WorkspaceTaskList
                 activeTaskId={route.view === "task" ? route.id : undefined}
                 mode={inboxMode ? "inbox" : "workspace"}
               />
+              </div>}
             </nav>
           </>
         )}
@@ -500,7 +538,7 @@ export function App() {
               className={`icon-btn rail-new-icon ${route.view === "new-task" ? "active" : ""}`}
               title={t("sidebar.newSession")}
               aria-label={t("sidebar.newSession")}
-              onClick={() => navigate("/new")}
+              onClick={() => rail.launch("new",inboxMode?"local":rail.scope)}
             >
               <Icon name="newSession" size={16} />
             </button>
@@ -508,28 +546,29 @@ export function App() {
               className={`icon-btn rail-kanban-icon ${route.view === "kanban" ? "active" : ""}`}
               title={t("nav.kanban")}
               aria-label={t("nav.kanban")}
-              onClick={() => navigate("/kanban")}
+              onClick={() => rail.launch("board",inboxMode?"local":rail.scope)}
             >
               <Icon name="grid" size={16} />
             </button>
           </div>
         )}
 
-        <button
+        {localBridge && <div onClickCapture={rail.home}><DeviceRail /></div>}
+        {!localBridge && <button
           className={`nav-item rail-settings ${route.view === "settings" ? "active" : ""}`}
-          onClick={() => navigate("/settings")}
+          onClick={() => { rail.home(); navigate("/settings"); }}
           aria-current={route.view === "settings" ? "page" : undefined}
           aria-label={t("nav.settings")}
           title={t("nav.settings")}
         >
           <Icon name="gear" size={15} />
           <span>{t("nav.settings")}</span>
-        </button>
-      </aside>
+        </button>}
+      </aside>}
       {/* The divider between the two panes. It is only meaningful while the rail
           is expanded: the collapsed rail is a fixed icon column, so its width is
           not the user's to trade and the handle goes away with the tree. */}
-      {!sidebarCollapsed && (
+      {!remoteBridge && !sidebarCollapsed && (
         <div
           className={`rail-resizer ${resizing ? "active" : ""}`}
           role="separator"
@@ -557,7 +596,7 @@ export function App() {
             the next at the top, and one task's in-flight action kept another
             task's buttons disabled. Remounting per id is the cheap fix; drafts
             are kept in localStorage, so nothing the user typed is lost. */}
-        {route.view === "new-task" && <NewTaskView />}
+        {route.view === "new-task" && <NewTaskView key={targetWorkspace} targetWorkspace={targetWorkspace} />}
         {route.view === "tasks" && <TasksView />}
         {route.view === "trash" && <TrashView />}
         {route.view === "task" && route.id && <TaskThreadView key={route.id} taskId={route.id} />}
@@ -579,12 +618,16 @@ export function App() {
         )}
         </Suspense>
       </main>
+      {rail.picker}
       {newWorkspaceOpen && (
         <Suspense fallback={null}>
           <NewWorkspaceDialog
             mode="workspace"
             onClose={() => setNewWorkspaceOpen(false)}
-            onAdded={() => setNewWorkspaceOpen(false)}
+            onAdded={(workspace: {id:string}) => {
+              setNewWorkspaceOpen(false);
+              if (remoteBridge) { setTargetWorkspace(workspace.id); navigate("/new"); }
+            }}
           />
         </Suspense>
       )}

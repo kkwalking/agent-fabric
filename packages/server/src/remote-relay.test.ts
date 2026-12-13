@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { once } from "node:events";
-import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, rm } from "node:fs/promises";
 import { createServer as createHttpServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { join } from "node:path";
@@ -9,13 +9,14 @@ import { setTimeout as delay } from "node:timers/promises";
 import { hostHarnessCatalog, Store, TaskService, WorkspaceService } from "@agentfabric/core";
 import { makeFixtures, useBins } from "@agentfabric/core/testkit";
 import { WebSocket } from "ws";
-import { createServer } from "./app.js";
+import { createServer } from "./remote/transport.test-helper.js";
 import { createRemoteRelay } from "./remote/relay.js";
 import { relayEndpoint } from "./remote/link.js";
 import { verifyRemoteBrowser } from "./remote/browser.test-helper.js";
+import { configureHost, registry } from "./remote/registry.js";
 import { digest } from "./remote/wire.js";
 
-const invite = "a".repeat(64);
+
 const relayKey = "b".repeat(64);
 const device = "c".repeat(64);
 const wrongDevice = "d".repeat(64);
@@ -30,15 +31,11 @@ test("outbound relay verifies pairing, scoping, event cursors, reconnect, native
   const fx = makeFixtures();
   const restore = useBins(fx, { PI_CODING_AGENT_DIR: join(fx.dir, "pi-state"), FAKE_PI_SLEEP_MS: "350" });
   const dataDir = join(fx.dir, "fabric");
-  const configFile = join(dataDir, "remote-access.json");
+
   const reservation = createHttpServer();
   const port = await listen(reservation);
   await new Promise<void>((resolve) => reservation.close(() => resolve()));
   const origin = `http://127.0.0.1:${port}`;
-  const config = {
-    relayUrl: `ws://127.0.0.1:${port}/host`, relayKey, pairingSha256: digest(invite),
-    pairingExpiresAt: new Date(Date.now() + 60_000).toISOString(), workspaceIds: [] as string[], harnesses: [] as string[],
-  };
   const relay = createRemoteRelay({ publicOrigin: origin, hostKeySha256: digest(relayKey) });
   let dropNextReply = false;
   relay.server.prependListener("request", (req, res) => {
@@ -61,13 +58,15 @@ test("outbound relay verifies pairing, scoping, event cursors, reconnect, native
     const pi = runtimes.find(r => r.kind === "pi")!;
     const tasks = new TaskService(store);
     const seeded = await tasks.create({ workspaceId: secret.id, harness: pi.id, prompt: "Private prompt" });
-    const updateConfig = () => writeFile(configFile, JSON.stringify(config), { mode: 0o600 });
-    config.workspaceIds = [shared.id];
-    config.harnesses = runtimes.map(r => r.id);
-    await updateConfig();
+    const config = configureHost(dataDir, origin, relayKey, "Mini");
+    const devices = registry(dataDir, config);
+    const scope = { kind: "browser" as const, role: "operate" as const, workspaceIds: [shared.id], harnesses: runtimes.map(r => r.id) };
+    const issue = devices.invite("Phone", scope);
+    const secretOf = (code: string) => JSON.parse(Buffer.from(code.slice(5), "base64url").toString()).invite;
+    const invite = secretOf(issue.code);
     const rpc = async (op: string, args: Record<string, unknown> = {}, deviceKey = device, requestOrigin = origin) => {
       const response = await fetch(origin + "/rpc", { method: "POST", headers: { origin: requestOrigin, "content-type": "application/json" },
-        body: JSON.stringify({ op, args, deviceKey }) });
+        body: JSON.stringify({ route: config.route, op, args, deviceKey }) });
       return response.json();
     };
     const waitFor = async (call: () => Promise<any>, predicate: (v: any) => boolean) => {
@@ -79,13 +78,13 @@ test("outbound relay verifies pairing, scoping, event cursors, reconnect, native
       assert.fail("Expected state not reached");
     };
     assert.equal((await rpc("catalog")).code, "host-offline");
-    const wrong = new WebSocket(config.relayUrl, { headers: { authorization: `Bearer ${wrongDevice}` } });
+    const wrong = new WebSocket(origin.replace("http","ws") + "/host", { headers: { authorization: `Bearer ${wrongDevice}` } });
     assert.match(String((await once(wrong, "error"))[0]), /401/);
     host = await createServer({ dataDir });
     await waitFor(() => rpc("catalog"), r => r.code === "device-denied");
     const page = await fetch(origin);
     assert.equal(page.headers.get("set-cookie"), null);
-    assert.match(await page.text(), /Agent Fabric Remote/);
+    assert.match(await page.text(), /AgentFabric · 远程会话/);
     assert.equal((await fetch(origin + "/api/tasks")).status, 404);
     assert.equal((await rpc("catalog", {}, device, "https://other.invalid")).code, "origin-denied");
     assert.equal((await rpc("pair", { invite: "invalid", deviceKey: device })).code, "pair-denied");
@@ -121,7 +120,7 @@ test("outbound relay verifies pairing, scoping, event cursors, reconnect, native
       await waitFor(() => rpc("catalog"), r => r.code === "host-offline");
       await waitFor(() => rpc("catalog"), r => r.ok);
       assert.equal((await rpc("start", args)).data.id, id);
-      const follow = { taskId, prompt: "Continue the same harmless task.", requestId: "follow-pi" };
+      const follow = { taskId, expectedRunId: id, prompt: "Continue the same harmless task.", requestId: "follow-pi" };
       const turn = await rpc("continue", follow);
       assert.equal(turn.ok, true, JSON.stringify(turn));
       assert.notEqual(turn.data.id, id);
@@ -140,14 +139,17 @@ test("outbound relay verifies pairing, scoping, event cursors, reconnect, native
     const result = await rpc("start", { ...start, harnessModel: "local/pi-fixture-model" });
     assert.equal(result.ok, true, JSON.stringify(result));
     assert.equal((await rpc("task", { taskId: result.data.taskId })).data.runs.length, 2);
-    const disk = await readFile(join(dataDir, "remote-access", `device-${config.pairingSha256}.json`), "utf8");
-    assert.equal(disk, digest(device));
-    config.pairingSha256 = digest(wrongDevice);
-    await updateConfig();
+    assert.equal(devices.read(issue.id)?.deviceHash, digest(device));
+    const reader = devices.invite("Viewer", { ...scope, role: "read" });
+    assert.equal((await rpc("pair", { invite: secretOf(reader.code), deviceKey: wrongDevice })).ok, true);
+    assert.equal((await rpc("catalog", {}, wrongDevice)).data.role, "read");
+    for (const op of ["start","continue","cancel","decide","control","receipt"]) assert.equal((await rpc(op, start, wrongDevice)).code, "scope-denied");
+    assert.equal((await rpc("receipt", { requestId: "start-pi" })).data.id, result.data.id);
+    devices.revoke(issue.id);
     assert.equal((await rpc("catalog")).code, "device-denied");
     assert.equal((await rpc("cancel", {runId: result.data.id})).code, "device-denied");
     if (process.env.FABRIC_TEST_CHROMIUM) {
-      await verifyRemoteBrowser(process.env.FABRIC_TEST_CHROMIUM, join(fx.dir, "chromium"), origin, wrongDevice);
+      await verifyRemoteBrowser(process.env.FABRIC_TEST_CHROMIUM, join(fx.dir, "chromium"), origin, devices.invite("Chrome", scope).code);
     }
   } finally {
     host?.shutdown();

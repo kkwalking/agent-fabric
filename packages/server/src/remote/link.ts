@@ -6,14 +6,15 @@ export function relayEndpoint(input: string): string {
   const loopback = ["localhost", "127.0.0.1", "[::1]"].includes(url.hostname);
   if (!(url.protocol === "wss:" || (url.protocol === "ws:" && loopback)) ||
       url.username || url.password || url.search || url.hash || url.pathname !== "/host") {
-    throw new Error("remote-access.json relayUrl must be wss://HOST/host (plain WS is loopback-only)");
+    throw new Error("relayUrl must be wss://HOST/host (plain WS is loopback-only)");
   }
   return url.toString();
 }
 
-export function connectRemoteHost(config: { relayUrl: string; relayKey: string }, dispatch: (request: unknown) => Promise<Reply>) {
+export function connectRemoteHost(config: { relayUrl: string; relayKey: string; route: string }, dispatch: (request: unknown) => Promise<Reply>) {
   const endpoint = relayEndpoint(config.relayUrl);
   let closed = false;
+  let state = "connecting";
   let attempt = 0;
   let active = 0;
   let socket: WebSocket | undefined;
@@ -21,7 +22,7 @@ export function connectRemoteHost(config: { relayUrl: string; relayKey: string }
   const dial = () => {
     if (closed) return;
     const ws = new WebSocket(endpoint, {
-      headers: { authorization: `Bearer ${config.relayKey}` },
+      headers: { "x-fabric-route": config.route, authorization: `Bearer ${config.relayKey}` },
       followRedirects: false, handshakeTimeout: 8000, maxPayload: MAX_REQUEST + 1024, perMessageDeflate: false,
     });
     socket = ws;
@@ -31,9 +32,9 @@ export function connectRemoteHost(config: { relayUrl: string; relayKey: string }
       heartbeat = setTimeout(() => ws.terminate(), 45_000);
       heartbeat.unref();
     };
-    ws.once("open", () => { attempt = 0; keepAlive(); });
+    ws.once("open", () => { state = "online"; attempt = 0; keepAlive(); });
     ws.on("ping", keepAlive);
-    ws.on("error", () => { /* close schedules the reconnect */ });
+    ws.on("error", error => { state = /401/.test(error.message) ? "registration-denied" : "relay-unavailable"; });
     ws.on("message", (bytes, binary) => {
       if (binary || closed) return;
       let frame: unknown;
@@ -56,6 +57,7 @@ export function connectRemoteHost(config: { relayUrl: string; relayKey: string }
     });
     ws.once("close", () => {
       clearTimeout(heartbeat);
+      if (state === "online") state = "reconnecting";
       if (closed) return;
       const delay = Math.min(15_000, 500 * 2 ** Math.min(attempt++, 5)) + Math.random() * 250;
       retry = setTimeout(dial, delay);
@@ -63,5 +65,14 @@ export function connectRemoteHost(config: { relayUrl: string; relayKey: string }
     });
   };
   dial();
-  return () => { closed = true; clearTimeout(retry); socket?.terminate(); };
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  function invalidate() {
+    if (timer || closed) return;
+    timer = setTimeout(() => {
+      timer = undefined;
+      if (socket?.readyState === WebSocket.OPEN && !socket.bufferedAmount)
+        socket.send(JSON.stringify({ v: VERSION, type: "catalog" }));
+    }, 200);
+  }
+  return Object.assign(() => { closed = true; clearTimeout(timer); clearTimeout(retry); socket?.terminate(); }, { invalidate, status: () => state });
 }
