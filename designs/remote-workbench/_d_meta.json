@@ -1,0 +1,22 @@
+{
+  "type": "design",
+  "designSystems": [],
+  "primaryDesignSystem": null,
+  "assets": {
+    "AgentFabric 远程工作台": {
+      "versions": [
+        {
+          "path": "index.html",
+          "createdAt": "2026-12-12T07:27:43.769Z",
+          "status": "needs-review",
+          "viewport": {
+            "width": 1200,
+            "height": 780
+          }
+        }
+      ]
+    }
+  },
+  "createdAt": "2026-12-12T07:27:43.770Z",
+  "updatedAt": "2026-12-12T07:28:33.144Z"
+}
