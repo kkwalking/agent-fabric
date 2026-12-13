@@ -1,3 +1,5 @@
+import { deviceRouter } from "./remote/device-router.js";
+export { deviceRouter };
 export { accountClient } from "./remote/account-client.js";
 import { randomUUID } from "node:crypto";
 import { provisionalTaskTitle, TaskTitleJobs } from "./taskTitles.js";
@@ -90,6 +92,7 @@ import {
 } from "./harnessCli.js";
 
 export interface ServerOptions {
+  router?:ReturnType<typeof deviceRouter>;
   dataDir: string;
   staticDir?: string;
   /**
@@ -126,6 +129,9 @@ export interface ServerOptions {
 
 /** What `createServer` hands back: the Express app plus its teardown. */
 export interface ServerHandle {
+  pendingWrites():number;
+  drain():void;
+  isDraining():boolean;
   accountMobile: NonNullable<Parameters<typeof import("./remote/account-client.js").accountClient>[5]>;
   summary: () => { active: number; tasks: unknown[] };
   app: Express;
@@ -616,6 +622,11 @@ export async function createServer(options: ServerOptions): Promise<ServerHandle
   const exportHandoff = handoffExporter(runs);
   const mcpFiles = registerDelegationMcp(app, delegation, mcpServices, store, delegationSkills,
     { handoffs, workspaces, enabled: () => store.config().mcp?.localHandoff === true }, exportHandoff);
+  const router=options.router;
+  if(router)app.use((req,res,next)=>{
+    if(router.matches(req)) void router.route(req,res);
+    else next();
+  });
   app.use(cors(corsOptions));
   app.use(express.json({ limit: "10mb" }));
 
@@ -645,6 +656,34 @@ export async function createServer(options: ServerOptions): Promise<ServerHandle
     // same reason as the isApiPath test below.
     if (req.method === "GET" && req.path.toLowerCase() === "/api/settings/schema") return next();
     auth(req, res, next);
+  });
+
+  let draining=false;
+  let writes=0;
+  const drain=()=>{draining=true;};
+  const isDraining=()=>draining;
+  app.use((req,res,next)=>{
+    if(!isApiPath(req.path) || ["GET","OPTIONS","HEAD"].includes(req.method)) return next();
+    if(draining && !/\/(cancel|stop|permissions|device-activity)(\/|$)/.test(req.path)) {
+      res.status(503).json({code:"daemon-busy",error:"后台服务正在等待任务结束"});
+      return;
+    }
+    writes++;
+    res.once("close",()=>{writes--;});
+    next();
+  });
+  app.post("/api/system/drain",(req,res)=>{
+    if(!router || req.headers["x-fabric-desktop"]!==router.secret){
+      res.status(403).json({code:"local-only",error:"只能在本机管理后台服务"});
+      return;
+    }
+    drain();ok(res,{draining});
+  });
+  app.get("/api/system/health",(_req,res)=>ok(res,{status:"ok",instanceId}));
+  app.get("/api/system/capabilities",(_req,res)=>ok(res,{protocol:2,incrementalCatalog:true}));
+  app.get(["/api/system/status","/api/system/diagnostics"],(_req,res)=>{
+    const {epoch,revision}=store.catalog();
+    ok(res,{instanceId,protocol:2,epoch,revision,active:summary().active,draining});
   });
 
   if (mcpFiles) app.get("/api/mcp-attachments/:id", (req, res) => {
@@ -1063,14 +1102,14 @@ export async function createServer(options: ServerOptions): Promise<ServerHandle
   // Live tasks by default; `?deleted=true` serves the recoverable-deleted
   // list (Trash). A deleted task is invisible to task-scoped reads and
   // actions until restored.
-  // A process-scoped invalidation feed. A reconnect always takes a fresh snapshot.
-  const epoch = randomUUID();
-  let revision = 0;
+  const instanceId = randomUUID();
   const mobileListeners = new Set<() => void>();
   const catalogClients = new Set<Response>();
   store.onCommitted((collection, id, taskId) => {
     if (!["workspaces", "tasks", "runs", "kanbanCards", "kanbanSessions", "handoffs"].includes(collection)) return;
-    const frame = `data: ${JSON.stringify({ epoch, revision: ++revision, collection, id, taskId })}\n\n`;
+    if (!catalogClients.size && !mobileListeners.size) return;
+    const {epoch,revision}=store.catalog();
+    const frame = `data: ${JSON.stringify({ epoch, revision, collection, id, taskId })}\n\n`;
     for (const notify of mobileListeners) notify();
     for (const client of catalogClients) {
       if (client.writableNeedDrain) client.destroy();
@@ -1107,11 +1146,29 @@ export async function createServer(options: ServerOptions): Promise<ServerHandle
     }
     ok(res,activity());
   }));
-  app.get("/api/catalog", (_req, res) => {
-    res.set("Cache-Control", "no-store");
-    ok(res, { epoch, revision, workspaces: workspaces.list().map(({id,name}) => ({id,name})), ...summary(true) });
+  app.get(["/api/catalog","/api/sync/snapshot"], (_req, res) => {
+    res.set("Cache-Control","no-store");
+    const {changes,...snapshot}=store.catalog();
+    ok(res,snapshot);
   });
-  app.get("/api/catalog/stream", (req, res) => {
+  app.get("/api/sync/status",(_req,res)=>{
+    const {epoch,revision,changes}=store.catalog();
+    ok(res,{epoch,revision,first:changes[0]?.revision??revision+1});
+  });
+  app.get("/api/sync/changes",(req,res)=>{
+    const {epoch,revision,changes}=store.catalog();
+    const from=Number(req.query.after);
+    if(req.query.epoch!==epoch || !Number.isSafeInteger(from) || from<0 || from>revision ||
+       from<(changes[0]?.revision??revision+1)-1) {
+      res.status(409).json({code:"sync-cursor-expired",error:"请重新获取目录快照"});
+      return;
+    }
+    const page=changes.slice(changes.length-(revision-from)).slice(0,512);
+    const to=page.at(-1)?.revision??from;
+    ok(res,{epoch,from,to,changes:page,hasMore:to<revision});
+  });
+  app.get(["/api/catalog/stream","/api/sync/stream"], (req, res) => {
+    const {epoch,revision}=store.catalog();
     sseHeaders(res);
     catalogClients.add(res);
     res.write(`data: ${JSON.stringify({ epoch, revision, ready: true })}\n\n`);
@@ -1182,8 +1239,14 @@ export async function createServer(options: ServerOptions): Promise<ServerHandle
   app.patch(
     "/api/tasks/:id",
     ah(async (req, res) => {
-      const body = req.body as { title?: unknown; workspaceId?: unknown };
-      const patch: { title?: string; workspaceId?: string } = {};
+      const body = req.body as { title?: unknown; workspaceId?: unknown;pinned?:unknown;archived?:unknown };
+      const patch: { title?: string; workspaceId?: string;pinned?:boolean;archived?:boolean } = {};
+      for(const field of ["pinned","archived"] as const){
+        const value=body?.[field];
+        if(value===undefined)continue;
+        if(typeof value!=="boolean")return fail(res,new DomainError("config-invalid","Expected boolean "+field),400);
+        patch[field]=value;
+      }
       if (body?.title !== undefined) {
         if (typeof body.title !== "string") {
           return fail(res, new DomainError("config-invalid", "title must be a string"), 400);
@@ -1204,7 +1267,7 @@ export async function createServer(options: ServerOptions): Promise<ServerHandle
         patch.workspaceId = workspaceId;
       }
       if (Object.keys(patch).length === 0) {
-        return fail(res, new DomainError("config-invalid", "PATCH /api/tasks/:id accepts { title, workspaceId }"), 400);
+        return fail(res, new DomainError("config-invalid", "PATCH /api/tasks/:id accepts { title, workspaceId, pinned, archived }"), 400);
       }
       if (patch.title !== undefined) titleJobs.cancel(req.params.id);
       const t = await tasks.update(req.params.id, patch);
@@ -2040,17 +2103,24 @@ export async function createServer(options: ServerOptions): Promise<ServerHandle
     const latest = new Map(runs.list().reverse().map(r => [r.taskId, r]));
     const rows = tasks.list({ deleted: false }).flatMap(task => {
       const run = latest.get(task.id);
-      if (!run) return full ? [{id:task.id,title:task.title.slice(0,120),workspaceId:task.workspaceId,runId:"",status:"pending",updatedAt:task.createdAt,live:false,board:false}] : [];
+      const flags=full?{pinned:task.pinned,archived:task.archived}:{};
+      if (!run) return full ? [{...flags,id:task.id,title:task.title.slice(0,120),workspaceId:task.workspaceId,runId:"",status:"pending",updatedAt:task.createdAt,live:false,board:false}] : [];
       const session = board.get(run.id);
       const live = kanbanRuntime.isLive(run.id) || runs.isExecuting(run.id) || supervisor.isRunning(task.id);
       if (live) active++;
-      return [{ id: task.id, title: task.title.slice(0, 120), workspaceId: task.workspaceId, runId: run.id,
+      return [{ ...flags, id: task.id, title: task.title.slice(0, 120), workspaceId: task.workspaceId, runId: run.id,
         status: session?.status ?? run.status, updatedAt: run.createdAt, live, board: !!session }];
     });
     rows.sort((a,b) => Number(b.live) - Number(a.live) || b.updatedAt.localeCompare(a.updatedAt));
     return { active, tasks: full ? rows : rows.slice(0, 80) };
   };
+  await store.startCatalog(()=>({
+    workspaces:workspaces.list().map(({id,name})=>({id,name})),
+    tasks:summary(true).tasks.map(row=>({...row,live:row.board ? row.live :
+      ["running","starting","pending"].includes(row.status) && row.live})),
+  }));
   const accountMobile = {
+    draining:isDraining,
     subscribe(notify: () => void) {
       mobileListeners.add(notify);
       return () => mobileListeners.delete(notify);
@@ -2064,6 +2134,7 @@ export async function createServer(options: ServerOptions): Promise<ServerHandle
   const shutdown = (): void => {
     if (stopped) return;
     stopped = true;
+    router?.update([]);
     clearInterval(purgeTimer);
     mcpFiles?.close();
     handoffLan?.close();
@@ -2098,7 +2169,10 @@ export async function createServer(options: ServerOptions): Promise<ServerHandle
     // An explicit HTTP server (rather than `app.listen`) so the kanban
     // terminal websocket shares the same port and auth token (v13 §5.1).
     const server = createHttpServer(app);
-    server.on("upgrade", upgrade);
+    server.on("upgrade",(req,socket,head)=>{
+      if(router?.matches(req))void router.route(req,undefined,socket,head);
+      else upgrade(req,socket,head);
+    });
     try {
       await new Promise<void>((resolve, reject) => {
         server.once("error", reject);
@@ -2112,10 +2186,10 @@ export async function createServer(options: ServerOptions): Promise<ServerHandle
       shutdown();
       throw error;
     }
-    return { app, shutdown, upgrade, server, summary, accountMobile };
+    return { app, shutdown, drain, isDraining, pendingWrites:()=>writes, upgrade, server, summary, accountMobile };
   }
 
-  return { app, shutdown, upgrade, summary, accountMobile };
+  return { app, shutdown, drain, isDraining, pendingWrites:()=>writes, upgrade, summary, accountMobile };
 }
 
 /** The app alone (tests, callers that never stop the server). */

@@ -1,3 +1,5 @@
+import { DatabaseSync } from "node:sqlite";
+import {mkdirSync} from "node:fs";
 import { connectDesktopHost } from "./remote/device-host.js";
 import { existsSync } from "node:fs";
 import { readFile, rm, writeFile } from "node:fs/promises";
@@ -40,6 +42,12 @@ async function main(): Promise<{ restart: () => void }> {
   // Data lives in a stable per-user directory so the store does not move
   // with whatever cwd the server happened to be started from.
   const dataDir = process.env.AGENTFABRIC_DATA_DIR ?? join(homedir(), ".fabric");
+
+  const runtimeDir=join(dataDir,"runtime");
+  mkdirSync(runtimeDir,{recursive:true,mode:0o700});
+  const owner=new DatabaseSync(join(runtimeDir,"owner.sqlite"));
+  try {owner.exec("BEGIN EXCLUSIVE");}
+  catch {owner.close();throw Error("daemon-already-running: use the existing instance or a separate AGENTFABRIC_DATA_DIR");}
 
   // Serve the built web UI (packages/web/dist). The directory is re-checked
   // per request, so `npm run dev` may build the UI after the server started.
@@ -172,6 +180,7 @@ async function main(): Promise<{ restart: () => void }> {
       shutdown();
       server.close(() => {
         clearTimeout(watchdog);
+        owner.close();
         if (restarting) resolveRestart?.();
         else process.exit(0);
       });

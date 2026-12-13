@@ -14,7 +14,16 @@ const label="com.agentfabric.control", domain="gui/"+process.getuid(), target=do
 const plist=join(homedir(),"Library/LaunchAgents",label+".plist");
 const ctl=(...args)=>execFileSync("launchctl",args,{stdio:"pipe",encoding:"utf8"});
 const loaded=()=>{try{ctl("print",target);return true;}catch{return false;}};
-const stop=()=>{if(loaded())ctl("bootout",target);};
+async function stop(){
+  if(!loaded())return;
+  ctl("bootout",target);
+  // launchctl can still report the retiring job immediately after bootout.
+  for(let i=0;i<100;i++){
+    if(!loaded())return;
+    await new Promise(resolve=>setTimeout(resolve,100));
+  }
+  throw Error("control-stop-timeout");
+}
 const start=()=>{if(!loaded())ctl("bootstrap",domain,plist);};
 const readPassword=async()=>{
   if(process.stdin.isTTY)throw Error("pipe-password-on-stdin");
@@ -50,7 +59,7 @@ if(op==="install"){
     StandardOutPath:join(root,"logs/out.log"),StandardErrorPath:join(root,"logs/err.log")};
   copyFileSync(join(source,"dist/control.cjs"),program+".tmp");
   const xml=execFileSync("plutil",["-convert","xml1","-o","-","--","-"],{input:JSON.stringify(config)});
-  stop();renameSync(program+".tmp",program);
+  await stop();renameSync(program+".tmp",program);
   writeFileSync(plist,xml);start();
 }else if(op==="backup")await snapshot();
 else if(op==="restore" || op==="reset-password"){
@@ -63,7 +72,7 @@ else if(op==="restore" || op==="reset-password"){
     }finally{db.close();}
   }
   const running=loaded();
-  stop();
+  await stop();
   if(existsSync(file))await snapshot();
   if(saved){copyFileSync(saved,file+".restore");renameSync(file+".restore",file);}
   const db=new DatabaseSync(file);
@@ -78,5 +87,5 @@ else if(op==="restore" || op==="reset-password"){
   if(running)start();
 }else if(op==="status")console.log(ctl("print",target).split("\n").filter(line=>/state =|pid =/.test(line)).join("\n"));
 else if(op==="start")start();
-else if(op==="stop")stop();
+else if(op==="stop")await stop();
 else throw Error("unknown-control-command");

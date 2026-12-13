@@ -26,6 +26,7 @@ const SECTIONS: SectionDef[] = [
     {id:"account",label:"settings.nav.account",icon:"gear"} as const,
     {id:"devices",label:"settings.nav.devices",icon:"cloud"} as const,
     {id:"remote",label:"settings.nav.remote",icon:"cloud"} as const,
+    {id:"daemon",label:"settings.nav.daemon",icon:"cpu"} as const,
   ] : []),
   { id: "llm", label: "settings.nav.llm", icon: "cpu" },
   { id: "proxy", label: "settings.nav.proxy", icon: "cloud" },
@@ -110,7 +111,7 @@ export function SettingsView({ section, onSection, onClose }: SettingsProps) {
   }, []);
 
   const current = SECTIONS.find((s) => s.id === section) ?? SECTIONS[0];
-  const dataSection = ["account","devices","remote"].includes(current.id) || current.id === "sessions" || current.id === "usage";
+  const dataSection = ["account","devices","remote","daemon"].includes(current.id) || current.id === "sessions" || current.id === "usage";
 
   return (
     <SettingsDirtyContext.Provider value={setDirty}>
@@ -146,7 +147,7 @@ export function SettingsView({ section, onSection, onClose }: SettingsProps) {
           <div className="settings-body">
             {!dataSection && error && <ErrorBox message={error} />}
             {!dataSection && !config && !error && <div className="settings-loading" role="status" />}
-            {(current.id==="remote" || current.id==="account" || current.id==="devices") && <RemoteSettings key={current.id} section={current.id}/>}
+            {(current.id==="daemon" || current.id==="remote" || current.id==="account" || current.id==="devices") && <RemoteSettings key={current.id} section={current.id}/>}
             {current.id === "sessions" && (
               <section className="settings-page settings-page-wide" aria-labelledby="settings-data-title">
                 <h2 id="settings-data-title" className="settings-page-title">{t("sessions.title")}</h2>

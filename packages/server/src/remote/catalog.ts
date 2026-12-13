@@ -1,6 +1,6 @@
 import { openDesktopProxy, type DesktopProfile } from "./device-client.js";
 
-interface Entry { id:string; title:string; workspaceId?:string; status:string; updatedAt:string; live:boolean }
+interface Entry { pinned?:boolean; archived?:boolean; id:string; title:string; workspaceId?:string; status:string; updatedAt:string; live:boolean }
 export interface HostCatalog { epoch:string;revision:number; workspaces:{id:string;name:string}[]; tasks:Entry[] }
 
 function catalog(input: HostCatalog): HostCatalog {
@@ -11,14 +11,14 @@ function catalog(input: HostCatalog): HostCatalog {
   return {
     epoch:text(input.epoch),revision:input.revision,
     workspaces:input.workspaces.map(w=>({id:text(w.id),name:text(w.name)})),
-    tasks:input.tasks.map(t=>({id:text(t.id), title:text(t.title), status:text(t.status),
+    tasks:input.tasks.map(t=>({pinned:t.pinned===true,archived:t.archived===true,id:text(t.id), title:text(t.title), status:text(t.status),
       workspaceId:t.workspaceId == null ? undefined : text(t.workspaceId), updatedAt:text(t.updatedAt),live:t.live === true})),
   };
 }
 
 // The loopback secret and host cookie stay in the main process. Only the
 // fixed, read-only catalog above ever crosses into the privileged renderer.
-export async function watchDesktopCatalog(profile:DesktopProfile, signal:AbortSignal, publish:(rows:HostCatalog)=>void) {
+export async function watchDesktopCatalog(profile:DesktopProfile, signal:AbortSignal, publish:(rows:HostCatalog)=>void, initial?:HostCatalog) {
   const proxy = await openDesktopProxy(profile);
   const headers:Record<string,string> = {[proxy.header]:proxy.windowKey};
   const request = (path:string, stream=false) => fetch(proxy.origin+path,{
@@ -26,7 +26,7 @@ export async function watchDesktopCatalog(profile:DesktopProfile, signal:AbortSi
   });
   let timer:ReturnType<typeof setTimeout> | undefined;
   let watchdog:ReturnType<typeof setTimeout> | undefined;
-  let current:HostCatalog|undefined;
+  let current=initial;
   let running = false, dirty = false, stopped = false;
   const refresh = async () => {
     timer = undefined;
@@ -35,11 +35,38 @@ export async function watchDesktopCatalog(profile:DesktopProfile, signal:AbortSi
     try {
       do {
         dirty = false;
-        const res = await request("/api/catalog");
-        if (!res.ok) throw new Error("catalog-unavailable");
-        const rows = catalog(await res.json());
+        let rows=current;
+        if(rows){
+          const delta=await request("/api/sync/changes?epoch="+encodeURIComponent(rows.epoch)+"&after="+rows.revision);
+          if(delta.status===409) rows=undefined;
+          else {
+            if(!delta.ok) throw Error("sync-unavailable");
+            const page=await delta.json() as {epoch:string;from:number;to:number;hasMore:boolean;changes:{
+              revision:number;entity:"tasks"|"workspaces";id:string;row:Entry|null}[]};
+            if(page.epoch!==rows.epoch || page.from!==rows.revision || page.to!==page.from+page.changes.length) throw Error("sync-version-gap");
+            const tasks=new Map(rows.tasks.map(t=>[t.id,t]));
+            const workspaces=new Map(rows.workspaces.map(w=>[w.id,w]));
+            let revision=page.from;
+            for(const change of page.changes){
+              if(change.revision!==++revision || (change.row && change.row.id!==change.id)) throw Error("sync-version-gap");
+              const id=change.id;
+              if(change.entity==="tasks") change.row?tasks.set(id,change.row):tasks.delete(id);
+              else if(change.entity==="workspaces") change.row?workspaces.set(id,change.row as unknown as HostCatalog["workspaces"][number]):workspaces.delete(id);
+              else throw Error("invalid-catalog");
+            }
+            if(page.hasMore) dirty=true;
+            if(!page.changes.length) continue;
+            rows=catalog({epoch:page.epoch,revision,workspaces:[...workspaces.values()],tasks:[...tasks.values()].sort((a,b)=>
+              Number(b.live)-Number(a.live)||String(b.updatedAt).localeCompare(String(a.updatedAt)))});
+          }
+        }
+        if(!rows){
+          const res=await request("/api/sync/snapshot");
+          if(!res.ok) throw Error("catalog-unavailable");
+          rows=catalog(await res.json());
+        }
         if(!Number.isSafeInteger(rows.revision)) throw Error("invalid-catalog-version");
-        if(!stopped && !signal.aborted && (current?.epoch!==rows.epoch || current.revision<rows.revision)) {
+        if(!stopped && !signal.aborted) {
           current=rows;
           publish(rows);
         }
@@ -56,7 +83,7 @@ export async function watchDesktopCatalog(profile:DesktopProfile, signal:AbortSi
     headers.cookie = cookie;
     headers.accept = "text/event-stream";
     watchdog = setTimeout(()=>proxy.close(),40000);
-    const res = await request("/api/catalog/stream",true);
+    const res = await request("/api/sync/stream",true);
     if (!res.ok || !res.body) throw new Error("catalog-unavailable");
     const reader = res.body.pipeThrough(new TextDecoderStream()).getReader();
     let buffer = "";

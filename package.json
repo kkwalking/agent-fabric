@@ -1,6 +1,6 @@
 {
   "name": "agent-fabric",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "private": true,
   "description": "AgentFabric — Run any agent, on any model, in any environment.",
   "type": "module",
@@ -18,6 +18,7 @@
     "desktop:app": "npm run dist:mac -w @agentfabric/desktop -- --dir",
     "desktop:dmg": "npm run dist:mac -w @agentfabric/desktop",
     "desktop:install": "npm run install:mac -w @agentfabric/desktop --",
+    "desktop:verify:daemon": "node --import tsx packages/desktop/scripts/verify-daemon.mjs",
     "desktop:verify": "npm run verify:ui -w @agentfabric/desktop",
     "start": "npm run start -w @agentfabric/server",
     "cli": "npm run cli -w @agentfabric/cli --",

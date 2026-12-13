@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { ErrorBox, Icon, Modal } from "./components";
-import { navigate } from "./router";
+import { visitDevice,navigate } from "./router";
 import { localBridge, remoteBridge, retry, useLink } from "./remoteLink";
 import { ApiError, get, post } from "./api";
 import "./remote.css";
@@ -37,19 +37,30 @@ async function hash(value: string) {
 export function useDelivery(path: string, prompt: string, accepted: (id: string, unchanged: boolean) => void) {
   const link = useLink();
   const [pending,setPending] = useState<Pending | null>(null);
-  const [ready,setReady] = useState(!remoteBridge);
+  const [ready,setReady] = useState(!localBridge);
+  const receiptStore=remoteBridge??(localBridge?{
+    async receipt(args:{op:string;path:string;key?:string;digest?:string}){
+      const slot="fabric.pending.local."+args.path;
+      const old=JSON.parse(localStorage.getItem(slot)??"null") as Pending|null;
+      if(args.op==="get")return old;
+      if(args.op==="claim" && !old)localStorage.setItem(slot,JSON.stringify({key:args.key,digest:args.digest}));
+      else if(args.op==="clear" && old?.key===args.key)localStorage.removeItem(slot);
+      else throw Error("receipt-mismatch");
+      return null;
+    }
+  }:undefined);
   const [note,setNote] = useState("");
   const disconnected = !!link && link.state !== "online";
   useEffect(()=>{
-    if(!remoteBridge) return;
+    if(!receiptStore) return;
     let alive=true;
-    void remoteBridge.receipt({op:"get",path}).then(value=>{
+    void receiptStore.receipt({op:"get",path}).then(value=>{
       if(alive) {setPending(value);setReady(true);}
     }).catch(e=>{if(alive)setNote(message(e));});
     return ()=>{alive=false;};
   },[path]);
   async function clear(record:Pending) {
-    await remoteBridge!.receipt({op:"clear",path,key:record.key});
+    await receiptStore!.receipt({op:"clear",path,key:record.key});
     setPending(null); setNote("");
   }
   async function check(record: Pending) {
@@ -65,10 +76,10 @@ export function useDelivery(path: string, prompt: string, accepted: (id: string,
     if (pending && !disconnected) void check(pending);
   }, [pending,disconnected]);
   async function send(body: unknown) {
-    if (!link || !remoteBridge) return post<Receipt>(path,body);
+    if (!receiptStore) return post<Receipt>(path,body);
     if (!ready || disconnected || pending) throw new Error("请先连接主机并核对上一条消息");
-    const record = {key: link.clientId + "." + crypto.randomUUID(), digest: await hash(prompt.trim())};
-    await remoteBridge.receipt({op:"claim",path,...record});
+    const record = {key: (link?.clientId??await call<string>("local-request-id")) + "." + crypto.randomUUID(), digest: await hash(prompt.trim())};
+    await receiptStore.receipt({op:"claim",path,...record});
     try {
       const result = await post<Receipt>(path,body,undefined,{"x-fabric-request": record.key});
       await clear(record);
@@ -79,9 +90,9 @@ export function useDelivery(path: string, prompt: string, accepted: (id: string,
       throw new Error("发送结果待确认，未自动重发");
     }
   }
-  const badge = link && <div className="delivery-note">
-    {disconnected ? <span role="status">{link.label} · {describe(link.state)}，已暂停写入，草稿保留 <button onClick={retry}>重新连接</button></span>
-      : <b>{link.label} 执行</b>}
+  const badge = (link || pending || note) && <div className="delivery-note">
+    {link && (disconnected ? <span role="status">{link.label} · {describe(link.state)}，已暂停写入，草稿保留 <button onClick={retry}>重新连接</button></span>
+      : <b>{link.label} 执行</b>)}
     {!ready && note}
     {pending && <> · {note || "发送结果待确认"} <button disabled={disconnected} onClick={()=>check(pending)}>核对回执</button>
       <button onClick={()=>confirm("已在主机确认这条消息没有执行？清除后再次发送可能重复执行。") && clear(pending).catch(e=>setNote(message(e)))}>清除待确认状态</button></>}
@@ -93,8 +104,8 @@ type Device = {id:string;label:string;approved:boolean;seen:number;sharing:boole
 type Account = {enrolling?:boolean;locked?:boolean;unlocking?:boolean;email?:string;nickname?:string;avatar?:string;origin?:string;self?:string;sharing?:boolean;approved?:boolean;error?:string;host?:string;
   audit?:{action:string;actor:string;at:number}[]; devices?:Device[]};
 type Peer = {id:string;label:string;transport?:string;latency?:number;state:string;catalog?:{workspaces:unknown[];tasks:{live:boolean}[]}};
-type Prefs = {label:string;preferences:Record<string,boolean>};
-const preferences={login:"登录时启动",background:"关闭窗口后保持后台运行",awake:"有活动会话时防止系统空闲睡眠",notifications:"任务完成、失败、等待输入和断线时通知我"};
+type Prefs = {daemon?:{active:number;version:string;startedAt:number;draining:boolean;connections:number};label:string;preferences:Record<string,boolean>};
+const preferences={login:"登录 macOS 时启动后台服务",background:"关闭窗口时保留桌面客户端",awake:"有活动会话时防止系统空闲睡眠",notifications:"任务完成、失败、等待输入和断线时通知我"};
 const actions:Record<string,string>={login:"登录",logout:"退出",profile:"更新资料",rename:"设备改名",password:"修改密码",approve:"设备授权",revoke:"撤销授权",update:"设备更新"};
 
 export function DeviceRail(){
@@ -105,7 +116,7 @@ export function DeviceRail(){
     const read=()=>void call<Account>("account-status").then(set).catch(e=>set({error:message(e)}));
     read();const id=setInterval(read,2000);return ()=>clearInterval(id);
   },[]);
-  const go=(page:string)=>{show(false);navigate("/settings/"+page);};
+  const go=(page:string)=>{show(false);visitDevice("local","/settings/"+page);};
   const pending=account?.devices?.filter(d=>!d.approved && d.id!==account.self).length??0;
   const count=account?.devices?.filter(d=>d.approved && Date.now()-d.seen<45000).length??0;
   return <div className="fabric-user" onBlur={e=>{if(!e.currentTarget.contains(e.relatedTarget))show(false);}}>
@@ -125,7 +136,7 @@ export function DeviceRail(){
   </div>;
 }
 
-export function RemoteSettings({section}:{section:"account"|"devices"|"remote"}) {
+export function RemoteSettings({section}:{section:"account"|"devices"|"remote"|"daemon"}) {
   const [account,setAccount]=useState<Account>();
   const [prefs,setPrefs]=useState<Prefs>();
   const [hosts,setHosts]=useState<Peer[]>([]);
@@ -154,7 +165,7 @@ export function RemoteSettings({section}:{section:"account"|"devices"|"remote"})
       if(action==="profile" || action==="password") setNotice("已保存");
     } catch(e){setError(message(e));} finally {setBusy(false);}
   }
-  const title={account:"账号与安全",devices:"我的设备",remote:"远程访问"}[section];
+  const title={account:"账号与安全",devices:"我的设备",remote:"远程访问",daemon:"后台服务"}[section];
   const peers=account?.devices??[];
   const render=(d:Device)=>{
     const self=d.id===account?.self;
@@ -199,7 +210,7 @@ export function RemoteSettings({section}:{section:"account"|"devices"|"remote"})
       <p>{account.unlocking?"正在等待系统钥匙串授权，本机工作台可继续使用。":"设备密钥尚未解锁，请允许 AgentFabric 访问钥匙串。"}</p>
       <button disabled={account.unlocking} onClick={()=>void act("unlock")}>重新解锁</button>
     </div>}
-    {account && prefs && !account.email && !account.locked && !account.enrolling && <form className="remote-form" onSubmit={e=>{
+    {section!=="daemon" && account && prefs && !account.email && !account.locked && !account.enrolling && <form className="remote-form" onSubmit={e=>{
       e.preventDefault();const form=e.currentTarget;
       void act("login",{...Object.fromEntries(new FormData(form)),sharing:share});
       form.querySelector<HTMLInputElement>("[name=password]")!.value="";
@@ -256,7 +267,26 @@ export function RemoteSettings({section}:{section:"account"|"devices"|"remote"})
           <div className="device-row"><div>自动选择连接方式<small>优先局域网和 Tailscale，直连不可达时使用 Relay。</small></div></div>
         </div>
       </>}
-      <h3>本机运行方式</h3>
+    </>}
+    {section==="daemon" && <>
+      {prefs?.daemon && <div className="remote-group">
+        <div className="device-row"><div><strong>AgentFabric {prefs.daemon.version}</strong>
+          <small>启动于 {new Date(prefs.daemon.startedAt).toLocaleString()} · {prefs.daemon.active} 个活动任务</small>
+          <small>退出桌面客户端后，任务和远程连接继续运行。</small>
+        </div><span className="remote-state" data-online="true">{prefs.daemon.draining?"等待任务结束":"运行中"}</span></div>
+        <div className="device-row">
+          <button type="button" onClick={()=>void call("daemon-logs").catch(e=>setError(message(e)))}>查看日志</button>
+          {(["restart","stop"] as const).map(verb=>{
+            const label=verb==="stop"?"停止服务":"重启服务";
+            return <button type="button" key={verb} onClick={async()=>{
+              if(!confirm(label+"将断开本机的远程连接。确认继续？"))return;
+              try{await call("daemon-"+verb);}
+              catch(e){setError(message(e).includes("daemon-busy")?"仍有任务，已暂停接收新任务。请等待结束后重试。":message(e));}
+            }}>{label}</button>;
+          })}
+          {prefs.daemon.draining && <button type="button" onClick={()=>confirm("强制停止将中断所有活动任务，确认继续？") && void call("daemon-stop",{force:true}).catch(e=>setError(message(e)))}>强制停止</button>}
+        </div>
+      </div>}
       <div className="remote-group">{prefs && Object.entries(preferences).map(([key,title])=>
         <label className="remote-switch" key={key}><span>{title}</span><input type="checkbox" role="switch"
           checked={!!prefs.preferences[key]} onChange={e=>void act("preferences",{[key]:e.target.checked})}/></label>)}</div>
@@ -289,7 +319,9 @@ function ActivityGroup({id,label,close}:{id:string;label:string;close:()=>void})
   const [error,fail]=useState("");
   const [busy,lock]=useState(false);
   const request=(decision?:unknown)=>id!=="local"?call<Activity>("activity",{id,decision}):
-    decision?post<Activity>("/api/device-activity",decision):get<Activity>("/api/device-activity",undefined,true);
+    fetch("/api/device-activity",decision?{method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify(decision)}:{}).then(async r=>{
+      if(!r.ok)throw Error("activity-unavailable");return await r.json() as Activity;
+    });
   useEffect(()=>{
     if(busy)return;
     let active=true;
@@ -320,7 +352,7 @@ function ActivityGroup({id,label,close}:{id:string;label:string;close:()=>void})
     {data?.items.map(t=><button key={t.key} className="device-task" onClick={async()=>{
       try{
         if(!t.read)await request({read:[t.key]});
-        if(id==="local")navigate("/tasks/"+encodeURIComponent(t.id));
+        if(id==="local")visitDevice("local","/tasks/"+encodeURIComponent(t.id));
         else await call("open",{id,task:t.id});
         close();
       }catch(e){fail(message(e));}

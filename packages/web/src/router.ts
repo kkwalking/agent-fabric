@@ -1,3 +1,4 @@
+import {deviceId,device} from "./remoteLink";
 import { useEffect, useState } from "react";
 
 /**
@@ -6,16 +7,24 @@ import { useEffect, useState } from "react";
  * the same in dev, so plain pushState navigation works everywhere.
  */
 
+export function visitDevice(id:string,path:string){
+  if(id!==deviceId){
+    if(!device || !/^(local|[a-f0-9]{64})$/.test(id))throw Error("invalid-device");
+    location.assign("/devices/"+id+path);
+  }else navigate(path);
+}
+const localPath=()=>window.location.pathname.replace(/^\/devices\/(local|[a-f0-9]{64})(?=\/)/,"");
 export function navigate(path: string): void {
+  if(device && !path.startsWith("/devices/"))path="/devices/"+deviceId+path;
   if (window.location.pathname === path) return;
   window.history.pushState({}, "", path);
   window.dispatchEvent(new PopStateEvent("popstate"));
 }
 
 export function usePath(): string {
-  const [path, setPath] = useState(window.location.pathname);
+  const [path, setPath] = useState(localPath);
   useEffect(() => {
-    const onPop = () => setPath(window.location.pathname);
+    const onPop = () => setPath(localPath());
     window.addEventListener("popstate", onPop);
     return () => window.removeEventListener("popstate", onPop);
   }, []);
@@ -49,7 +58,7 @@ export type SettingsSection =
   | "general"
   | "llm"
   | "proxy"
-  | "account" | "devices" | "remote"
+  | "account" | "devices" | "remote" | "daemon"
   | "notifications"
   | "mcp"
   | "sessions"
@@ -61,7 +70,7 @@ const SETTINGS_SECTIONS: ReadonlyArray<SettingsSection> = [
   "general",
   "llm",
   "proxy",
-  "account","devices","remote",
+  "account","devices","remote","daemon",
   "notifications",
   "mcp",
   "sessions",

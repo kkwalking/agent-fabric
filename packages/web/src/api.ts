@@ -69,7 +69,7 @@ export async function cachedGet<T>(path: string, load: () => Promise<T>, force =
   return request;
 }
 
-import { disconnected, offline, remoteBridge, retry } from "./remoteLink";
+import { devicePath, disconnected, offline, remoteBridge, retry } from "./remoteLink";
 if (remoteBridge) window.addEventListener("fabric:connected", invalidateApiCache);
 
 export async function api<T>(path: string, options?: RequestInit): Promise<T> {
@@ -80,7 +80,7 @@ export async function api<T>(path: string, options?: RequestInit): Promise<T> {
   if (options?.method && options.method !== "GET" && offline()) {
     throw new ApiError("连接已中断，操作未发送", 409, "host-offline");
   }
-  const res = await fetch(path, { ...options, headers }).catch(error => {
+  const res = await fetch(devicePath(path), { ...options, headers }).catch(error => {
     if (remoteBridge && !options?.signal?.aborted) { disconnected(); void retry(); }
     throw error;
   });
@@ -181,7 +181,7 @@ export function subscribeClock(onTick: () => void): () => void {
 
 /** Subscribe to an SSE endpoint. Returns an unsubscribe function. */
 export function subscribeSSE(path: string, onEvent: (data: unknown) => void): () => void {
-  const es = new EventSource(path);
+  const es = new EventSource(devicePath(path));
   es.onmessage = (ev) => {
     try {
       onEvent(JSON.parse(ev.data));

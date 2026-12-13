@@ -19,10 +19,11 @@
  */
 import { execFileSync, spawnSync } from "node:child_process";
 import { existsSync, readFileSync, rmSync, renameSync, mkdtempSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
+import daemon from "../../daemon/index.cjs";
 const here = dirname(fileURLToPath(import.meta.url));
 const desktopRoot = resolve(here, "..");
 const target = "/Applications/AgentFabric.app";
@@ -95,10 +96,31 @@ try {
     run("codesign", ["--force", "--deep", "--sign", "-", candidate]);
   }
   run("codesign", ["--verify", "--deep", "--strict", candidate]);
-  const running = () => tryRun("pgrep", ["-f", target + "/Contents/MacOS/AgentFabric"]).trim();
-  if (running()) {
-    tryRun("osascript", ["-e", 'tell application id "com.agentfabric.desktop" to quit']);
-    if (!await waitFor(() => !running(), 15000)) throw Error("AgentFabric still running, update cancelled");
+  const root = join(homedir(), ".fabric");
+  const binary = target + "/Contents/MacOS/AgentFabric";
+  const processes = () => run("ps", ["-ax", "-o", "pid=,command="]).split("\n")
+    .map(line => line.trim().match(/^(\d+) (.*)$/))
+    .filter(row => row && (row[2] === binary || row[2].startsWith(binary+" ")));
+  const service = await daemon.call(root, "status").catch(error => {
+    if (!["ENOENT", "ECONNREFUSED"].includes(error.code)) throw error;
+  });
+  const job = "gui/"+process.getuid()+"/com.agentfabric.daemon";
+  const loaded = () => tryRun("launchctl", ["print", job]).length > 0;
+  if (service?.active) throw Error("daemon-busy");
+  if (!service && processes().some(row => row[2].includes("--fabric-daemon"))) throw Error("daemon-unavailable");
+  if (!service && processes().length && existsSync(join(root,"db.json"))) {
+    const db = JSON.parse(readFileSync(join(root,"db.json"),"utf8"));
+    if ([...db.runs,...(db.kanbanSessions ?? [])].some(row =>
+      ["starting","pending","running"].includes(row.status))) throw Error("desktop-busy");
+  }
+  const clients = () => processes().filter(row => !row[2].includes("--fabric-daemon"));
+  for (const row of clients()) process.kill(Number(row[1]), "SIGTERM");
+  if (!await waitFor(() => !clients().length,15000)) throw Error("desktop-stop-timeout");
+  if (service) await daemon.call(root,"stop");
+  if (!await waitFor(() => !processes().length,15000)) throw Error("daemon-stop-timeout");
+  if (loaded()) {
+    run("launchctl", ["bootout", job]);
+    if (!await waitFor(() => !loaded(),10000)) throw Error("daemon-unload-timeout");
   }
   if (existsSync(target)) renameSync(target, previous);
   try {
@@ -124,7 +146,7 @@ if (launch) {
   console.log(`[install] smoke-launching ${target} (v${version})`);
   // No ELECTRON_RUN_AS_NODE: an inherited one turns the app into a plain Node
   // process with no window (see src/main.js).
-  const env = { ...process.env };
+  const env = { ...process.env, FABRIC_EPHEMERAL:"1", AGENTFABRIC_DATA_DIR:mkdtempSync(join(tmpdir(),"fabric-smoke-")) };
   delete env.ELECTRON_RUN_AS_NODE;
   const child = (await import("node:child_process")).spawn(binary, [], { env, stdio: ["ignore", "pipe", "pipe"] });
   let log = "";
@@ -150,6 +172,7 @@ if (launch) {
     child.kill("SIGTERM");
     const exited = await waitFor(() => child.exitCode !== null || child.signalCode !== null, 10_000);
     if (!exited) child.kill("SIGKILL");
+    else rmSync(env.AGENTFABRIC_DATA_DIR,{recursive:true,force:true});
   }
 }
 

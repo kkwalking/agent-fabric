@@ -54,7 +54,7 @@ async function launchAndProbe(appPath) {
   // Scrubbed, not just overridden: with `ELECTRON_RUN_AS_NODE` set, Electron
   // runs the main script on plain Node and exits before it logs anything —
   // the check would then measure the environment instead of the app.
-  const env = { ...process.env, AGENTFABRIC_DATA_DIR: dataDir };
+  const env = { ...process.env, FABRIC_EPHEMERAL: "1", AGENTFABRIC_DATA_DIR: dataDir };
   delete env.ELECTRON_RUN_AS_NODE;
   const app = spawn(join(appPath, "Contents", "MacOS", "AgentFabric"), [], {
     env,

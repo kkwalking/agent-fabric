@@ -1,6 +1,6 @@
 {
   "name": "@agentfabric/server",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "private": true,
   "type": "module",
   "main": "src/index.ts",
@@ -18,8 +18,8 @@
     "remote:relay": "tsx src/remote/main.ts"
   },
   "dependencies": {
-    "@agentfabric/core": "0.1.0",
-    "@agentfabric/runtimes": "0.1.0",
+    "@agentfabric/core": "0.2.0",
+    "@agentfabric/runtimes": "0.2.0",
     "@xterm/addon-serialize": "^0.14.0",
     "@xterm/headless": "^6.0.0",
     "cors": "^2.8.5",

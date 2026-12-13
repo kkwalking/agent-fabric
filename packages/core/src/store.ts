@@ -58,7 +58,22 @@ export interface EventShardIndex {
   updatedAt: string;
 }
 
+export interface CatalogRow {
+  id: string;
+  name?: string;
+  title?: string;
+  status?: string;
+  workspaceId?: string;
+  updatedAt?: string;
+  live?: boolean;
+  pinned?: boolean;
+  archived?: boolean;
+}
+type IndexRows = {workspaces: CatalogRow[]; tasks: CatalogRow[]};
+type Change = {revision:number; committedAt:number; entity:keyof IndexRows; id:string; row:CatalogRow|null};
+type Journal = {epoch:string; revision:number; changes:Change[]};
 export interface Database {
+  journal?:Journal & IndexRows;
   providers: Provider[];
   models: Model[];
   /** Opaque prior data; the execution catalog does not read this collection. */
@@ -205,7 +220,48 @@ export class Store {
     this.seq = this.db.eventShards.reduce((max, s) => Math.max(max, s.lastSeq), 0) + 1;
   }
 
-  private async persist(): Promise<void> {
+  private project?:()=>IndexRows;
+  private published?:IndexRows & Journal;
+  private indexDirty=false;
+
+  // Called once by the writer. Readers only see snapshots published after rename.
+  async startCatalog(project:()=>IndexRows) {
+    this.project=project;
+    this.indexDirty=true;
+    await this.persist();
+  }
+
+  catalog() {
+    if(!this.published) throw Error("catalog-not-ready");
+    return this.published;
+  }
+
+  private stageCatalog(){
+    if(!this.project || !this.indexDirty) return;
+    this.indexDirty=false;
+    const rows=this.project();
+    const before=this.db.journal;
+    const previous=this.db.journal;
+    const committedAt=Date.now();
+    const epoch=previous?.epoch ?? randomUUID();
+    let revision=previous?.revision ?? 0;
+    const changes=previous?.changes.filter(c=>c.committedAt>committedAt-7*86400000) ?? [];
+    if(before) for(const entity of ["workspaces","tasks"] as const) {
+      const pending=new Map(before[entity].map(row=>[row.id,row]));
+      for(const row of rows[entity]){
+        const old=pending.get(row.id);
+        pending.delete(row.id);
+        if(!old || JSON.stringify(row)!==JSON.stringify(old))
+          changes.push({revision:++revision,committedAt,entity,id:row.id,row});
+      }
+      for(const id of pending.keys()) changes.push({revision:++revision,committedAt,entity,id,row:null});
+    }
+    this.db.journal={...rows,epoch,revision,changes:changes.slice(-10000)};
+    return this.db.journal;
+  }
+
+  private async persist(col?:CollectionName): Promise<void> {
+    if(col && ["workspaces","tasks","runs","kanbanSessions","kanbanCards","handoffs"].includes(col)) this.indexDirty=true;
     this.dirty = true;
     if (this.saving) {
       // Serialize writes; coalesce by awaiting the previous one.
@@ -229,12 +285,14 @@ export class Store {
     if (!this.dirty) return;
     this.dirty = false;
     await mkdir(dirname(this.file), { recursive: true });
+    const staged=this.stageCatalog();
     const tmp = `${this.file}.${randomUUID()}.tmp`;
     const data = this.#retiredNativeStates === undefined
       ? this.db
       : { ...this.db, nativeStates: this.#retiredNativeStates };
     await writeFile(tmp, JSON.stringify(data, null, 2), "utf8");
     await rename(tmp, this.file);
+    if(staged) this.published=staged;
   }
 
   snapshot(): Database {
@@ -255,7 +313,7 @@ export class Store {
    */
   async replaceCollection<T extends { id: ID }>(col: CollectionName, items: T[]): Promise<void> {
     (this.db[col] as unknown as T[]) = items;
-    await this.persist();
+    await this.persist(col);
     this.committed(col);
   }
 
@@ -358,7 +416,7 @@ export class Store {
     const arr = this.list<T>(col);
     if (col === "runtimes" && this.db.runtimes === undefined) this.db.runtimes = arr as unknown as Runtime[];
     arr.push(item);
-    await this.persist();
+    await this.persist(col);
     this.committed(col, item);
     return item;
   }
@@ -369,7 +427,7 @@ export class Store {
     if (idx === -1) return undefined;
     const updated = { ...arr[idx], ...patch };
     arr[idx] = updated;
-    await this.persist();
+    await this.persist(col);
     this.committed(col, updated);
     return updated;
   }
@@ -379,7 +437,7 @@ export class Store {
     const idx = arr.findIndex((x) => x.id === id);
     if (idx === -1) return false;
     const [removed] = arr.splice(idx, 1);
-    await this.persist();
+    await this.persist(col);
     this.committed(col, removed);
     return true;
   }

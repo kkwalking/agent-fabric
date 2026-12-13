@@ -1,3 +1,4 @@
+import {devicePath} from "../remoteLink";
 import { remoteBridge, offline } from "../remoteLink";
 import { FONT_SCALE_CHANGED, getFontScale } from "../fontScale";
 import { useEffect, useRef, useState } from "react";
@@ -200,7 +201,7 @@ export function BoardTerminal({ sessionId, interactive, onExit }: BoardTerminalP
 
     const protocol = window.location.protocol === "https:" ? "wss:" : "ws:";
     // Same-origin socket: the af_token cookie rides along automatically.
-    const wsUrl = `${protocol}//${window.location.host}/api/kanban/sessions/${encodeURIComponent(
+    const wsUrl = `${protocol}//${window.location.host}${devicePath("/api/kanban/sessions/")}${encodeURIComponent(
       sessionId
     )}/terminal`;
     const socket = new WebSocket(wsUrl);

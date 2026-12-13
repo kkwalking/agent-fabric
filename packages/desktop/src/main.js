@@ -8,18 +8,7 @@
  * script ran. Plain CommonJS is the one form that runs both unpackaged
  * (`npm run desktop`) and inside the packaged app.
  *
- * The server is started **in this process**:
- *
- * - Its store needs `node:sqlite`, which Electron's main process has.
- * - The window talks to a real HTTP server on loopback, so `/api` REST, SSE and
- *   terminal websockets behave exactly as in a browser; the renderer is a plain
- *   page load, not a shim.
- * - The one native module, `node-pty`, is built for Node's ABI
- *   (`scripts/build-native.mjs`) — Electron's main process runs on that ABI —
- *   and `afterPack` checks it against the package before shipping.
- *
- * Lifecycle: the server runs in this process, so quitting (Cmd+Q, dock, window
- * close) calls its bounded `shutdown()` before the app exits.
+ * Desktop and the LaunchAgent share the packaged runtime, with separate process lifetimes.
  */
 const { mkdirSync, writeFileSync } = require("node:fs");
 const { join } = require("node:path");
@@ -74,9 +63,22 @@ ipcMain.handle("agentfabric:pick-directory", async (event, defaultPath) => {
 const bundled = app.isPackaged ? process.resourcesPath : join(__dirname, "..");
 const backendEntry = join(bundled, "backend", "server.cjs");
 const webDir = join(bundled, "web");
-
+const daemon = require(join(app.isPackaged?bundled:join(bundled,".."),"daemon","index.cjs"));
+const isDaemon=process.argv.includes("--fabric-daemon");
+const ephemeral=process.env.FABRIC_EPHEMERAL==="1";
+const managed=app.isPackaged && !process.env.AGENTFABRIC_DATA_DIR && process.execPath.startsWith("/Applications/");
+const home=app.getPath("home");
+const uiData=app.getPath("userData");
 /** `~/.fabric` by default: the same directory the CLI and `npm run dev` use. */
 const dataDir = process.env.AGENTFABRIC_DATA_DIR ?? join(app.getPath("home"), ".fabric");
+
+if(isDaemon){
+  const profile=join(dataDir,"runtime","electron");
+  mkdirSync(profile,{recursive:true,mode:0o700});
+  app.setPath("userData",profile);
+  app.setPath("sessionData",profile);
+  app.dock?.hide();
+}
 
 /** One window at a time: a second launch focuses the running one. */
 let mainWindow = null;
@@ -84,8 +86,8 @@ const remote = remoteWindows({ load: () => require(backendEntry), localWindow: (
 
 /** The running in-process server, so a configuration restart can replace it. */
 let backend = null;
-const preferencePath = () => join(app.getPath("userData"), "host-preferences.json");
-let preferences = { background: false, awake: false, notifications: true };
+const preferencePath = () => join(uiData, "host-preferences.json");
+let preferences = { login:true, background: false, awake: true, notifications: true };
 let lastSummary, blocker;
 function assertLocal(event) {
   if (!backend || event.sender !== mainWindow?.webContents || event.senderFrame !== event.sender.mainFrame ||
@@ -94,34 +96,58 @@ function assertLocal(event) {
 function monitor() {
   if (!backend || quitting) return;
   const next = { ...backend.server.summary(), state: "online", lastSync: Date.now() };
-  if (preferences.awake && next.active) {
+  if ((isDaemon||ephemeral) && preferences.awake && next.active) {
     if (blocker === undefined) blocker = powerSaveBlocker.start("prevent-app-suspension");
   } else if (blocker !== undefined) {
     powerSaveBlocker.stop(blocker);
     blocker = undefined;
   }
-  if (lastSummary && preferences.notifications) notifyChanges("本机", lastSummary, next, () => {
+  if (!isDaemon && lastSummary && preferences.notifications) notifyChanges("本机", lastSummary, next, () => {
     mainWindow?.show();
     mainWindow?.focus();
   });
   lastSummary = next;
 }
+const drafts=new Map();
+ipcMain.on("fabric:draft",(event,key,value)=>{
+  event.returnValue=null;
+  assertLocal(event);
+  if(typeof key!=="string" || key.length>512)return;
+  if(value===null)drafts.delete(key);
+  else if(typeof value==="string")drafts.set(key,value);
+  event.returnValue=drafts.get(key)??null;
+});
 ipcMain.handle("fabric:manage", async (event, action, args = {}) => {
   assertLocal(event);
   if (action.startsWith("account-")) return backend.account.command(action,args);
-  if (["catalogs","activity","capabilities","panel-bounds","hide-panel","open","retry","list"].includes(action)) return remote.command(action, args);
+  if(action==="local-request-id")return require("node:crypto").createHash("sha256").update(dataDir).digest("hex");
+  if(action==="daemon-logs")return shell.openPath(join(home,"Library/Logs/AgentFabric"));
+  if(action==="daemon-stop" || action==="daemon-restart"){
+    if(ephemeral)throw Error("daemon-unavailable");
+    const verb=action.slice(7);
+    if(args.force && dialog.showMessageBoxSync({type:"warning",message:"强制停止将中断本机活动任务",buttons:["取消","确认中断"],cancelId:0})!==1) return;
+    await daemon.call(dataDir,verb,{force:args.force===true});
+    if(verb==="stop")app.quit();
+    else if(!managed || !preferences.login){
+      setTimeout(()=>void daemon.connect({root:dataDir,binary:process.execPath,home,automatic:false,
+        packaged:app.isPackaged,version:app.getVersion()}).catch(e=>dialog.showErrorBox("后台服务",e.message)),900);
+    }
+    return;
+  }
+  if (["catalogs","activity","capabilities","receipt","link-status","open","retry","list"].includes(action)) return remote.command(action, args);
   if (action === "overview") return { local: backend.server.summary(), hosts: await remote.command("list") };
   if (action === "preferences") {
-    if (typeof args.login === "boolean") app.setLoginItemSettings({ openAtLogin: args.login });
+    if (managed && typeof args.login==="boolean") daemon.register(process.execPath,home,args.login,false);
     const next = { ...preferences };
-    for (const key of ["background","awake","notifications"]) if (typeof args[key] === "boolean") next[key] = args[key];
+    for (const key of ["login","background","awake","notifications"]) if (typeof args[key] === "boolean") next[key] = args[key];
     writeFileSync(preferencePath(), JSON.stringify(next), {mode: 0o600});
     preferences = next;
+    if(!ephemeral)await daemon.call(dataDir,"preferences",next);
     monitor();
     return;
   }
   if (action === "status") return { label: require("node:os").hostname(),
-    preferences: { ...preferences, login: app.getLoginItemSettings().openAtLogin } };
+    preferences, daemon:ephemeral?null:await daemon.call(dataDir,"status") };
   throw new Error("unknown-device-action");
 });
 
@@ -241,21 +267,27 @@ function freePort() {
   });
 }
 
-/**
- * Starts the bundled server in this process; resolves once it listens.
- *
- * `settings.server` in `<dataDir>/config.json` is a fallback for the address
- * only: the app always asks for a free port so a stale development server can
- * never make the window fail to open, and it writes the port it actually bound
- * back into that file.
- */
-async function startBackend() {
+async function startBackend(publish,restart) {
   mkdirSync(dataDir, { recursive: true });
-  const port = await freePort();
+  const fs=require("node:fs");
+  const portFile=join(dataDir,"runtime","port");
+  let port=await freePort();
+  if(!ephemeral && fs.existsSync(portFile)){
+    const preferred=Number(fs.readFileSync(portFile,"utf8"));
+    if(Number.isInteger(preferred)&&preferred>1024&&preferred<=65535){
+      port=await new Promise(resolve=>{
+        const test=require("node:net").createServer();
+        test.once("error",()=>resolve(port));
+        test.listen(preferred,HOST,()=>test.close(()=>resolve(preferred)));
+      });
+    }
+  }
   // Loaded only now: the bundle is large, and a failure here should reach the
   // error dialog below instead of killing the process before there is one.
-  const { createServer } = require(backendEntry);
+  const { createServer,deviceRouter } = require(backendEntry);
+  const router=deviceRouter();
   const server = await createServer({
+    router,
     dataDir,
     staticDir: webDir,
     hookBaseUrl: `http://${HOST}:${port}/kanban-hooks/ingest`,
@@ -267,11 +299,12 @@ async function startBackend() {
     // is torn down first (its `shutdown` kills the work it started). Scheduled
     // off the request rather than run inside it, so the apply response is sent
     // before the server handling it goes away.
-    restart: () => setTimeout(() => void restartBackend(), 0),
+    restart,
     // Straight to stderr: `console.log` is exactly what the server wraps to
     // hand us this line, so calling it back would recurse.
     onLog: (line) => process.stderr.write(`[server] ${line}\n`),
   });
+  if(!ephemeral)writeFileSync(portFile,String(port),{mode:0o600});
   const vault = {
     async encryptString(value) {
       if (!await safeStorage.isAsyncEncryptionAvailable()) throw new Error("keychain-unavailable");
@@ -283,7 +316,7 @@ async function startBackend() {
     },
   };
   process.env.FABRIC_DESKTOP_VERSION = app.getVersion();
-  const account = require(backendEntry).accountClient(dataDir,port,server.summary,vault,remote.accountProfiles,server.accountMobile);
+  const account = require(backendEntry).accountClient(dataDir,port,server.summary,vault,(rows,...rest)=>{router.update(rows);publish(rows,...rest);},server.accountMobile);
   // Explicit, one-shot unattended enrollment. Approval is always separate.
   if(process.argv.includes("--enroll-device")){
     const fs=require("node:fs");
@@ -298,31 +331,52 @@ async function startBackend() {
       } catch(error){console.error("device-enrollment-failed",error.message);}
     }
   }
-  return { server, port, account };
+  return { server, port, account, secret:router.secret };
 }
 
-/**
- * Restarts only the in-process server, not the window.
- *
- * The window keeps its identity (position, devtools) and is pointed at the new
- * port. The old handle's `shutdown()` is synchronous and kills the work that
- * process started, so nothing is left behind on the previous port.
- */
-async function restartBackend() {
-  const previous = backend;
-  backend = null;
-  try {
-    previous?.account.close();
-    previous?.server.shutdown();
-    previous?.server.server?.close();
-  } catch (err) {
-    console.error("[desktop] stopping the previous server failed:", err);
-  }
-  const next = await startBackend();
-  backend = next;
-  console.log(`[desktop] server restarted on ${HOST}:${next.port}`);
-  const win = mainWindow;
-  if (win && !win.isDestroyed()) await win.loadURL(`http://${HOST}:${next.port}`);
+function preferencesFromDisk(){
+  const fs=require("node:fs");
+  if(fs.existsSync(preferencePath()))Object.assign(preferences,JSON.parse(fs.readFileSync(preferencePath(),"utf8")));
+}
+async function runService(){
+  preferencesFromDisk();
+  const service=await daemon.serve({root:dataDir,start:startBackend,version:app.getVersion(),
+    preferences:next=>Object.assign(preferences,next),exit:code=>app.exit(code)});
+  backend=service.backend;
+  powerMonitor.on("resume",()=>backend.account.resume());
+  powerMonitor.on("unlock-screen",()=>backend.account.resume());
+  setInterval(monitor,4000).unref();
+  process.once("SIGTERM",()=>service.stop());
+  process.once("SIGINT",()=>service.stop());
+}
+async function attach(){
+  if(ephemeral)return startBackend(remote.accountProfiles,()=>app.relaunch());
+  const options={binary:process.execPath,root:dataDir,home,version:app.getVersion(),packaged:app.isPackaged,
+    automatic:managed && preferences.login};
+  let state=await daemon.connect(options);
+  remote.accountProfiles(state.profiles,state.erase,state.cached);
+  let polling=false;
+  setInterval(async()=>{
+    if(polling||quitting)return;
+    polling=true;
+    try{
+      const next=await daemon.call(dataDir,"snapshot");
+      if(next.protocol!==2 || next.version!==app.getVersion()) throw Error("protocol-incompatible");
+      const changed=next.instanceId!==state.instanceId;
+      state=next;
+      remote.accountProfiles(next.profiles,next.erase,next.cached);
+      if(changed && mainWindow){
+        const old=new URL(mainWindow.webContents.getURL());
+        await mainWindow.loadURL("http://"+HOST+":"+state.port+old.pathname);
+      }
+    }catch(error){
+      remote.accountProfiles([],false,state.profiles.map(({deviceId,label})=>({deviceId,label})));
+      if(!["ENOENT","ECONNREFUSED"].includes(error.code))console.error(error.message);
+    }finally{polling=false;}
+  },1000).unref();
+  return {get secret(){return state.secret;},get port(){return state.port;},server:{summary:()=>state.summary},
+    account:{command:(action,args)=>daemon.call(dataDir,action,args),
+      resume:()=>daemon.call(dataDir,"resume").catch(e=>console.error(e.message))}};
 }
 
 async function createWindow(url) {
@@ -344,6 +398,14 @@ async function createWindow(url) {
     },
   });
   mainWindow = win;
+  win.webContents.session.webRequest.onBeforeSendHeaders((details,reply)=>{
+    const u=new URL(details.url);
+    if(details.webContentsId===win.webContents.id && u.host===HOST+":"+backend?.port &&
+       u.pathname.startsWith("/api/device-proxy/") && ["xhr","webSocket","other"].includes(details.resourceType)){
+      details.requestHeaders["x-fabric-desktop"]=backend.secret;
+    }
+    reply({requestHeaders:details.requestHeaders});
+  });
 
   // Show only once the first frame is ready, so the window never appears as an
   // empty white box while the UI chunk is still loading.
@@ -384,7 +446,7 @@ async function createWindow(url) {
 
 async function boot() {
   try {
-    backend = await startBackend();
+    backend = await attach();
     const { port } = backend;
     console.log(`[desktop] server listening on ${HOST}:${port}`);
     await createWindow(`http://${HOST}:${port}`);
@@ -403,7 +465,13 @@ async function boot() {
   }
 }
 
-if (!app.requestSingleInstanceLock()) {
+if (isDaemon) {
+  app.on("activate",()=>{
+    if(managed && backend)require("node:child_process").spawn(process.execPath,[],{detached:true,stdio:"ignore"}).unref();
+  });
+  app.on("window-all-closed",()=>{});
+  app.whenReady().then(runService).catch(error=>{console.error(error);app.exit(1);});
+} else if (!app.requestSingleInstanceLock()) {
   app.quit();
 } else {
   app.on("second-instance", () => {
@@ -427,25 +495,10 @@ if (!app.requestSingleInstanceLock()) {
     monitor();
     setInterval(monitor, 4000).unref();
   });
-  // Quitting must go through the server's own teardown (kill harness and git
-  // child processes). Electron would otherwise exit on the spot, leaving that
-  // work orphaned — which is exactly what `shutdown()` exists to prevent.
-  // Synchronous on purpose: it has to finish before the process ends.
-  app.on("before-quit", (event) => {
-    const count = backend?.server.summary().active;
-    if (!quitting && count && dialog.showMessageBoxSync({
-      type: "warning", buttons: ["继续运行", "退出并停止"], defaultId: 0, cancelId: 0,
-      message: "本机有 " + count + " 个活动会话，退出将中断执行。", detail: "其他主机上的任务会继续运行。",
-    }) !== 1) { event.preventDefault(); return; }
-    quitting = true;
-    backend?.account.close();
+  app.on("before-quit", () => {
+    quitting=true;
     remote.close();
-    try {
-      backend?.server.shutdown();
-    } catch (err) {
-      console.error("[desktop] server shutdown failed:", err);
-    }
-    backend = null;
+    if(ephemeral) {backend?.account.close();backend?.server.shutdown();}
   });
   app.on("window-all-closed", () => app.quit());
 }

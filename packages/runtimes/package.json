@@ -1,6 +1,6 @@
 {
   "name": "@agentfabric/runtimes",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "private": true,
   "type": "module",
   "main": "src/index.ts",
@@ -14,7 +14,7 @@
     "test": "node --import tsx --test --test-concurrency=1 src/*.test.ts"
   },
   "dependencies": {
-    "@agentfabric/core": "0.1.0",
+    "@agentfabric/core": "0.2.0",
     "fzstd": "^0.1.1"
   }
 }

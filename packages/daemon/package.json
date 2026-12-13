@@ -1,0 +1,9 @@
+{
+  "name": "@agentfabric/daemon",
+  "version": "0.2.0",
+  "private": true,
+  "scripts": {
+    "typecheck": "node --check index.cjs",
+    "test": "node --test *.test.cjs"
+  }
+}

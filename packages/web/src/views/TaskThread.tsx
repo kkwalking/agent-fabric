@@ -1,6 +1,6 @@
 import { CombinationPicker, useCombinations, supports, type Combination } from "../components/CombinationPicker";
 import { useDelivery } from "../remote";
-import { offline, remoteBridge } from "../remoteLink";
+import { drafts, offline, remoteBridge } from "../remoteLink";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { isRetiredRuntime, type Runtime } from "../../../core/src/types";
 import { useHostHarnesses, HarnessAuthHint, checksHarnessAuth } from "../components/HostHarnessPicker";
@@ -91,7 +91,7 @@ const draftKey = (taskId: string) => `af.composer.draft.${taskId}`;
 
 function readDraft(taskId: string): string {
   try {
-    return window.localStorage.getItem(draftKey(taskId)) ?? "";
+    return drafts.getItem(draftKey(taskId)) ?? "";
   } catch {
     return "";
   }
@@ -99,8 +99,8 @@ function readDraft(taskId: string): string {
 
 function writeDraft(taskId: string, text: string): void {
   try {
-    if (text) window.localStorage.setItem(draftKey(taskId), text);
-    else window.localStorage.removeItem(draftKey(taskId));
+    if (text) drafts.setItem(draftKey(taskId), text);
+    else drafts.removeItem(draftKey(taskId));
   } catch {
     /* a draft that cannot be stored must not break the composer */
   }
@@ -1536,7 +1536,7 @@ const combinationKey = (taskId: string) => `af.composer.combination.${taskId}`;
 
 function readCombination(taskId: string): Combination | null {
   try {
-    const value = JSON.parse(window.localStorage.getItem(combinationKey(taskId)) ?? "null");
+    const value = JSON.parse(drafts.getItem(combinationKey(taskId)) ?? "null");
     if (typeof value?.harness === "string" && typeof value.model === "string") return value;
   } catch { /* A draft is optional. */ }
   return null;
@@ -1544,7 +1544,7 @@ function readCombination(taskId: string): Combination | null {
 
 function writeCombination(taskId: string, value: Combination | null): void {
   try {
-    if (value) window.localStorage.setItem(combinationKey(taskId), JSON.stringify(value));
-    else window.localStorage.removeItem(combinationKey(taskId));
+    if (value) drafts.setItem(combinationKey(taskId), JSON.stringify(value));
+    else drafts.removeItem(combinationKey(taskId));
   } catch { /* The selection is still usable in this window. */ }
 }

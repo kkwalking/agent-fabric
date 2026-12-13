@@ -62,6 +62,20 @@ test("independent readers see committed empty workspaces, mutations and reconnec
     assert.equal((await (await fetch(base+"/api/workspaces",{headers})).json())[0].name,"Renamed");
     assert.ok((await write("DELETE","/"+id)).ok);
     assert.equal((await mini()).revision,renamed.revision+1);
+    const deltaPath="/api/sync/changes?epoch="+initial.epoch+"&after="+initial.revision;
+    const delta=await (await fetch(base+deltaPath,{headers})).json();
+    assert.deepEqual(delta.changes.map((c:any)=>c.row?.name??null),["Private workspace","Renamed",null]);
+    assert.equal(delta.hasMore,false);
+    assert.equal((await fetch(base+"/api/sync/changes?epoch=wrong&after=0",{headers})).status,409);
+    host.shutdown();
+    server.closeAllConnections();
+    await new Promise<void>(resolve=>server.close(()=>resolve()));
+    const again=await createServer({dataDir,port:0});
+    try {
+      const url="http://127.0.0.1:"+(again.server!.address() as AddressInfo).port;
+      const replay=await (await fetch(url+deltaPath,{headers})).json();
+      assert.deepEqual(replay,delta);
+    } finally {again.shutdown();again.server!.closeAllConnections();again.server!.close();}
   } finally {
     host.shutdown();
     server.closeAllConnections();

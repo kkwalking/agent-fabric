@@ -1,4 +1,4 @@
-import {localBridge, remoteBridge, useLink} from "../remoteLink";
+import {drafts,deviceId,localBridge, remoteBridge, useLink} from "../remoteLink";
 import { CombinationPicker, useCombinations, supports, type Combination } from "../components/CombinationPicker";
 import { useEffect, useState } from "react";
 import { useDelivery } from "../remote";
@@ -26,9 +26,10 @@ export function NewTaskView({targetWorkspace}:{targetWorkspace?:string}) {
   const favorites=preferences.data?.favorites??[];
   const shortcuts=preferred?[preferred,...favorites.filter(item=>!matches(preferred,item))]:favorites;
   const [picker,setPicker] = useState<Combination|null>(null);
-  const draft = "fabric.new."+(targetWorkspace ?? "global");
-  const [prompt, setPrompt] = useState(()=>sessionStorage.getItem(draft)??"");
   const [workspaceChoice, setWorkspaceChoice] = useState(targetWorkspace ?? "");
+  const draft="fabric.new."+(workspaceChoice || workspaces.data?.find(w=>w.type==="local")?.id || "global");
+  const [prompt,setPrompt]=useState(()=>drafts.getItem(draft)??"");
+  useEffect(()=>setPrompt(drafts.getItem(draft)??""),[draft]);
   const [restrict,setRestrict]=useState(false);
   const [choice, setChoice] = useState("");
   const [model, setModel] = useState<string | undefined>();
@@ -47,10 +48,10 @@ export function NewTaskView({targetWorkspace}:{targetWorkspace?:string}) {
   useEffect(()=>{ if (!workspaceChoice && workspace) setWorkspaceChoice(workspace.id); },[workspaceChoice,workspace?.id]);
   const link=useLink();
   const available = harnesses.data ?? [];
-  const last = available.find(h=>h.id===localStorage.getItem("fabric.recentHarness") && supports(h,localStorage.getItem("fabric.recentModel")??""));
+  const last = available.find(h=>h.id===localStorage.getItem("fabric.recentHarness."+deviceId) && supports(h,localStorage.getItem("fabric.recentModel."+deviceId)??""));
   const selected = available.find(row => row.id === (choice || workspace?.harness || preferred?.harness || last?.id) && row.installed);
   const selectedModel = model ?? (selected?.id === workspace?.harness ? workspace?.harnessModel :
-    preferred ? preferred.model : selected===last?localStorage.getItem("fabric.recentModel"):undefined) ?? "";
+    preferred ? preferred.model : selected===last?localStorage.getItem("fabric.recentModel."+deviceId):undefined) ?? "";
   // A preference refresh must never retarget a draft that already has a destination.
   useEffect(()=>{
     if(prompt && !choice && selected && !preferences.loading && !preferences.error){
@@ -71,7 +72,7 @@ export function NewTaskView({targetWorkspace}:{targetWorkspace?:string}) {
   const delivery = useDelivery("/api/runs",prompt,(id,unchanged)=>{
     setError(null);
     notifyRunsChanged({taskId:id});
-    if (unchanged) { sessionStorage.removeItem(draft); navigate("/tasks/" + id); }
+    if (unchanged) { drafts.removeItem(draft); navigate("/tasks/" + id); }
     else setError("主机已接收上一条消息，新草稿已保留");
   });
   const supportsDeny=selected && ["claude-code","pi","opencode"].includes(selected.kind);
@@ -85,9 +86,9 @@ export function NewTaskView({targetWorkspace}:{targetWorkspace?:string}) {
         policy:restrict?{shell:"deny"}:undefined,
         harness: selected.id, combinationVersion:selected.version, harnessModel: selectedModel || null,
       });
-      localStorage.setItem("fabric.recentHarness",selected.id);
-      localStorage.setItem("fabric.recentModel",selectedModel);
-      sessionStorage.removeItem(draft);
+      localStorage.setItem("fabric.recentHarness."+deviceId,selected.id);
+      localStorage.setItem("fabric.recentModel."+deviceId,selectedModel);
+      drafts.removeItem(draft);
       notifyRunsChanged({ taskId: result.task.id });
       navigate(`/tasks/${result.task.id}`);
     } catch (e) {
@@ -106,8 +107,8 @@ export function NewTaskView({targetWorkspace}:{targetWorkspace?:string}) {
       <div className="board-hint warn">{zh ? "这台执行主机上没有可选的 Harness。请在这台主机上安装所需的 CLI。" : "No Harness is available on this host. Install the required CLI on this machine."}</div>}
     <div className="composer new-task-composer">
       {(delivery.disconnected || delivery.blocked) && delivery.badge}
-      <textarea disabled={busy} rows={3} autoFocus placeholder={t("newtask.prompt.placeholder")} value={prompt}
-        onChange={(e) => {setPrompt(e.target.value);sessionStorage.setItem(draft,e.target.value);}} onKeyDown={(e) => { if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) void submit(); }} />
+      <textarea disabled={busy || !workspace} rows={3} autoFocus placeholder={t("newtask.prompt.placeholder")} value={prompt}
+        onChange={(e) => {setPrompt(e.target.value);drafts.setItem(draft,e.target.value);}} onKeyDown={(e) => { if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) void submit(); }} />
       <div className="composer-bar">
         {(localBridge || remoteBridge) && <button type="button" className="pill" disabled={busy}
           title="选择执行设备" onClick={()=>remoteBridge ? void remoteBridge.chooseHost() : window.dispatchEvent(new Event("fabric:choose-host"))}>

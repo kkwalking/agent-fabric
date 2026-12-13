@@ -366,6 +366,8 @@ export interface SessionInboxDisposition {
 }
 
 export interface Task {
+  pinned?:boolean;
+  archived?:boolean;
   id: ID;
   title: string;
   prompt: string;

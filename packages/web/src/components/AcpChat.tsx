@@ -1,3 +1,4 @@
+import {devicePath} from "../remoteLink";
 import { useLink, remoteBridge, offline } from "../remoteLink";
 import { useEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from "react";
 import { Icon } from "../components";
@@ -412,7 +413,7 @@ export function AcpChat({ sessionId }: AcpChatProps) {
     const protocol = window.location.protocol === "https:" ? "wss:" : "ws:";
     // Same-origin socket: the af_token cookie rides along automatically.
     const socket = new WebSocket(
-      `${protocol}//${window.location.host}/api/kanban/sessions/${encodeURIComponent(sessionId)}/agent`
+      `${protocol}//${window.location.host}${devicePath("/api/kanban/sessions/")}${encodeURIComponent(sessionId)}/agent`
     );
     socketRef.current = socket;
 

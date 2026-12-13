@@ -23,7 +23,7 @@ const brief = (run: Run) => ({ id: run.id, taskId: run.taskId, harness: run.harn
 
 export type MobileMembers = Map<string,{secret:string;role:"read"|"operate"|"approve"}>;
 export async function makeRemoteGateway(dataDir: string, services: Services, account?:{
-  members:()=>MobileMembers; workspaces:()=>string[]; harnesses:()=>string[];
+  draining?:()=>boolean; members:()=>MobileMembers; workspaces:()=>string[]; harnesses:()=>string[];
 }) {
   const boot = hostConfig(dataDir);
   if (!boot) return undefined;
@@ -58,6 +58,8 @@ export async function makeRemoteGateway(dataDir: string, services: Services, acc
       const stillAuthorized = () => account ? !!member && account.members().get(grant.id)?.role===member[1].role :
         !!devices.read(grant.id)?.deviceHash;
       const scope = grant.access;
+      if(account?.draining?.() && ["start","continue","control"].includes(input.op as string))
+        return failure("daemon-busy","后台服务暂停接收新任务");
       if (scope.role === "read" && !["catalog", "task", "events"].includes(input.op)) {
         return failure("scope-denied", "This browser is read-only.");
       }

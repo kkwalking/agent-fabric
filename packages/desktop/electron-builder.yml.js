@@ -29,13 +29,14 @@ export default {
   copyright: "AgentFabric",
   // Only the Electron main process is packed into the asar; the server bundle,
   // web assets and native addon are unpacked resources (see extraResources).
-  files: ["src/main.js", "src/preload.js", "src/remote-preload.js", "src/remote-window.js", "package.json"],
+  files: ["src/main.js", "src/preload.js", "src/remote-window.js", "package.json"],
   asar: true,
   directories: {
     output: "release",
     buildResources: "build",
   },
   extraResources: [
+    { from: "../daemon/index.cjs", to: "daemon/index.cjs" },
     // Separate destinations: electron-builder treats a destination directory
     // with several sources as a merge point, and a later entry silently
     // replaced an earlier file when they shared `app/` — leaving the server's

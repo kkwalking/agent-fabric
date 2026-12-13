@@ -1,3 +1,4 @@
+import {devicePath} from "../remoteLink";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { SessionInboxAction, SessionInboxSection } from "../../../core/src/types";
 import { del, fmtDateTime, fmtRelative, get, patch, put } from "../api";
@@ -242,7 +243,7 @@ export function WorkspaceTaskList({
 
   useEffect(() => {
     if (mode !== "inbox") return;
-    const stream = new EventSource("/api/events/stream");
+    const stream = new EventSource(devicePath("/api/events/stream"));
     let timer: number | undefined;
     const refresh = () => {
       if (timer !== undefined) return;

@@ -14,21 +14,17 @@ contextBridge.exposeInMainWorld("agentfabric", {
 });
 
 contextBridge.exposeInMainWorld("fabricDevice", {
-  remote: false,
+  remote: /^\/devices\/[a-f0-9]{64}\//.test(location.pathname),
   onCatalogs: (fn) => {
     const listener = (_event, value) => fn(value);
     ipcRenderer.on("fabric:catalogs", listener);
     return () => ipcRenderer.removeListener("fabric:catalogs", listener);
   },
-  onPanel: (fn) => {
-    const listener = (_event, value) => fn(value);
-    ipcRenderer.on("fabric:panel", listener);
-    return () => ipcRenderer.removeListener("fabric:panel", listener);
-  },
-  onChooseHost: (fn) => {
-    const listener=()=>fn();
-    ipcRenderer.on("fabric:choose-host",listener);
-    return ()=>ipcRenderer.removeListener("fabric:choose-host",listener);
+  draft:(key,value)=>ipcRenderer.sendSync("fabric:draft",key,value),
+  onNavigate:fn=>{
+    const listener=(_event,cmd)=>fn(cmd);
+    ipcRenderer.on("fabric:navigate",listener);
+    return ()=>ipcRenderer.removeListener("fabric:navigate",listener);
   },
   manage: (action, args) => ipcRenderer.invoke("fabric:manage", action, args),
 });

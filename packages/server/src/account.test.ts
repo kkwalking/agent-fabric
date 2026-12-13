@@ -10,7 +10,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
-import { createServer } from "./app.js";
+import { createServer,deviceRouter } from "./app.js";
 import { accountClient } from "./remote/account-client.js";
 import { provisionAccount } from "./remote/account-directory.js";
 import { deviceRequest, watchDesktopCatalog, type HostCatalog } from "./remote/catalog.js";
@@ -49,12 +49,13 @@ test("account approval, bidirectional remote catalogs, workspace creation and re
   });
   const make=async(label:string)=>{
     const dataDir=join(dir,label);
-    const host=await createServer({dataDir,port:0,staticDir:dir});
+    const router=deviceRouter();
+    const host=await createServer({dataDir,port:0,staticDir:dir,router});
     let profiles:DesktopProfile[]=[];
     const client=accountClient(dataDir,(host.server!.address() as AddressInfo).port,host.summary,
-      {encryptString:s=>Buffer.from(s),decryptString:b=>b.toString()},rows=>{profiles=rows;},host.accountMobile);
+      {encryptString:s=>Buffer.from(s),decryptString:b=>b.toString()},rows=>{router.update(rows);profiles=rows;},host.accountMobile);
     clean.push(()=>{client.close();host.shutdown();host.server!.closeAllConnections();host.server!.close();});
-    return {get profiles(){return profiles;},
+    return {router,base:"http://127.0.0.1:"+(host.server!.address() as AddressInfo).port,get profiles(){return profiles;},
       edit:(action:string,args:Record<string,string>)=>client.command("account-"+action,{origin,email,label,password,id:"",sharing:true,...args}),
       cmd:(action:string,id="",pw=password)=>client.command("account-"+(action==="approvePhone"?"approve":action),{origin,email,label,password:pw,id,sharing:true,role:action==="approvePhone"?"read":undefined})};
   };
@@ -91,6 +92,14 @@ test("account approval, bidirectional remote catalogs, workspace creation and re
     await until(()=>!!coldRows);
     assert.deepEqual(coldRows,{live:[],cached:[{deviceId:remote.deviceId,label:"mini"}]});
   } finally {restarted.close();}
+  const base=air.base+"/api/device-proxy/"+remote.deviceId;
+  const desktopHeaders={"x-fabric-desktop":air.router.secret,"content-type":"application/json"};
+  assert.equal((await fetch(base+"/api/sync/status")).status,403);
+  assert.equal((await fetch(base+"/api/system/drain",{method:"POST",headers:desktopHeaders})).status,403);
+  const initial=await fetch(base+"/api/sync/snapshot",{headers:desktopHeaders});
+  assert.equal(initial.status,200);
+  assert.equal(initial.headers.get("set-cookie"),null);
+  assert.deepEqual((await initial.json()).workspaces,[]);
   const snapshots:HostCatalog[]=[];
   const watch=watchDesktopCatalog(remote,controls.signal,c=>snapshots.push(c)).catch(e=>e);
   await until(()=>snapshots.length>0);
@@ -101,7 +110,7 @@ test("account approval, bidirectional remote catalogs, workspace creation and re
   const cookie=page.headers.get("set-cookie")!.split(";")[0];
   await page.text();
   const start=performance.now();
-  const response=await fetch(proxy.origin+"/api/workspaces",{method:"POST",headers:{...extra,cookie,"content-type":"application/json"},
+  const response=await fetch(base+"/api/workspaces",{method:"POST",headers:desktopHeaders,
     body:JSON.stringify({name:"mini-workspace",type:"local",path:join(dir,"project")})});
   assert.equal(response.status,201);
   const row=await response.json();
@@ -129,7 +138,8 @@ test("account approval, bidirectional remote catalogs, workspace creation and re
     {favorites:[preset],preferred:preset});
   assert.deepEqual(await (await pref("unset")).json(),{favorites:[preset],preferred:null});
   assert.deepEqual(await (await pref("remove")).json(),{favorites:[],preferred:null});
-  const run=await post("/api/runs",input);
+  const run=await (await fetch(base+"/api/runs",{method:"POST",headers:{...desktopHeaders,"x-fabric-request":requestId},
+    body:JSON.stringify(input)})).json();
   assert.ok(run.task,JSON.stringify(run));
   assert.equal((await post("/api/runs",input)).run.id,run.run.id);
   assert.equal((await post("/api/runs",{...input,prompt:"Another message"})).code,"request-conflict");
@@ -190,6 +200,7 @@ test("account approval, bidirectional remote catalogs, workspace creation and re
   await assert.rejects(air.cmd("sync"),/device-not-enrolled|login-required/);
   assert.equal(air.profiles.length,0);
   await assert.rejects(probeDesktop(remote),/device-denied/);
+  assert.equal((await fetch(base+"/api/workspaces",{headers:desktopHeaders})).status,403);
   await watch;
   assert.equal((await send("/account/v1",login)).code,"not-found");
   const profile=await mini.edit("profile",{name:"Owner",avatar:"🧑"});

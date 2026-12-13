@@ -499,7 +499,7 @@ process.stdin.on("data", (chunk) => {
 });
 process.stdin.on("end", () => process.exit(0));
 `, { mode: 0o700 });
-const env = { ...process.env, AGENTFABRIC_DATA_DIR: dataDir, AGENTFABRIC_CODEX_BIN: fakeCodex };
+const env = { ...process.env, FABRIC_EPHEMERAL: "1", AGENTFABRIC_DATA_DIR: dataDir, AGENTFABRIC_CODEX_BIN: fakeCodex };
 // The app is an Electron binary: an inherited ELECTRON_RUN_AS_NODE turns it
 // into a plain Node process with no window to inspect.
 delete env.ELECTRON_RUN_AS_NODE;

@@ -1,6 +1,6 @@
 import {localBridge} from "./remoteLink";
 import { useHostRail } from "./HostRail";
-import { remoteBridge } from "./remoteLink";
+import { deviceId, devicePath, remoteBridge, useLink } from "./remoteLink";
 import { DeviceRail } from "./remote";
 import { Suspense, lazy, useEffect, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type PointerEvent as ReactPointerEvent } from "react";
 import { Icon, IconName } from "./components";
@@ -204,7 +204,7 @@ function useSettingsReturn(open: boolean): { close: () => void } {
 
 export function App() {
   useEffect(() => {
-    const stream = new EventSource("/api/catalog/stream");
+    const stream = new EventSource(devicePath("/api/sync/stream"));
     let timer: number | undefined;
     let workspaces = false;
     let all = false;
@@ -273,15 +273,10 @@ export function App() {
     try { window.localStorage.setItem("agentfabric.sessionListMode", inboxMode ? "inbox" : "workspace"); }
     catch { /* A preference must not break the sidebar. */ }
   }, [inboxMode]);
-  const [newWorkspaceOpen, setNewWorkspaceOpen] = useState(false);
-  const rail = useHostRail(() => setNewWorkspaceOpen(true));
-  const [targetWorkspace, setTargetWorkspace] = useState<string>();
-  useEffect(() => remoteBridge?.onNavigate(({task,action,workspaceId}) => {
-    setNewWorkspaceOpen(action==="add");
-    if (action==="add") return;
-    setTargetWorkspace(workspaceId);
-    navigate(task ? "/tasks/"+encodeURIComponent(task) : action==="board" ? "/kanban" : "/new");
-  }), []);
+  const [newWorkspaceOpen,setNewWorkspaceOpen]=useState(()=>new URLSearchParams(location.search).has("add"));
+  const [targetWorkspace,setTargetWorkspace]=useState<string|undefined>(()=>new URLSearchParams(location.search).get("workspace")??undefined);
+  const rail=useHostRail(()=>setNewWorkspaceOpen(true),setTargetWorkspace);
+  const link=useLink();
   const [sidebarCollapsed, setSidebarCollapsed] = useState<boolean>(() => {
     try {
       return window.localStorage.getItem(SIDEBAR_COLLAPSED_KEY) === "1";
@@ -429,7 +424,7 @@ export function App() {
           (`.app` is a flex row, so `flex: 1` on the page and a fixed rail width
           are the whole layout). The collapsed rail is still an icon column, and
           its width is the stylesheet's. */}
-      {!remoteBridge && <aside
+      {<aside
         className={`sidebar ${sidebarCollapsed ? "collapsed" : ""}`}
         style={sidebarCollapsed ? undefined : { width: railWidth }}
       >
@@ -490,6 +485,7 @@ export function App() {
               <Icon name="grid" size={15} />
               <span>{t("nav.kanban")}</span>
             </button>
+            {rail.searchButton}
             <div className="rail-head">
               <span className="rail-head-title">{t(inboxMode ? "sidebar.inbox" : "sidebar.workspaces")}</span>
               <span className="rail-head-actions">
@@ -511,7 +507,7 @@ export function App() {
             <nav className="rail-scroll" aria-label={t(inboxMode ? "sidebar.inbox" : "sidebar.workspaces")}>
               {!inboxMode && rail.trees}
               {(rail.showLocal || inboxMode) && <div onClickCapture={rail.home}>
-              {!inboxMode && rail.scope==="all" && <strong className="host-local">本机</strong>}
+
               <WorkspaceTaskList
                 activeTaskId={route.view === "task" ? route.id : undefined}
                 mode={inboxMode ? "inbox" : "workspace"}
@@ -568,7 +564,7 @@ export function App() {
       {/* The divider between the two panes. It is only meaningful while the rail
           is expanded: the collapsed rail is a fixed icon column, so its width is
           not the user's to trade and the handle goes away with the tree. */}
-      {!remoteBridge && !sidebarCollapsed && (
+      {!sidebarCollapsed && (
         <div
           className={`rail-resizer ${resizing ? "active" : ""}`}
           role="separator"
@@ -596,6 +592,8 @@ export function App() {
             the next at the top, and one task's in-flight action kept another
             task's buttons disabled. Remounting per id is the cheap fix; drafts
             are kept in localStorage, so nothing the user typed is lost. */}
+        {link && link.state!=="online" && route.view!=="settings" ?
+          <div className="new-task" role="status"><h2>{link.label}</h2><p>{link.state==="connecting"?"正在连接…":"设备未连接，仅可查看目录。草稿已保留。"}</p></div> : <>
         {route.view === "new-task" && <NewTaskView key={targetWorkspace} targetWorkspace={targetWorkspace} />}
         {route.view === "tasks" && <TasksView />}
         {route.view === "trash" && <TrashView />}
@@ -616,6 +614,7 @@ export function App() {
             onClose={settingsReturn.close}
           />
         )}
+        </>}
         </Suspense>
       </main>
       {rail.picker}

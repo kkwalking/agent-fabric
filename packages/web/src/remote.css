@@ -153,3 +153,12 @@
 .devices form.device-row [name=avatar] { flex:0 1 110px }
 
 .activity-list { max-height:65vh; overflow:auto; min-width:min(440px,70vw) }
+.host-item { display:flex; align-items:center; min-width:0 }
+.host-item > button:first-child { min-width:0; flex:1 }
+.host-item > button:last-child { padding:4px; color:var(--ink-muted); opacity:0 }
+.host-item:hover > button:last-child,.host-item:focus-within > button:last-child {opacity:1}
+.host-tabs select,.host-tree .device-tag { min-width:0; max-width:33%; overflow:hidden; white-space:nowrap; text-overflow:ellipsis; font-size:11px; color:var(--ink-muted); background:none;border:0 }
+.find-devices {max-height:55vh;overflow:auto}
+.find-devices .device-row {position:sticky;top:0;background:var(--surface);margin:0;padding-bottom:8px}
+.find-devices .device-task {border:none;gap:8px}
+.find-devices .device-task[aria-current=true] {background:var(--accent-soft)}

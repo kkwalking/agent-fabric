@@ -1,11 +1,11 @@
-/** Each host owns an isolated child view. The local window retains the rail and native IPC. */
-const { app, WebContentsView, dialog, safeStorage, session, ipcMain, Notification } = require("electron");
+/** Maintain per-host catalog subscriptions independently of the selected document. */
+const { app, dialog, safeStorage, Notification } = require("electron");
 const { createHash, randomBytes } = require("node:crypto");
 const { existsSync, readFileSync, renameSync, rmSync, writeFileSync } = require("node:fs");
 const { join } = require("node:path");
 
 function remoteWindows({ load, localWindow, refreshMenu, notify }) {
-  const windows = new Map(), states = new Map(), checking = new Map(), opening = new Map();
+  const states = new Map(), checking = new Map();
   let group = [];
   let offline = []; // Labels and ids only. Never pass these to the transport.
   let busy = false, closed = false;
@@ -93,18 +93,12 @@ function remoteWindows({ load, localWindow, refreshMenu, notify }) {
         publish();
       });
       publish();
-    }).catch(error => {
+    },catalogFor(p)).catch(error => {
       if (!control.signal.aborted) {
         states.set(p,{...states.get(p),catalogError:error.message});
         publish();
       }
     }).finally(()=>{ if (watchers.get(p) === control) watchers.delete(p); });
-  }
-  let selected, generation = 0;
-  function hide() {
-    generation++;
-    if (selected) windows.get(selected)?.win.setVisible(false);
-    selected = undefined;
   }
   function dispose(p, erase = true) {
     if (erase) {
@@ -115,12 +109,9 @@ function remoteWindows({ load, localWindow, refreshMenu, notify }) {
     watchers.get(p)?.abort();
     watchers.delete(p);
     catalogs.delete(p);
-    if (selected === p) { hide(); send("fabric:panel",null); }
-    windows.get(p)?.win.webContents.close();
   }
   function home() {
-    hide();
-    send("fabric:panel",null);
+    send("fabric:navigate",{id:"local",action:"new"});
     const win = localWindow();
     win?.show();
     if (win?.isMinimized()) win.restore();
@@ -171,114 +162,22 @@ function remoteWindows({ load, localWindow, refreshMenu, notify }) {
   }
   const poll = () => {
     for (const p of saved()) {
-      if (group.includes(p) || !["device-denied","host-identity-mismatch"].includes(states.get(p)?.state)) void probe(p);
+      if (!["device-denied","host-identity-mismatch"].includes(states.get(p)?.state)) void probe(p);
     }
   };
-  ipcMain.handle("fabric:remote", async (event, action, args) => {
-    for (const [p, {win, origin}] of windows) {
-      if (win.webContents !== event.sender || event.senderFrame !== event.sender.mainFrame ||
-          new URL(event.senderFrame.url).origin !== origin) continue;
-      if (!saved().includes(p)) throw new Error("device-forgotten");
-      if (action === "receipt") return serial(privateFile(p,"pending"),()=>receipt(p,args));
-      if(action==="choose-host" && selected===p) {
-        send("fabric:choose-host",null);
-        return;
-      }
-      if (action === "home") { if (selected === p) home(); return; }
-      if (action === "retry") await probe(p);
-      const {label, state, lastSync, latency} = status(p);
-      return {label, state, lastSync, latency, clientId:receiptId(p),deviceId:p.deviceId};
-    }
-    throw new Error("invalid-window");
-  });
-  async function open(profile, task, action = "new", workspaceId) {
-    if (!saved().includes(profile)) throw new Error("device-forgotten");
-    hide();
-    const ticket = generation;
-    if (!windows.has(profile) && !opening.has(profile)) {
-      opening.set(profile, create(profile).finally(() => opening.delete(profile)));
-    }
-    await opening.get(profile);
-    const view = windows.get(profile)?.win;
-    if (!view || ticket !== generation || closed || !saved().includes(profile)) return;
-    selected = profile;
-    const win = localWindow();
-    win.show();
-    win.focus();
-    send("fabric:panel",{id:id(profile),task});
-    view.webContents.send("fabric:navigate",{ task, action, workspaceId });
+  function open(profile,task,action="new",workspaceId) {
+    if(!saved().includes(profile))throw Error("device-forgotten");
+    send("fabric:navigate",{id:id(profile),task,action,workspaceId});
+    localWindow()?.show();
   }
-  async function create(profile) {
-    const link = await load().openDesktopProxy(profile);
-    if (closed || !saved().includes(profile)) { link.close(); return; }
-    const isolated = session.fromPartition("fabric-remote-" + randomBytes(16).toString("hex"), { cache: false });
-
-    const isWorkbench = (value) => {
-      const url = new URL(value);
-      return url.origin === link.origin || url.origin === link.origin.replace(/^http:/, "ws:");
-    };
-    let remote;
-    try {
-      isolated.setPermissionRequestHandler((_contents, _permission, reply) => reply(false));
-      isolated.setPermissionCheckHandler(() => false);
-      isolated.on("will-download", (event) => event.preventDefault());
-      remote = new WebContentsView({
-        webPreferences: { preload: join(__dirname, "remote-preload.js"), session: isolated, sandbox: true, contextIsolation: true, nodeIntegration: false, webviewTag: false },
-      });
-      remote.setVisible(false);
-      localWindow().contentView.addChildView(remote);
-      windows.set(profile, { win: remote, origin: link.origin });
-      void probe(profile);
-      // Protect the local forwarded port against other local pages and apps.
-      // The bridge secret belongs to Electron, never to the renderer or remote host.
-      isolated.webRequest.onBeforeRequest((details, reply) => {
-        if (details.url.startsWith("data:") || details.url.startsWith("blob:")) return reply({});
-        reply({ cancel: !isWorkbench(details.url) });
-      });
-      isolated.webRequest.onBeforeSendHeaders((details, reply) => {
-        if (!isWorkbench(details.url)) { reply({ cancel: true }); return; }
-        reply({ requestHeaders: { ...details.requestHeaders, [link.header]: link.windowKey } });
-      });
-      remote.webContents.on("will-navigate", (event, url) => { if (!isWorkbench(url)) event.preventDefault(); });
-      remote.webContents.on("will-redirect", (event, url) => { if (!isWorkbench(url)) event.preventDefault(); });
-      remote.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
-      remote.webContents.once("destroyed", () => {
-        if (selected === profile) { hide(); send("fabric:panel",null); }
-        const owner = localWindow();
-        if (owner && !owner.isDestroyed()) owner.contentView.removeChildView(remote);
-        windows.delete(profile);
-        link.close();
-        isolated.webRequest.onBeforeRequest(null);
-        isolated.webRequest.onBeforeSendHeaders(null);
-        void isolated.clearStorageData().catch(() => {});
-      });
-      await remote.webContents.loadURL(link.origin);
-    } catch (error) {
-      remote?.webContents.close();
-      link.close();
-      throw error;
-    }
-  }
-
   async function command(action, args = {}) {
 
     if (action === "list") return saved().map(status);
     const p = saved().find(profile => id(profile) === args.id);
     if ((action==="capabilities" || action==="activity") && p) return load().deviceRequest(p,action,args.decision);
     if (action === "catalogs") return catalogRows();
-    if (action === "hide-panel") { hide(); return; }
-    if (action === "panel-bounds" && (!p || selected !== p)) return;
-    if (action === "panel-bounds") {
-      const view = windows.get(p)?.win;
-      if (!view) return;
-      const [width,height] = localWindow().getContentSize();
-      const zoom = localWindow().webContents.getZoomFactor();
-      const x = Math.max(42,Math.round(args.left*zoom));
-      if (!Number.isFinite(x) || x >= width) return;
-      view.setBounds({x,y:0,width:width-x,height});
-      view.setVisible(!args.suspended);
-      return;
-    }
+    if(action==="link-status" && p)return {...status(p),clientId:receiptId(p)};
+    if(action==="receipt" && p)return serial(privateFile(p,"pending"),()=>receipt(p,args));
     if (action === "open" && p) return open(p, args.task,args.action,args.workspaceId);
     if (action === "retry" && p) return probe(p);
     throw new Error("unknown-device");
@@ -289,6 +188,7 @@ function remoteWindows({ load, localWindow, refreshMenu, notify }) {
     command,
     accountProfiles(rows, erase=true, cached=[]) {
       if (closed) return;
+      if(!rows.length && !group.length && JSON.stringify(cached)===JSON.stringify(offline))return;
       let renamed=false;
       const next = rows.map(row=>{
         const existing=group.find(p=>p.deviceId===row.deviceId && p.deviceKey===row.deviceKey && p.route===row.route && p.fingerprint===row.fingerprint);
