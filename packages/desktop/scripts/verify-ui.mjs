@@ -16,13 +16,13 @@
  *   - no dashboard chunk is shipped, and `/` lands on the task list.
  *
  * It launches the app with `--remote-debugging-port` and a scratch data
- * directory, so it never touches the user's `~/.fabric`. Chromium refuses a
+ * directory in ephemeral mode, not through the installed user daemon. Chromium refuses a
  * non-default data directory for the *profile* unless told otherwise, so the
  * app is given `--user-data-dir` too; both flags are Chromium's own, not app
  * options.
  *
  * Usage:
- *   node packages/desktop/scripts/verify-ui.mjs [appPath] [--keep-open]
+ *   node packages/desktop/scripts/verify-ui.mjs [appPath] [--empty] [--keep-open]
  *
  * The app defaults to /Applications/AgentFabric.app.
  */
@@ -1666,9 +1666,8 @@ try {
     check(firstUse.nativeBridge === true, "the packaged window exposes the native directory bridge");
     check(firstUse.nativeBrowse === false, "the workspace form has no separate browse button");
 
-    // Adding the workspace must clear the gate, and the runtime pill must offer
-    // the local harnesses: a workspace is a directory, and any local runtime
-    // may work on it.
+    // Adding the workspace unlocks the composer. Its picker uses the
+    // execution host’s available Harness and model combinations.
     const firstWorkspace = join(dataDir, "first-workspace");
     mkdirSync(firstWorkspace, { recursive: true });
     const createdViaRail = await evaluate(
@@ -2855,12 +2854,8 @@ try {
     );
   }
 
-  // 9b-1j2. The task thread's header is one row. Workspace, runtime and model
-  //         used to sit on a second row of chips under the title, and the two
-  //         detail pages (switch runtime, lifecycle) had links beside them: a
-  //         whole line of the conversation's vertical space spent on facts read
-  //         once. They are behind a "···" button now, and the menu has to hold
-  //         everything the row did, or the facts move to a place nobody finds.
+  // 9b-1j2. Keep the thread header on one row. The details menu exposes
+  //         Workspace, Harness and model alongside the related actions.
   // FIXTURE-DATA ONLY (9b-1j2 - needs a seeded task, so the page is not an empty one)
   if (!emptyMode) {
     const threadHeader = await evaluate(
@@ -2938,7 +2933,7 @@ try {
     check(
       threadHeader.open.present &&
         threadHeader.open.rows.length === 3 &&
-        // Workspace, runtime and model: the three chips the old row carried.
+        // Workspace, Harness and model are the three expected detail rows.
         threadHeader.open.rows.every((row) => row.length > 0) &&
         threadHeader.open.items.length >= 2 &&
         threadHeader.open.expanded === "true",

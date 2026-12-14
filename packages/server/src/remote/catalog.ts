@@ -17,7 +17,8 @@ function catalog(input: HostCatalog): HostCatalog {
 }
 
 // The loopback secret and host cookie stay in the main process. Only the
-// fixed, read-only catalog above ever crosses into the privileged renderer.
+// read-only catalog above is published by this background subscription.
+// An opened conversation retrieves its details separately.
 export async function watchDesktopCatalog(profile:DesktopProfile, signal:AbortSignal, publish:(rows:HostCatalog)=>void, initial?:HostCatalog) {
   const proxy = await openDesktopProxy(profile);
   const headers:Record<string,string> = {[proxy.header]:proxy.windowKey};

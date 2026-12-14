@@ -47,7 +47,8 @@ test("paired desktop workbench creates a session on the host, sends live input a
     process.env.PI_CODING_AGENT_DIR = join(dir, "mini-pi");
     relay.server.listen(relayPort, "127.0.0.1");
     await once(relay.server, "listening");
-    // Exercise the same offline pairing command used on the mini.
+    // Bootstrap this transport fixture via the legacy invite helper; current
+    // desktop enrollment uses account-based approval.
     const output = execFileSync(process.execPath, ["--import", "tsx", "src/remote/device-invite.ts", origin, "Test mini"], {
       cwd: import.meta.dirname + "/..",
       env: { ...process.env, AGENTFABRIC_DATA_DIR: hostDir, FABRIC_RELAY_HOST_KEY: relayKey },

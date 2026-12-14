@@ -5,16 +5,17 @@
  * Finder, and doing it by hand is where the two avoidable failures live:
  *
  * 1. Replacing a *running* app leaves the old process serving the old code and
- *    the new bundle half-referenced. So the running copy is quit first, and the
- *    quit is the graceful one: the app's `before-quit` shuts its server down.
+ *    the new bundle half-referenced. Stage and verify first, then refuse an
+ *    active host, close the client and explicitly stop the idle daemon.
+ *    Quitting a normal desktop client alone does not stop the daemon.
  * 2. An `identity: null` build (see electron-builder.yml.js) carries Electron's
  *    own ad-hoc signature on the binary but no `Contents/_CodeSignature`, which
  *    does not verify and can make the app refuse to start. Re-signing ad-hoc
  *    only for unsigned local builds preserves certificate-signed releases.
  *
- * Stage and verify before closing the previous installation.
+ * Smoke and UI checks run after replacement; a later check does not roll it back.
  *   --dmg         install from the built dmg instead of release/mac-<arch>/.app
- *   --no-launch   copy and verify without starting the app afterwards
+ *   --no-launch   skip both the smoke launch and the UI checks
  *   --no-ui       skip the window-level check (smoke launch only)
  */
 import { execFileSync, spawnSync } from "node:child_process";

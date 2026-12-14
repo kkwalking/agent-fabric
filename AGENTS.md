@@ -45,11 +45,11 @@
 
 1. **CDP 先验（自动、可回归）** —— 断言结构、文案、路由、禁用态：
    ```bash
-   npm run desktop:dmg && npm run desktop:install   # install 内部会跑 verify-ui（61 项）
-   npm run desktop:verify                            # 只跑 UI 断言
-   npm run desktop:verify:empty                      # 空装首屏（44 项）
+   npm run desktop:app && npm run desktop:install    # 默认在替换后跑有数据与空数据两轮
+   npm run desktop:verify                            # 检查已安装 App 的 UI
+   npm run desktop:verify:empty                      # 检查空数据首屏
    ```
-   `packages/desktop/scripts/verify-ui.mjs` 用 `--remote-debugging-port=9333` + 临时 `AGENTFABRIC_DATA_DIR` 启动 `/Applications/AgentFabric.app`，通过 CDP `Runtime.evaluate` 在渲染进程里点 DOM、读文本。它不截图、不看像素。
+   `packages/desktop/scripts/verify-ui.mjs` 用 `--remote-debugging-port=9333`、临时数据目录和 Chromium profile 启动独立测试实例，通过 CDP `Runtime.evaluate` 点 DOM、读文本。默认检查 `/Applications/AgentFabric.app`；要在安装前验收，对同一个候选包分别运行 `node packages/desktop/scripts/verify-ui.mjs /path/to/AgentFabric.app` 和该命令加 `--empty`。它不截图，也不验证常驻后台；后者可另跑 `npm run desktop:verify:daemon`。
 
 2. **LCU 真机验证（人工观感 + 真实窗口）** —— 用 LCU 的 computer use 打开 `/Applications/AgentFabric.app`，在真实窗口里把本次改动的入口点一遍，看渲染、布局、焦点、原生菜单/弹窗。
 

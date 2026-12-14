@@ -1,4 +1,6 @@
-# Build only the standalone relay; don't install the desktop or harnesses.
+# Build the account-aware relay entry point without desktop or Harnesses.
+# At runtime it needs FABRIC_ACCOUNT_FILE pointing at a provisioned database;
+# deploy/compose/control.yaml is the documented deployment path.
 FROM node:24-alpine AS build
 WORKDIR /src
 RUN npm install --no-audit --no-fund --no-save esbuild@0.28.2 ws@8.22.0

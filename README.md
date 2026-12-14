@@ -62,6 +62,6 @@ npm start
 
 - [用执行主机上的 Harness，及旧版升级说明](docs/host-harnesses.md)。
 - [桌面远程工作台与设备管理](docs/desktop-remote.md)。支持 Tailscale 直连和自建 Relay。
-- [部署账号服务与手机访问](docs/remote-access.md)。默认关闭，只连接你信任的自建中继。
+- [部署账号服务与手机访问](docs/remote-access.md)。本地使用不需要账号服务；远程使用需显式共享主机。
 - [MCP：派单、续发、生成和查看交接](docs/mcp-delegation.md)。实验功能，默认关闭，仅供受信任的本机客户端使用。
 - [开发与排障：运行、CLI、API 与验证](docs/technical-reference.md)。

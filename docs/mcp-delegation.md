@@ -2,7 +2,7 @@
 
 [返回 Agent Fabric 首页](../README.md)
 
-Agent Fabric 的 MCP 服务让同一台机器上的客户端调用执行主机上的 Codex、Claude Code 或 Pi。你可以让一个 Agent 把活交给另一个 Harness，不必用同一个模型，也不必把原生会话迁走。
+Agent Fabric 的 MCP 服务让受信任的本机客户端调用执行主机上的 Codex、Claude Code 或 Pi。桌面设备审批和 Relay 不会开放 MCP；跨机仅有下文单独配置的同网段 Handoff 导出入口。你可以让一个 Agent 把活交给另一个 Harness，不必用同一个模型，也不必把原生会话迁走。
 
 | 想做什么 | 入口 | 会发生什么 |
 | --- | --- | --- |
@@ -16,7 +16,7 @@ MCP 默认关闭。可以在设置中启用本机 Handoff 入口，或为派单�
 
 在 Agent Fabric 打开「设置 → MCP」，开启「允许本机 MCP 生成和查看 Handoff」。开关自动保存并立即生效。开关默认关闭，写入数据目录的 `config.json` 中的 `mcp.localHandoff`，重启后保留。
 
-把设置页显示的地址填入同机外部 Agent 的 MCP 客户端，传输选 **Streamable HTTP**。标准服务端口下的地址是 `http://127.0.0.1:7377/mcp/handoff`，桌面版使用当前实例的端口。无需 Token 或 `mcp-delegation.json`。
+在执行主机上打开本机工作台，将设置页显示的地址填入**同一台机器**上的 MCP 客户端，传输选 **Streamable HTTP**。独立服务默认 `http://127.0.0.1:7377/mcp/handoff`；桌面后台使用当前实例的端口，会优先复用上次端口，但不保证固定。Air 上的 `127.0.0.1` 不是 mini 的地址。这个入口无需 Token 或 `mcp-delegation.json`。
 
 启用后，同机进程可读取该 Fabric 实例的已保存 Handoff，或导出与本机工作区匹配的原生会话。入口只接受同机回环连接，拒绝局域网、浏览器 Origin 和带转发头的请求。派单或续发使用下文有授权的 `/mcp`。
 
@@ -59,18 +59,18 @@ fabric_rpc tools/call '{"name":"get_handoff","arguments":{"handoffId":"hoff_exam
 
 同网段客户端使用 Streamable HTTP 连接 `http://192.168.1.20:7378/mcp/handoff`，提供与 `/mcp` 相同的 `Authorization: Bearer <原始 Token>`。可复用上文 `fabric_rpc` 示例，替换地址并给 curl 添加认证头。调用 `tools/list` 后调用 `generate_handoff`，参数与本机示例一致，结果从 `result.structuredContent.handoffText` 读取。
 
-局域网端口只提供生成和返回 Markdown。工作台、派单、续发和已保存的 Handoff 仍在各自现有入口。局域网默认关闭，移除 `handoffLan` 并重启即可关闭。HTTP 不加密，仅用于受信任的局域网。
+局域网端口只提供生成和返回 Markdown。工作台、派单、续发和已保存的 Handoff 仍在各自现有入口。局域网默认关闭，移除 `handoffLan` 并重启即可关闭。HTTP 不加密，仅用于受信任的局域网；Tailscale 分配的 100.x 地址不属于此入口可绑定的私有网段。如果指定的网卡地址消失或端口被占用，Fabric 会启动失败，需修正或移除 `handoffLan` 后重启。
 
-## 6. 外部 Agent 单次派单入口
+## 外部 Agent 单次派单入口
 
-`/mcp/agent` 是给外部 Agent 的独立入口，和上面的 `/mcp` 共用同一份 `mcp-delegation.json`、Token 与工作区授权。它只开放三个工具：`list_workspaces`、`submit_task`、`get_task`。
+`/mcp/agent` 是给外部 Agent 的独立入口，和上面的 `/mcp` 共用同一份 `mcp-delegation.json`、Token 与工作区授权，不是权限更小的独立凭证。它只开放三个工具：`list_workspaces`、`submit_task`、`get_task`。
 
 | 能力 | `/mcp/agent` |
 | --- | --- |
-| 发现授权工作区和 Runtime | `list_workspaces` |
+| 发现授权工作区和 Harness | `list_workspaces` |
 | 提交一次 `goal` | `submit_task`，每个 Task 只接受一次 goal |
 | 轮询状态并取结果 | `get_task`，用返回的 `runId` |
-| Runtime | 仅 Codex、Claude Code、Pi |
+| Harness | 仅 Codex、Claude Code、Pi |
 | 多轮协作、`continue`、`resume` | 不提供 |
 | 模型或审批模式等执行选项 | 不提供；传入 `harnessModel` 会被拒绝 |
 | 事件流、中间进度、`list_tasks` | 不提供，只能轮询 |
@@ -88,7 +88,7 @@ AGENT_MCP_URL='http://127.0.0.1:7377/mcp/agent'
 ## 1. 在执行主机开启 MCP
 
 1. 确认所需的 Harness CLI 在执行主机上装好并登录。启动 Fabric，准备一个本地工作区。需要 ID 时，在仓库根目录执行 `npm run cli -- workspaces list`；用 `npm run cli -- harnesses` 查看执行主机上的 Harness，或用 `npm run cli -- harnesses pi` 查看 Pi 的模型 ID。CLI 默认连接 `http://localhost:7377`。
-2. 确认 MCP 客户端与 Fabric 服务在**同一台机器**。以下以独立服务的默认地址 `http://127.0.0.1:7377` 为例。源码首次使用先执行 `npm install`、`npm run build`，再用 `npm start`；桌面 App 的端口是随机的，不能假定也是 7377。两个 Fabric 实例不要同时写同一个数据目录。
+2. 确认 MCP 客户端与 Fabric 服务在**同一台机器**。以下以独立服务的默认地址 `http://127.0.0.1:7377` 为例。源码首次使用先执行 `npm install`、`npm run build`，再用 `npm start`；桌面后台的端口以执行主机当前实例为准，不能假定也是 7377。两个 Fabric 实例不要同时写同一个数据目录。
 3. 在当前终端生成专用凭证。客户端使用原始值；只把打印出来的 SHA-256 写进配置。终端关闭前把原始值保存到自己的密码管理器；遗失时重新生成。不要使用 Fabric 管理员 Token，也不要把真实凭证提交到 Git。
 
    ```sh
@@ -107,7 +107,7 @@ AGENT_MCP_URL='http://127.0.0.1:7377/mcp/agent'
    }
    ```
 
-5. 重启 Fabric。连接地址为执行主机的 `/mcp`，传输选 **Streamable HTTP**，认证头为 `Authorization: Bearer <原始凭证>`。更新授权、轮换 Token 或移除配置后，都要重启才生效。重启前先让正在运行的任务结束。
+5. 重启执行主机上的 Fabric 服务；桌面版用「设置 → 后台服务」重启，仅退出窗口不会重新加载配置。连接地址为执行主机的 `/mcp`，传输选 **Streamable HTTP**，认证头为 `Authorization: Bearer <原始凭证>`。更新授权、轮换 Token 或移除配置后，都要重启才生效。重启前先让正在运行的任务结束。
 
 ## 2. 连接客户端并检查工具
 
@@ -240,7 +240,7 @@ af_mcp tools/call '{"name":"generate_handoff","arguments":{
 
 ### 发布自定义 Skills
 
-内置的 `delegate-to-fabric` 始终随 MCP 入口发布。自定义 Skills 默认关闭；在同一个 `mcp-delegation.json` 加入 `"skillsDir": "/absolute/path/to/published-skills"`，把要发布的文件放在该专用目录，再重启 Fabric：
+内置的 `delegate-to-fabric` 在启用的 `/mcp` 和 `/mcp/agent` 提供。自定义 Skills 仅由 `/mcp` 发布，默认关闭；在同一个 `mcp-delegation.json` 加入 `"skillsDir": "/absolute/path/to/published-skills"`，把要发布的文件放在该专用目录，再重启 Fabric：
 
 ```text
 published-skills/

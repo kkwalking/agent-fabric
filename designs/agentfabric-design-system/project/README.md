@@ -1,17 +1,17 @@
 # AgentFabric
 
-> **Run any agent, on any model, in any environment.**
+> **在一个工作台里，用不同的 Coding Agent 完成同一个项目。**
 
-AgentFabric is an open-source agent runtime orchestration platform. It does not define how an agent should think; it supplies the shared infrastructure for providers, models, agent runtimes, workspaces, tasks, runs, native sessions, artifacts and observability.
+Agent Fabric organizes workspaces, tasks and sessions across machines you trust. The selected host runs its own Harness with an available model; the desktop workbench can operate that host without moving its project files or native sessions.
 
 This system is built from the product it names: the palette and type come from `packages/web/src/style.css`, and the mark is the repository's real `assets/AgentFabric-logo.svg`. The product UI is light-first; the dark theme is derived from the logo tile for covers, keynotes and embedded dark surfaces. Nothing here approximates or redraws the mark.
 
 ## Content fundamentals
 
-- **Speak in capabilities, not adjectives.** Name the object and the action: “one workspace, five local runtimes”, not “revolutionary agent experience”.
-- **Keep the product name as one word.** AgentFabric, never “Agent Fabric” or “AF” in body copy. The short form is reserved for the compact mark.
-- **Use the vocabulary of the system.** Provider, Model, Runtime, Workspace, Task, Run, Harness, Native Session. A workspace is a directory; a run is one execution; a runtime is a place to run, not a property of the workspace.
-- **Say what is absent.** The absence of a project layer, clone, branch and publish policy is a product decision. State it directly.
+- **Speak in capabilities, not adjectives.** Name the object and the action: “one workbench, separate execution hosts”, not “revolutionary agent experience”.
+- **Use Agent Fabric in product copy.** Keep AgentFabric where the app, wordmark or bundle uses the compact name.
+- **Use the vocabulary of the system.** Host, Workspace, Task, Run, Harness, Model, Native Session. A workspace is a directory on its execution host; a run is one execution. Runtime is no longer a user-configured task target.
+- **Name the boundary.** A workspace can be a plain directory; eligible Git board cards can use a worktree. Remote work stays on the selected host and is not a cross-device file mirror.
 - **Chinese product copy is concise and technical.** Prefer short declarative sentences. Keep product nouns in English where the UI does. Avoid hype, magic and anthropomorphism.
 - **Numbers need a source.** “5 local harness adapters”, “4-column Kanban”, “local-only loopback API” are facts from the repository. Do not invent percentages or benchmarks.
 - **One call to action per page.** The primary action is dark ink; the warm accent marks the one thing to notice.
@@ -48,7 +48,7 @@ The product uses compact line icons with a consistent 1.5px stroke, round caps a
 | --- | --- |
 | Interface palette, type stack, radii and shadows | `packages/web/src/style.css` |
 | Product mark and woven strand geometry | `assets/AgentFabric-logo.svg`, `packages/web/src/brand.tsx` |
-| Product vocabulary and capability inventory | `README.md` |
+| Product vocabulary and capability inventory | [Repository README](../../../README.md) |
 | Deck use | `designs/agentfabric-product-deck/` |
 
 

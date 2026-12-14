@@ -11,6 +11,12 @@ Agent Fabric 把 **工作区、任务和执行记录**放在同一个工作台�
 - **同 Harness 用原生续跑，不同 Harness 用 Handoff。** 在任务输入框选择组合，下一条消息才切换。首次换到目标 Harness 会把上下文交给其新会话；切回兼容的原生会话时只交接中间的进展。每个 Harness 仍有自己的原生会话，不迁移引擎状态。Handoff 不等于 Harness 内部的上下文压缩；Fabric 用于写交接 checkpoint 的模型配置与任务模型分开。详见[主机 Harness 指南](host-harnesses.md#在同一对话里换-harness-和模型)。
 - **执行主机不随界面移动。** [桌面远程工作台](desktop-remote.md) 使用远端主机的工作区、会话和凭据；[手机浏览器](remote-access.md) 只开放授权的任务操作；[MCP 派单](mcp-delegation.md) 是受信的本机客户端发起新任务的入口。
 
+## 多设备的数据边界
+
+- **账号服务**负责身份、审批、设备目录与中继，按[账号服务部署指南](remote-access.md)配置。LAN、Tailscale 和 Relay 使用同一设备授权。账号数据库不存项目文件、会话正文或模型凭据。
+- **桌面路由**按主机 ID 转发请求。渲染器加载本地构建的工作台，[设备路由器](../packages/server/src/remote/device-router.ts)转发目标主机的 API、事件和看板连接，不把远端 HTML 当作本机工作台加载。离线时不会改投本机。
+- **同步目录，不复制会话库。** [目录订阅](../packages/server/src/remote/catalog.ts)接收变更提示后，按主机维度从 epoch 和 revision 拉取快照或分页增量；会话正文按需从归属主机读，运行输出使用独立游标。断线缓存仅用来浏览索引，不作为连接授权。
+
 ## 从源码运行和打包
 
 使用 Node.js 24。安装需要的 Harness CLI，并在目标执行主机上确认 CLI 可运行；检测失败时见[主机 Harness 指南](host-harnesses.md)。
@@ -33,7 +39,9 @@ npm run desktop:install
 npm run desktop:dmg   # 需要分发镜像时使用
 ```
 
-先确认构建完成，再安装；安装器会退出正在运行的 App，先等主机上的任务结束。默认安装源是 `packages/desktop/release/mac-<arch>/AgentFabric.app`；如需从已生成的镜像安装，用 `npm run desktop:install -- --dmg`。打包版内置 Web 产物，更新源码不等于更新 Applications 里的 App。启动失败看数据目录下的 `desktop-startup.log`。桌面服务使用随机 loopback 端口；CLI 或 MCP 若需要稳定地址，应明确启动单独的服务并避免共享正在使用的数据目录。
+默认安装源是 `packages/desktop/release/mac-<arch>/AgentFabric.app`；如需从已生成的镜像安装，用 `npm run desktop:install -- --dmg`。安装器先暂存并验证签名，再检查活动任务、停止旧客户端及后台服务，最后替换应用。检测到活动任务会中止，请等任务结束。默认的启动检查和两轮 UI 检查均在替换后运行，检查失败不自动回退。`--no-ui` 保留启动检查；`--no-launch` 同时跳过启动和 UI 检查。
+
+打包版内置 Web 产物，更新源码不会更新已安装的 App。启动失败看数据目录的 `desktop-startup.log`；后台服务看 `~/Library/Logs/AgentFabric/daemon.log`。正常的桌面后台优先复用数据目录下 `runtime/port` 记录的回环端口；端口不可用时换用空闲端口。CLI 或 MCP 必须连接当前执行实例；需要固定端口时，使用独立服务并避免两个实例同时写同一数据目录。
 
 ## CLI 和 HTTP API
 
@@ -78,4 +86,4 @@ npm run desktop:verify
 npm run desktop:verify:empty
 ```
 
-桌面验证需要先在 macOS 构建并安装 App，再按[仓库约定](../AGENTS.md#桌面端-ui-调试先-cdp-脚本再用-lcu-真机)验证真实窗口。交互链路脚本见 [Workspace → Board → Task](../scripts/e2e-workspace-board-task.mjs)；会话切换脚本见 [Harness switch](../scripts/e2e-harness-switch.mjs)，使用模拟 CLI、构建后的 Web 页面和 Chromium。
+桌面 CDP 默认检查安装包，也可在安装前将候选 `.app` 的路径直接传给 `node packages/desktop/scripts/verify-ui.mjs`，再以 `--empty` 检查空数据。两轮均使用临时数据与浏览器 profile，不验证常驻服务。安装后可用 `npm run desktop:verify:daemon` 单独验证后台生命周期；真实窗口仍按[仓库约定](../AGENTS.md#桌面端-ui-调试先-cdp-脚本再用-lcu-真机)验证。交互链路脚本见 [Workspace → Board → Task](../scripts/e2e-workspace-board-task.mjs)；会话切换脚本见 [Harness switch](../scripts/e2e-harness-switch.mjs)，使用模拟 CLI、构建后的 Web 页面和 Chromium。
