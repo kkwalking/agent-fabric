@@ -21,7 +21,7 @@ const ok = (data: unknown): Reply => ({ ok: true, data });
 const missing = () => failure("not-found", "No accessible task or run has that ID.");
 const brief = (run: Run) => ({ id: run.id, taskId: run.taskId, harness: run.harness, status: run.status, createdAt: run.createdAt });
 
-export type MobileMembers = Map<string,{secret:string;role:"read"|"operate"|"approve"}>;
+export type MobileMembers = Map<string,{secret:string}>;
 export async function makeRemoteGateway(dataDir: string, services: Services, account?:{
   draining?:()=>boolean; members:()=>MobileMembers; workspaces:()=>string[]; harnesses:()=>string[];
 }) {
@@ -49,13 +49,13 @@ export async function makeRemoteGateway(dataDir: string, services: Services, acc
       }
       const member = account && [...account.members()].find(([,row])=>equalHash(digest(row.secret),input.deviceKey));
       const grant = account ? member && {id:member[0], access:{
-        kind:"browser", role:member[1].role==="read"?"read":"operate", approvals:member[1].role==="approve",
+        kind:"browser", role:"operate", approvals:true,
         workspaceIds:account.workspaces(),harnesses:account.harnesses(),
       }} : devices.authorize("browser", input.deviceKey);
       if (!grant || grant.access.kind !== "browser") {
         return failure("device-denied", "This device is not paired or its access was revoked.");
       }
-      const stillAuthorized = () => account ? !!member && account.members().get(grant.id)?.role===member[1].role :
+      const stillAuthorized = () => account ? !!member && account.members().get(grant.id)?.secret===member[1].secret :
         !!devices.read(grant.id)?.deviceHash;
       const scope = grant.access;
       if(account?.draining?.() && ["start","continue","control"].includes(input.op as string))
@@ -206,7 +206,7 @@ export async function makeRemoteGateway(dataDir: string, services: Services, acc
   const recent=new Map<string,number>();
   const sealed=async(input:unknown):Promise<Reply>=>{
     if(!account) return dispatch(input);
-    const denied=failure("device-denied","Approval or a valid encrypted request is required.");
+    const denied=failure("device-denied","A valid encrypted request is required.");
     if(!record(input)||typeof input.id!=="string"||typeof input.nonce!=="string"||typeof input.box!=="string") return denied;
     const peer=account.members().get(input.id);
     if(!peer) return denied;
@@ -225,7 +225,7 @@ export async function makeRemoteGateway(dataDir: string, services: Services, acc
       if(!Number.isSafeInteger(payload.at)||Math.abs(now-payload.at)>60000)return denied;
       recent.set(input.nonce,now+120000);
       const result=await dispatch({...payload,deviceKey:peer.secret});
-      if(account.members().get(input.id)?.role!==peer.role)return denied;
+      if(account.members().get(input.id)?.secret!==peer.secret)return denied;
       const iv=randomBytes(12);
       const cipher=createCipheriv("aes-256-gcm",key,iv);
       cipher.setAAD(Buffer.from("reply:"+input.nonce));

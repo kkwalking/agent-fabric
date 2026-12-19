@@ -21,7 +21,7 @@
 
 - Runtime 增删启停已退役。任务用 harness（codex、claude-code、pi、opencode、dsh）和可选 harnessModel（主机报告的精确 ID）。工作区可保存这两个默认值。CLI 用 af harnesses 查看执行主机，af harnesses pi 查模型，af run --harness pi --model 选择模型。
 - 不迁移或删除已有数据库记录。旧任务和输出仍可查阅，但旧 Runtime ID 不再映射为执行权限，也不会触发原生续跑。需要继续的旧任务，请明确选择新 Harness 并发起 Handoff，或新开任务。原生 Harness 中仍可独立找到它自己保存的会话。
-- MCP 授权在 `mcp-delegation.json` 中使用 `harnesses`，客户端传 `harness` 和可选的 `harnessModel`。旧版配对不再使用；跨设备操作按[账号、设备审批与主机共享流程](desktop-remote.md)重新登记。新版手机权限按设备授予，范围是该账号下全部已共享主机，不继承旧版按工作区或 Harness 划定的权限。
+- MCP 授权在 `mcp-delegation.json` 中使用 `harnesses`，客户端传 `harness` 和可选的 `harnessModel`。旧版配对不再使用；跨设备操作按[账号与主机共享流程](desktop-remote.md)重新登记。同一账号的设备（含手机）同等对待，可控制账号下所有开启了「允许同账号设备控制本机」的主机，不继承旧版按设备角色、工作区或 Harness 划定的权限。
 
 ## 会话收件箱
 

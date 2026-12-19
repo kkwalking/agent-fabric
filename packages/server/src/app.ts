@@ -1,7 +1,7 @@
 import { deviceRouter } from "./remote/device-router.js";
 export { deviceRouter };
 export { accountClient } from "./remote/account-client.js";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { provisionalTaskTitle, TaskTitleJobs } from "./taskTitles.js";
 import { moveSessionInInbox, sessionInboxRows } from "./sessionInbox.js";
 import { isHostHarness } from "@agentfabric/core";
@@ -53,7 +53,7 @@ import {
   type WorkspaceLock,
   KanbanService,
 } from "@agentfabric/core";
-import { authorized as delegationAuthorized, handoffExporter, loadDelegation } from "./delegation.js";
+import { authorized as delegationAuthorized, generateDelegationToken, handoffExporter, loadDelegation, object as recordObject, readDelegationFile, sameDelegation, validateDelegationConfig, writeDelegationFile } from "./delegation.js";
 import { loadDelegationSkills, registerDelegationMcp, startHandoffLan } from "./delegation-mcp.js";
 import { loadOrCreateToken, requireToken, TOKEN_COOKIE } from "./auth.js";
 import {
@@ -1791,6 +1791,105 @@ export async function createServer(options: ServerOptions): Promise<ServerHandle
     const pending = current.parsed === undefined || current.revision !== appliedConfig.revision;
     return { path: configFile, config: configForClient(), file: current, pending };
   };
+
+  /* ---------------- MCP delegation configuration ---------------- */
+
+  const mcpDelegationView = async () => {
+    const saved = await readDelegationFile(options.dataDir);
+    return {
+      configured: Boolean(saved),
+      tokenSha256: saved?.tokenSha256,
+      workspaceIds: saved?.workspaceIds ?? [],
+      harnesses: saved?.harnesses ?? [],
+      sessionWorkspaceIds: saved?.sessionWorkspaceIds ?? [],
+      fileUploads: saved?.fileUploads === true,
+      restartRequired: !sameDelegation(saved, delegation),
+    };
+  };
+  app.get("/api/mcp/delegation", ah(async (_req, res) => {
+    try {
+      ok(res, await mcpDelegationView());
+    } catch (error) {
+      fail(res, Object.assign(new Error(error instanceof Error ? error.message : String(error)), { code: "mcp-delegation-invalid" }), 400);
+    }
+  }));
+  app.put("/api/mcp/delegation", ah(async (req, res) => {
+    try {
+      const body = req.body;
+      if (!recordObject(body)) throw new DomainError("config-invalid", "Expected a JSON object");
+      const allowed = new Set(["workspaceIds", "harnesses", "sessionWorkspaceIds", "fileUploads", "rotateToken"]);
+      if (Object.keys(body).some((key) => !allowed.has(key))) {
+        throw new DomainError("config-invalid", "Unknown MCP delegation field");
+      }
+      const stringList = (value: unknown, field: string) => {
+        if (!Array.isArray(value) || value.some((item) => typeof item !== "string")) {
+          throw new DomainError("config-invalid", `${field} must be an array of strings`);
+        }
+        if (new Set(value).size !== value.length) throw new DomainError("config-invalid", `${field} must not contain duplicates`);
+        return value as string[];
+      };
+      const workspaceIds = stringList(body.workspaceIds, "workspaceIds");
+      if (workspaceIds.length === 0) throw new DomainError("config-invalid", "Select at least one workspace");
+      const localIds = new Set(workspaces.list().filter((workspace) => workspace.type === "local").map((workspace) => workspace.id));
+      if (workspaceIds.some((id) => !localIds.has(id))) {
+        throw new DomainError("workspace-not-found", "workspaceIds must name local workspaces on this host");
+      }
+      const harnesses = stringList(body.harnesses, "harnesses");
+      if (harnesses.length === 0 || harnesses.some((harness) => !["codex", "claude-code", "pi"].includes(harness))) {
+        throw new DomainError("config-invalid", "harnesses must be a nonempty subset of codex, claude-code and pi");
+      }
+      const sessionValue = body.sessionWorkspaceIds;
+      if (sessionValue !== undefined && !Array.isArray(sessionValue)) {
+        throw new DomainError("config-invalid", "sessionWorkspaceIds must be an array of strings");
+      }
+      const sessionWorkspaceIds = stringList(sessionValue ?? [], "sessionWorkspaceIds");
+      if (sessionWorkspaceIds.some((id) => !workspaceIds.includes(id))) {
+        throw Object.assign(new Error("sessionWorkspaceIds must be a subset of workspaceIds"), { code: "mcp-session-config-invalid" });
+      }
+      if (body.fileUploads !== undefined && typeof body.fileUploads !== "boolean") {
+        throw Object.assign(new Error("fileUploads must be a boolean"), { code: "mcp-files-config-invalid" });
+      }
+      if (body.rotateToken !== undefined && typeof body.rotateToken !== "boolean") {
+        throw new DomainError("config-invalid", "rotateToken must be a boolean");
+      }
+      const existing = await readDelegationFile(options.dataDir);
+      let generatedToken: string | undefined;
+      let tokenSha256 = existing?.tokenSha256;
+      if (body.rotateToken === true || !tokenSha256) {
+        const generated = generateDelegationToken();
+        generatedToken = generated.token;
+        tokenSha256 = generated.tokenSha256;
+        const adminHash = createHash("sha256").update(token).digest("hex");
+        if (tokenSha256 === adminHash) {
+          throw Object.assign(new Error("Generated MCP Token must differ from the Agent Fabric API token"), { code: "mcp-delegation-invalid" });
+        }
+      }
+      const raw = {
+        tokenSha256,
+        workspaceIds,
+        harnesses,
+        ...(sessionWorkspaceIds.length ? { sessionWorkspaceIds } : {}),
+        ...(body.fileUploads === true ? { fileUploads: true } : {}),
+        ...(existing?.skillsDir !== undefined ? { skillsDir: existing.skillsDir } : {}),
+        ...(existing?.handoffLan !== undefined ? { handoffLan: existing.handoffLan } : {}),
+      };
+      let next: ReturnType<typeof validateDelegationConfig>;
+      try {
+        next = validateDelegationConfig(raw);
+      } catch (error) {
+        const coded = error as { code?: string };
+        throw Object.assign(new Error(error instanceof Error ? error.message : String(error)), {
+          code: typeof coded?.code === "string" ? coded.code : "mcp-delegation-invalid",
+        });
+      }
+      await writeDelegationFile(options.dataDir, next);
+      ok(res, { ...(await mcpDelegationView()), ...(generatedToken ? { token: generatedToken } : {}) });
+    } catch (error) {
+      if (error instanceof DomainError) return failDomain(res, error);
+      const code = (error as { code?: string } | undefined)?.code;
+      fail(res, error, code ? 400 : 500);
+    }
+  }));
 
   app.get("/api/config", (_req, res) => ok(res, configForClient()));
   app.put(

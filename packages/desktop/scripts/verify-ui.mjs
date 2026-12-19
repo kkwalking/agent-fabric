@@ -1565,7 +1565,7 @@ try {
        }
      })()`
   );
-  check(/^(通用|General)$/.test(retiredSettings.title ?? "") && !retiredSettings.hasDocker, "the old Docker settings route falls back to General and has no Docker tab");
+  check(/^(外观|Appearance)$/.test(retiredSettings.title ?? "") && !retiredSettings.hasDocker, "the old Docker settings route falls back to Appearance and has no Docker tab");
   check(retiredSettings.probes === 0, "settings no longer probes Docker");
 
   // 5h. Empty data: the very first screen of a fresh install.
@@ -1797,7 +1797,7 @@ try {
      })()`
   );
   check(settings.panel, `settings panel opens with ${settings.sections.length} sections: ${settings.sections.join(", ")}`);
-  check(settings.sections.some(s => /远程访问|Remote access/i.test(s)), "Local settings include Remote access");
+  check(settings.sections.some(s => /设备与远程访问|Devices & remote access/i.test(s)), "Local settings include Devices & remote access");
   check(settings.embedded.sessions && settings.embedded.usage, "Native sessions and Usage both render inside Settings");
   check(!settings.sections.some((label) => /交接|Handoffs/i.test(label)), "Handoffs has no global navigation entry");
   check(!settings.sections.some((s) => /凭据|credential/i.test(s)), `source credentials are gone from settings (${settings.sections.join(", ")})`);
@@ -1821,7 +1821,7 @@ try {
        return document.querySelector(".settings-page-title")?.textContent?.trim();
      })()`
   );
-  check(/^(通用|General)$/i.test(retiredHarnessPage ?? ""), "the former Harness settings URL opens General");
+  check(/^(外观|Appearance)$/i.test(retiredHarnessPage ?? ""), "the former Harness settings URL opens Appearance");
 
   // 8. Language switch: the shell and the rail both follow it.
   //    The switch lives in Settings → General (a segmented control), not in the
@@ -1829,7 +1829,7 @@ try {
   const language = await evaluate(
     cdp,
     `(async () => {
-       history.pushState({}, "", "/settings/general");
+       history.pushState({}, "", "/settings/appearance");
        window.dispatchEvent(new PopStateEvent("popstate"));
        await new Promise((r) => setTimeout(r, 800));
        const before = { lang: document.documentElement.lang, heading: document.querySelector(".settings-nav-title")?.textContent?.trim() };
@@ -2148,7 +2148,7 @@ try {
   const settingsHeader = await evaluate(
     cdp,
     `(async () => {
-      history.pushState({}, "", "/settings/general");
+      history.pushState({}, "", "/settings/appearance");
       window.dispatchEvent(new PopStateEvent("popstate"));
       await new Promise((resolve) => setTimeout(resolve, 900));
       const header = document.querySelector(".settings-header");
@@ -3375,7 +3375,7 @@ try {
       toggle.click();
       await wait(450);
       const mcpSaved = (await readConfig()).mcp?.localHandoff === !oldValue;
-      const mcpAvailable = Boolean(document.querySelector(".settings-page code")?.textContent.endsWith("/mcp/handoff"));
+      const mcpAvailable = [...document.querySelectorAll(".settings-page code")].some((code) => code.textContent.endsWith("/mcp/handoff"));
       toggle.click();
       await wait(450);
       return { saved, reportsFailure, recovered, mcpSaved, mcpAvailable: mcpAvailable === !oldValue };

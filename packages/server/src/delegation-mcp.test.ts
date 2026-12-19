@@ -815,3 +815,147 @@ test("session scope must be a subset of the MCP workspaces", async () => {
     f.clean();
   }
 });
+
+test("MCP delegation API generates and rotates one shared Token and requires a restart", { timeout: 30_000 }, async () => {
+  const f = await delegationFixture();
+  let server: Awaited<ReturnType<typeof start>> | undefined;
+  try {
+    rmSync(join(f.dataDir, "mcp-delegation.json"));
+    server = await start(f.dataDir);
+    const base = () => server!.base;
+    const api = async (method: "GET" | "PUT", body?: unknown, authorization = `Bearer ${server!.admin}`) => {
+      const response = await fetch(base() + "/api/mcp/delegation", {
+        method,
+        headers: { Authorization: authorization, ...(body !== undefined ? { "Content-Type": "application/json" } : {}) },
+        body: body === undefined ? undefined : JSON.stringify(body),
+      });
+      return { status: response.status, body: await response.json() as Record<string, unknown> };
+    };
+    assert.equal((await api("GET", undefined, "Bearer wrong")).status, 401);
+    assert.equal((await api("PUT", {}, "Bearer wrong")).status, 401);
+    const initial = await api("GET");
+    assert.equal(initial.status, 200);
+    assert.deepEqual(initial.body, {
+      configured: false, workspaceIds: [], harnesses: [], sessionWorkspaceIds: [], fileUploads: false, restartRequired: false,
+    });
+
+    const invalid: Array<[unknown, number, string]> = [
+      [{ workspaceIds: [f.workspace.id], harnesses: ["pi"], extra: true }, 400, "config-invalid"],
+      [{ workspaceIds: [], harnesses: ["pi"] }, 400, "config-invalid"],
+      [{ workspaceIds: ["missing"], harnesses: ["pi"] }, 404, "workspace-not-found"],
+      [{ workspaceIds: [f.workspace.id], harnesses: [] }, 400, "config-invalid"],
+      [{ workspaceIds: [f.workspace.id], harnesses: ["unknown"] }, 400, "config-invalid"],
+      [{ workspaceIds: [f.workspace.id], harnesses: ["pi"], sessionWorkspaceIds: "all" }, 400, "config-invalid"],
+      [{ workspaceIds: [f.workspace.id], harnesses: ["pi"], sessionWorkspaceIds: [f.hidden.id] }, 400, "mcp-session-config-invalid"],
+      [{ workspaceIds: [f.workspace.id], harnesses: ["pi"], fileUploads: "yes" }, 400, "mcp-files-config-invalid"],
+      [{ workspaceIds: [f.workspace.id], harnesses: ["pi"], rotateToken: "yes" }, 400, "config-invalid"],
+    ];
+    for (const [body, status, code] of invalid) {
+      const result = await api("PUT", body);
+      assert.equal(result.status, status, JSON.stringify(body));
+      assert.equal(result.body.code, code, JSON.stringify(result.body));
+    }
+    assert.equal((await api("GET")).body.configured, false);
+
+    const saved = await api("PUT", {
+      workspaceIds: [f.workspace.id], harnesses: ["pi"], sessionWorkspaceIds: [f.workspace.id], fileUploads: true,
+    });
+    assert.equal(saved.status, 200, JSON.stringify(saved.body));
+    const rawToken = saved.body.token;
+    assert.match(String(rawToken), /^[a-f0-9]{64}$/);
+    assert.equal(saved.body.configured, true);
+    assert.equal(saved.body.tokenSha256, sha256(String(rawToken)));
+    assert.equal(saved.body.restartRequired, true);
+    assert.equal(saved.body.fileUploads, true);
+    assert.deepEqual(saved.body.sessionWorkspaceIds, [f.workspace.id]);
+    const file = join(f.dataDir, "mcp-delegation.json");
+    const stored = JSON.parse(readFileSync(file, "utf8"));
+    assert.equal(stored.tokenSha256, sha256(String(rawToken)));
+    assert.ok(!readFileSync(file, "utf8").includes(String(rawToken)));
+    assert(!("token" in stored));
+    const readBack = await api("GET");
+    assert.equal(readBack.body.configured, true);
+    assert.equal(readBack.body.restartRequired, true);
+    assert.ok(!("token" in readBack.body));
+    assert.equal((await rpc(base(), "tools/list", {}, { authorization: `Bearer ${rawToken}` })).status, 404,
+      "the running server does not use the saved config before restart");
+
+    await server.close();
+    server = await start(f.dataDir);
+    assert.equal((await api("GET")).body.restartRequired, false);
+    const full = await rpc(base(), "tools/list", {}, { authorization: `Bearer ${rawToken}` });
+    assert.equal(full.status, 200);
+    const names = full.body.result.tools.map((tool: { name: string }) => tool.name);
+    for (const name of ["list_workspaces", "submit_task", "get_task", "cancel_task", "list_sessions", "continue_session", "generate_handoff"]) {
+      assert.ok(names.includes(name), name);
+    }
+    const agent = await rpc(base(), "tools/list", {}, { authorization: `Bearer ${rawToken}`, path: "/mcp/agent" });
+    assert.deepEqual(agent.body.result.tools.map((tool: { name: string }) => tool.name), ["list_workspaces", "submit_task", "get_task"]);
+
+    const unchanged = await api("PUT", {
+      workspaceIds: [f.workspace.id], harnesses: ["pi"], sessionWorkspaceIds: [f.workspace.id], fileUploads: true,
+    });
+    assert.equal(unchanged.status, 200);
+    assert.ok(!("token" in unchanged.body));
+    assert.equal(unchanged.body.tokenSha256, sha256(String(rawToken)));
+    assert.equal(unchanged.body.restartRequired, false);
+
+    const rotated = await api("PUT", {
+      workspaceIds: [f.workspace.id], harnesses: ["pi"], sessionWorkspaceIds: [], fileUploads: false, rotateToken: true,
+    });
+    assert.equal(rotated.status, 200);
+    const nextToken = rotated.body.token;
+    assert.match(String(nextToken), /^[a-f0-9]{64}$/);
+    assert.notEqual(nextToken, rawToken);
+    assert.equal(rotated.body.tokenSha256, sha256(String(nextToken)));
+    assert.equal(rotated.body.restartRequired, true);
+    assert.equal(rotated.body.fileUploads, false);
+    assert.deepEqual(rotated.body.sessionWorkspaceIds, []);
+    assert.ok(!readFileSync(file, "utf8").includes(String(nextToken)));
+
+    await server.close();
+    server = await start(f.dataDir);
+    assert.equal((await rpc(base(), "tools/list", {}, { authorization: `Bearer ${rawToken}` })).status, 401);
+    const nextList = await rpc(base(), "tools/list", {}, { authorization: `Bearer ${nextToken}` });
+    assert.equal(nextList.status, 200);
+    assert.ok(!nextList.body.result.tools.some((tool: { name: string }) => tool.name === "list_sessions"));
+  } finally {
+    await server?.close();
+    f.clean();
+  }
+});
+
+test("MCP delegation API preserves fields that Settings does not edit", async () => {
+  const f = await delegationFixture();
+  let server: Awaited<ReturnType<typeof start>> | undefined;
+  try {
+    const skillsDir = join(f.fx.dir, "skills");
+    mkdirSync(skillsDir);
+    f.writeConfig({ skillsDir });
+    server = await start(f.dataDir);
+    const api = async (body: unknown) => {
+      const response = await fetch(server!.base + "/api/mcp/delegation", {
+        method: "PUT",
+        headers: { Authorization: `Bearer ${server!.admin}`, "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      });
+      return { status: response.status, body: await response.json() as Record<string, unknown> };
+    };
+    const read = await fetch(server.base + "/api/mcp/delegation", { headers: { Authorization: `Bearer ${server.admin}` } });
+    const before = await read.json() as Record<string, unknown>;
+    assert.equal(before.configured, true);
+    assert.equal(before.tokenSha256, sha256(token));
+    assert.equal(before.restartRequired, false);
+    const updated = await api({ workspaceIds: [f.workspace.id], harnesses: ["pi"], sessionWorkspaceIds: [], fileUploads: false });
+    assert.equal(updated.status, 200);
+    assert.ok(!("token" in updated.body));
+    assert.equal(updated.body.tokenSha256, sha256(token));
+    assert.equal(updated.body.restartRequired, false);
+    const stored = JSON.parse(readFileSync(join(f.dataDir, "mcp-delegation.json"), "utf8"));
+    assert.equal(stored.skillsDir, skillsDir);
+    assert.equal(stored.tokenSha256, sha256(token));
+  } finally {
+    await server?.close();
+    f.clean();
+  }
+});

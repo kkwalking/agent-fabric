@@ -6,8 +6,8 @@ import { ApiError, get, post } from "./api";
 import "./remote.css";
 
 const states: Record<string,string> = {online:"已连接",connecting:"连接中",reconnecting:"正在重连",
-  "host-offline":"主机离线","relay-unavailable":"中继不可达","device-denied":"授权失效，请重新配对",
-  "host-identity-mismatch":"主机身份变化，请核对后重新配对","registration-denied":"中继拒绝注册，请检查密钥",
+  "host-offline":"主机离线","relay-unavailable":"中继不可达","device-denied":"授权失效，请重新登录",
+  "host-identity-mismatch":"主机身份变化，请重新登录","registration-denied":"中继拒绝注册，请检查密钥",
   running:"执行中", completed:"已完成",failed:"失败",cancelled:"已取消",canceled:"已取消",needs_attention:"等你处理",
   awaiting_review:"待检查", starting:"启动中",pending:"排队中",interrupted:"中断",stopped:"已停止"};
 const describe = (s: string) => states[s] ?? s;
@@ -19,9 +19,9 @@ function SharingSwitch({checked, change, status}: {
   checked: boolean; change: (enabled: boolean) => void; status?: string;
 }) {
   return <label className="remote-switch">
-    <span>允许可信电脑访问本机
+    <span>允许同账号设备控制本机
       {status && <span className="remote-state" data-online={status === "online"}>{describe(status)}</span>}
-      <small>可操作本机的工作区、会话、文件、设置和终端</small>
+      <small>可操作本机的工作区、会话、文件、设置和终端；登录同一账号的设备无需额外确认即可直接控制本机</small>
     </span>
     <input type="checkbox" role="switch" checked={checked} onChange={e=>change(e.target.checked)}/>
   </label>;
@@ -100,13 +100,11 @@ export function useDelivery(path: string, prompt: string, accepted: (id: string,
   return {send, badge, blocked:!ready || disconnected || !!pending, disconnected};
 }
 
-type Device = {id:string;label:string;approved:boolean;seen:number;sharing:boolean;role:string;platform?:string;version?:string};
-type Account = {enrolling?:boolean;locked?:boolean;unlocking?:boolean;email?:string;nickname?:string;avatar?:string;origin?:string;self?:string;sharing?:boolean;approved?:boolean;error?:string;host?:string;
-  audit?:{action:string;actor:string;at:number}[]; devices?:Device[]};
+type Device = {id:string;label:string;kind:"desktop"|"mobile";seen:number;sharing:boolean;platform?:string;version?:string};
+type Account = {enrolling?:boolean;locked?:boolean;unlocking?:boolean;email?:string;nickname?:string;avatar?:string;origin?:string;self?:string;sharing?:boolean;error?:string;host?:string; devices?:Device[]};
 type Peer = {id:string;label:string;transport?:string;latency?:number;state:string;catalog?:{workspaces:unknown[];tasks:{live:boolean}[]}};
 type Prefs = {daemon?:{active:number;version:string;startedAt:number;draining:boolean;connections:number};label:string;preferences:Record<string,boolean>};
 const preferences={login:"登录 macOS 时启动后台服务",background:"关闭窗口时保留桌面客户端",awake:"有活动会话时防止系统空闲睡眠",notifications:"任务完成、失败、等待输入和断线时通知我"};
-const actions:Record<string,string>={login:"登录",logout:"退出",profile:"更新资料",rename:"设备改名",password:"修改密码",approve:"设备授权",revoke:"撤销授权",update:"设备更新"};
 
 export function DeviceRail(){
   const [account,set]=useState<Account>();
@@ -117,26 +115,24 @@ export function DeviceRail(){
     read();const id=setInterval(read,2000);return ()=>clearInterval(id);
   },[]);
   const go=(page:string)=>{show(false);visitDevice("local","/settings/"+page);};
-  const pending=account?.devices?.filter(d=>!d.approved && d.id!==account.self).length??0;
-  const count=account?.devices?.filter(d=>d.approved && Date.now()-d.seen<45000).length??0;
+  const count=account?.devices?.filter(d=>Date.now()-d.seen<45000).length??0;
   return <div className="fabric-user" onBlur={e=>{if(!e.currentTarget.contains(e.relatedTarget))show(false);}}>
     <button className="nav-item" title={account?.email??"登录账号"} onClick={()=>account?.email?show(!menu):go("account")}>
       <b>{account?.avatar || (account?.nickname??"A").slice(0,1).toUpperCase()}</b>
       <span>{account?.nickname??account?.email??"登录账号"}</span>
     </button>
-    {account?.email && <button className="user-count" title="我的设备" onClick={()=>go("devices")}>{pending?pending+" 待批":"● "+count}</button>}
-    <button aria-label="设置" title="设置" onClick={()=>go("general")}><Icon name="gear" size={15}/></button>
+    {account?.email && <button className="user-count" title="设备与远程访问" onClick={()=>go("devices-remote")}>● {count}</button>}
+    <button aria-label="设置" title="设置" onClick={()=>go("appearance")}><Icon name="gear" size={15}/></button>
     {activity && <ActivityCenter close={()=>openActivity(false)}/>}
     {menu && <div className="user-pop">
       <button onClick={()=>{show(false);openActivity(true);}}>消息与审批</button>
       <button onClick={()=>go("account")}>账号与安全</button>
-      <button onClick={()=>go("devices")}>我的设备</button>
-      <button onClick={()=>go("remote")}>远程访问</button>
+      <button onClick={()=>go("devices-remote")}>设备与远程访问</button>
     </div>}
   </div>;
 }
 
-export function RemoteSettings({section}:{section:"account"|"devices"|"remote"|"daemon"}) {
+export function RemoteSettings({section}:{section:"account"|"devices-remote"|"daemon"}) {
   const [account,setAccount]=useState<Account>();
   const [prefs,setPrefs]=useState<Prefs>();
   const [hosts,setHosts]=useState<Peer[]>([]);
@@ -165,35 +161,29 @@ export function RemoteSettings({section}:{section:"account"|"devices"|"remote"|"
       if(action==="profile" || action==="password") setNotice("已保存");
     } catch(e){setError(message(e));} finally {setBusy(false);}
   }
-  const title={account:"账号与安全",devices:"我的设备",remote:"远程访问",daemon:"后台服务"}[section];
+  const title={account:"账号与安全","devices-remote":"设备与远程访问",daemon:"后台服务"}[section];
   const peers=account?.devices??[];
   const render=(d:Device)=>{
     const self=d.id===account?.self;
     const host=hosts.find(h=>h.id===d.id);
-    const online=d.approved && Date.now()-d.seen<45000;
-    const desktop=d.role==="desktop";
+    const online=Date.now()-d.seen<45000;
+    const executable=online && d.sharing;
     const id=d.id;
-    return <details key={id} className="peer" open={!d.approved}>
+    return <details key={id} className="peer">
       <summary>
         <div><b>{d.label}{self?" · 本机":""}</b>
-          <small>{d.platform || (desktop?"电脑":"手机")} {d.version && " · "+d.version}
+          <small>{d.platform || (d.kind==="desktop"?"电脑":"手机")} {d.version && " · "+d.version}
             {host?.state==="online"?" · "+host.transport+" · "+host.latency+" ms":!online&&d.seen?" · "+new Date(d.seen).toLocaleString():""}</small>
         </div>
-        <span className="remote-state" data-online={online}>{!d.approved?"待批准":online?"在线":"离线"}</span>
+        <span className="remote-state" data-online={online}>{executable?"可执行":online?"未开启本机访问":"离线"}</span>
       </summary>
-      <small>核对码 <code>{id.slice(0,12)}</code> · {desktop?d.sharing?"共享中":"未共享":"手机访问"}</small>
+      <small>{d.sharing?"已开启「允许同账号设备控制本机」· 共享中":"已用同一账号登录，未开启「允许同账号设备控制本机」，在线但不可执行任务"}</small>
       {host?.catalog && <small>{host.catalog.workspaces.length} 个工作区 · {host.catalog.tasks.length} 个会话 · {host.catalog.tasks.filter(t=>t.live).length} 个运行中</small>}
       <div className="device-row">
-        {host && <button onClick={()=>void act("retry",{id})}>重新连接</button>}
         <button onClick={()=>edit(editing===id?"":id)}>重命名</button>
         {host?.state==="online" && <button onClick={()=>void call<{name:string;installed:boolean;count:number}[]>("capabilities",{id})
           .then(list=>setCapabilities(prev=>({...prev,[id]:list}))).catch(e=>setError(message(e)))}>查看执行环境</button>}
-        {!desktop && <select aria-label="手机权限" value={d.approved?d.role:""} onChange={e=>{
-          if(confirm("确认核对码 "+id.slice(0,12)+"，授权此手机访问所有共享主机？"))void act("approve",{id,role:e.target.value});
-        }}><option disabled value="">选择权限并批准</option><option value="read">只读</option>
-          <option value="operate">操作与停止</option><option value="approve">操作与审批</option></select>}
-        {!self && desktop && !d.approved && <button className="primary" onClick={()=>confirm("已核对 "+id.slice(0,12)+"？此电脑可完整操作所有共享主机并批准其他设备。") && act("approve",{id})}>批准电脑</button>}
-        {!self && <button onClick={()=>confirm("从账号移除 "+d.label+"？已开始的任务会继续运行。") && act("revoke",{id})}>{d.approved?"撤销授权":"拒绝"}</button>}
+        {!self && <button onClick={()=>confirm("从账号移除 "+d.label+"？已开始的任务会继续运行。") && act("revoke",{id})}>移除设备</button>}
       </div>
       {editing===id && <form className="device-row" onSubmit={e=>{
         e.preventDefault();void act("rename",{id,name:new FormData(e.currentTarget).get("name")});edit("");
@@ -223,50 +213,38 @@ export function RemoteSettings({section}:{section:"account"|"devices"|"remote"|"
       <SharingSwitch checked={share} change={setShare}/>
       <button className="primary">登录并登记本机</button>
     </form>}
-    {account?.email && !account.approved && <p>请在可信电脑的「我的设备」中批准本机。核对码 <code>{account.self?.slice(0,12)}</code></p>}
     {account?.email && section==="account" && <>
       <div className="remote-group"><div className="device-row">
-        <div><strong>{account.email}</strong><small>{account.origin}</small><small>本机核对码 {account.self?.slice(0,12)}</small></div>
-        <button onClick={()=>confirm("退出账号并移除本机授权？") && act("logout")}>退出账号</button>
+        <div><strong>{account.email}</strong><small>{account.origin}</small><small>本机已登录，可在「设备与远程访问」中管理</small></div>
+        <button onClick={()=>confirm("退出账号并移除本机？") && act("logout")}>退出账号</button>
       </div></div>
-      {account.approved && <>
-        <h3>个人资料</h3>
-        <form className="device-row" onSubmit={e=>{e.preventDefault();void act("profile",Object.fromEntries(new FormData(e.currentTarget)));}}>
-          <input name="avatar" aria-label="头像符号" placeholder="头像符号" maxLength={12} defaultValue={account.avatar}/>
-          <input name="name" aria-label="昵称" required maxLength={64} defaultValue={account.nickname}/>
-          <button>保存资料</button>
+      <h3>个人资料</h3>
+      <form className="device-row" onSubmit={e=>{e.preventDefault();void act("profile",Object.fromEntries(new FormData(e.currentTarget)));}}>
+        <input name="avatar" aria-label="头像符号" placeholder="头像符号" maxLength={12} defaultValue={account.avatar}/>
+        <input name="name" aria-label="昵称" required maxLength={64} defaultValue={account.nickname}/>
+        <button>保存资料</button>
+      </form>
+      <details className="relay-options"><summary>修改密码</summary>
+        <form className="remote-form" onSubmit={e=>{
+          e.preventDefault();if(!confirm("修改后其他设备会退出，需要重新登录。"))return;
+          void act("password",Object.fromEntries(new FormData(e.currentTarget)));e.currentTarget.reset();
+        }}>
+          <label>原密码<input name="password" type="password" autoComplete="current-password" required/></label>
+          <label>新密码<input name="nextPassword" type="password" autoComplete="new-password" minLength={10} required/></label>
+          <button>修改密码</button>
         </form>
-        <details className="relay-options"><summary>修改密码</summary>
-          <form className="remote-form" onSubmit={e=>{
-            e.preventDefault();if(!confirm("修改后其他设备会退出，需要重新批准。"))return;
-            void act("password",Object.fromEntries(new FormData(e.currentTarget)));e.currentTarget.reset();
-          }}>
-            <label>原密码<input name="password" type="password" autoComplete="current-password" required/></label>
-            <label>新密码<input name="nextPassword" type="password" autoComplete="new-password" minLength={10} required/></label>
-            <button>修改密码</button>
-          </form>
-        </details>
-        <h3>最近的账号活动</h3>
-        {account.audit?.slice(0,10).map((log,i)=><div key={i} className="device-row">
-          <div>{actions[log.action]??log.action} · {peers.find(d=>d.id===log.actor)?.label??log.actor.slice(0,12)}</div>
-          <small>{new Date(log.at).toLocaleString()}</small></div>)}
-      </>}
+      </details>
     </>}
-    {section==="devices" && account?.approved && <>
-      <p className="settings-page-desc">在新设备登录同一账号，核对设备码后在这里批准。点击设备查看详情。</p>
-      {["电脑","手机"].map((title,i)=>{
-        const list=peers.filter(d=>(d.role==="desktop")===!i);
-        return list.length>0 && <div key={title}><h3>{title}</h3><div className="remote-group">{list.map(render)}</div></div>;
-      })}
-    </>}
-    {section==="remote" && <>
-      {account?.approved && <>
-        <p className="settings-page-desc">会话、文件和 Agent 执行都留在本机。</p>
-        <div className="remote-group">
-          <SharingSwitch checked={!!account.sharing} change={sharing=>void act("share",{sharing})} status={account.sharing?account.host:undefined}/>
-          <div className="device-row"><div>自动选择连接方式<small>优先局域网和 Tailscale，直连不可达时使用 Relay。</small></div></div>
-        </div>
-      </>}
+    {account?.email && section==="devices-remote" && <>
+      <p className="settings-page-desc">管理登录同一账号的设备，并决定哪些同账号设备可以控制本机。开启了「允许同账号设备控制本机」的设备即可执行任务。</p>
+      <h3>本机远程访问</h3>
+      <div className="remote-group">
+        <SharingSwitch checked={!!account.sharing} change={sharing=>void act("share",{sharing})} status={account.sharing?account.host:undefined}/>
+        <div className="device-row"><div>自动选择连接方式<small>优先局域网和 Tailscale，直连不可达时使用 Relay。</small></div></div>
+      </div>
+      <h3>已登录设备</h3>
+      <p className="settings-page-desc">登录同一账号的设备会出现在这里。开启了「允许同账号设备控制本机」的设备可直接执行任务；未开启的设备显示为在线但不可执行（徽标「未开启本机访问」）。点击设备查看详情。</p>
+      <div className="remote-group">{peers.map(render)}</div>
     </>}
     {section==="daemon" && <>
       {prefs?.daemon && <div className="remote-group">

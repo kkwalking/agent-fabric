@@ -55,11 +55,12 @@ export interface Route {
  * URL can be parsed without loading the settings chunk.
  */
 export type SettingsSection =
-  | "general"
+  | "appearance"
+  | "account"
+  | "devices-remote"
+  | "daemon"
   | "llm"
   | "proxy"
-  | "account" | "devices" | "remote" | "daemon"
-  | "notifications"
   | "mcp"
   | "sessions"
   | "usage"
@@ -67,11 +68,12 @@ export type SettingsSection =
   | "about";
 
 const SETTINGS_SECTIONS: ReadonlyArray<SettingsSection> = [
-  "general",
+  "appearance",
+  "account",
+  "devices-remote",
+  "daemon",
   "llm",
   "proxy",
-  "account","devices","remote","daemon",
-  "notifications",
   "mcp",
   "sessions",
   "usage",
@@ -99,7 +101,7 @@ const PATH_VIEWS: Record<string, Route["view"]> = {
 
 export function parsePath(path: string): Route {
   const base = PATH_VIEWS[path];
-  if (base === "settings") return { view: "settings", section: "general" };
+  if (base === "settings") return { view: "settings", section: "appearance" };
   if (base) return { view: base };
   const parts = path.split("/").filter(Boolean);
   if (parts[0] === "tasks" && parts[1]) {
@@ -111,7 +113,7 @@ export function parsePath(path: string): Route {
   if (parts[0] === "handoffs" && parts[1]) return { view: "handoff", id: decodeURIComponent(parts[1]) };
   if (parts[0] === "settings") {
     const section = SETTINGS_SECTIONS.find((id) => id === parts[1]);
-    return { view: "settings", section: section ?? "general" };
+    return { view: "settings", section: section ?? "appearance" };
   }
   // `/proxy` and `/llm` used to be pages of their own; their bookmarks now
   // open the matching settings section instead of dropping the user on the

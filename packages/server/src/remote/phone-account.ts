@@ -21,7 +21,7 @@ async function newPhone(email,label) {
   const signing=await make("Ed25519","sign"), exchange=await make("X25519","deriveBits");
   const id=await sha(JSON.stringify([signing.pub,exchange.pub]));
   return {email:email.trim().toLowerCase(),sign:signing.secret,exchange:exchange.secret,
-    identity:{id,role:"read",label,signing:signing.pub,exchange:exchange.pub,sharing:false,
+    identity:{id,kind:"mobile",label,signing:signing.pub,exchange:exchange.pub,sharing:false,
       route:random(),registration:random(),fingerprint:random()}};
 }
 async function phoneRequest(phone,action,password) {

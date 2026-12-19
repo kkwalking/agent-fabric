@@ -69,7 +69,7 @@ export function createRemoteRelay(options: { publicOrigin: string; hostKeySha256
     const operation:Record<string,string>={
       "/v1/auth/login":"login","/v1/auth/logout":"logout","/v1/auth/refresh":"sync",
       "/v1/auth/password":"password","/v1/me":"profile","/v1/devices/rename":"rename",
-      "/v1/devices/approve":"approve","/v1/devices/revoke":"revoke"
+      "/v1/devices/revoke":"revoke"
     };
     const account=directory && Object.hasOwn(operation,req.url??"");
     if (req.method !== "POST" || (!account && req.url !== "/rpc")) {
@@ -115,7 +115,7 @@ export function createRemoteRelay(options: { publicOrigin: string; hostKeySha256
         const result = await directory.request(message as {payload:DirectoryRequest;signature:string;password?:string});
         json(res,200,result);
       } catch (error) {
-        const code=error instanceof Error && /^(desktop-required|login-rate-limited|device-not-enrolled|identity-changed|last-trusted-device|invalid-password|invalid-name|invalid-avatar|account-forbidden)$/.test(error.message)
+        const code=error instanceof Error && /^(login-rate-limited|device-not-enrolled|identity-changed|invalid-password|invalid-name|invalid-avatar|account-forbidden)$/.test(error.message)
           ? error.message : "login-denied";
         json(res,403,{code});
       }
@@ -192,7 +192,7 @@ export function createRemoteRelay(options: { publicOrigin: string; hostKeySha256
           lastHint=Date.now();
           for(const [client,id] of subscribers) {
             const member=directory.member(id);
-            if(member?.approved && member.role!=="desktop" && client.readyState===WebSocket.OPEN && !client.bufferedAmount)
+            if(member?.kind==="mobile" && client.readyState===WebSocket.OPEN && !client.bufferedAmount)
               client.send("catalog");
           }
           return;

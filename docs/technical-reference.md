@@ -9,11 +9,11 @@ Agent Fabric 把 **工作区、任务和执行记录**放在同一个工作台�
 - **Harness 决定如何执行。** 执行主机上的 CLI 管理登录、原生模型目录及会话。任务使用稳定的 Harness 键和可选的精确模型 ID；不再创建可配置的 Runtime 实体。
 - **Task 是持续的工作，Run 是一次执行。** 在同一个任务里追问、重试或切换 Harness 会留下各自的执行记录。可在工作台查看任务中的执行详情，或使用管理 HTTP API。
 - **同 Harness 用原生续跑，不同 Harness 用 Handoff。** 在任务输入框选择组合，下一条消息才切换。首次换到目标 Harness 会把上下文交给其新会话；切回兼容的原生会话时只交接中间的进展。每个 Harness 仍有自己的原生会话，不迁移引擎状态。Handoff 不等于 Harness 内部的上下文压缩；Fabric 用于写交接 checkpoint 的模型配置与任务模型分开。详见[主机 Harness 指南](host-harnesses.md#在同一对话里换-harness-和模型)。
-- **执行主机不随界面移动。** [桌面远程工作台](desktop-remote.md) 使用远端主机的工作区、会话和凭据；[手机浏览器](remote-access.md) 只开放授权的任务操作；[MCP 派单](mcp-delegation.md) 是受信的本机客户端发起新任务的入口。
+- **执行主机不随界面移动。** [桌面远程工作台](desktop-remote.md) 使用远端主机的工作区、会话和凭据；[手机浏览器](remote-access.md) 登录同一账号后与桌面端同等操作已开启本机访问的主机；[MCP 派单](mcp-delegation.md) 是受信的本机客户端发起新任务的入口。
 
 ## 多设备的数据边界
 
-- **账号服务**负责身份、审批、设备目录与中继，按[账号服务部署指南](remote-access.md)配置。LAN、Tailscale 和 Relay 使用同一设备授权。账号数据库不存项目文件、会话正文或模型凭据。
+- **账号服务**负责身份、登录、设备目录与中继，按[账号服务部署指南](remote-access.md)配置。LAN、Tailscale 和 Relay 使用同一设备授权。账号数据库不存项目文件、会话正文或模型凭据。
 - **桌面路由**按主机 ID 转发请求。渲染器加载本地构建的工作台，[设备路由器](../packages/server/src/remote/device-router.ts)转发目标主机的 API、事件和看板连接，不把远端 HTML 当作本机工作台加载。离线时不会改投本机。
 - **同步目录，不复制会话库。** [目录订阅](../packages/server/src/remote/catalog.ts)接收变更提示后，按主机维度从 epoch 和 revision 拉取快照或分页增量；会话正文按需从归属主机读，运行输出使用独立游标。断线缓存仅用来浏览索引，不作为连接授权。
 

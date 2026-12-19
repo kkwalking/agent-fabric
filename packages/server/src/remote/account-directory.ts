@@ -13,18 +13,18 @@ export async function provisionAccount(file:string, email:string, password:strin
   const hash=(await derive(password,salt,64) as Buffer).toString("hex");
   initialize(file,email.trim().toLowerCase(),salt,hash);
 }
-export type Role = "desktop" | "read" | "operate" | "approve";
+export type Kind = "desktop" | "mobile";
 export type DeviceInfo = {
-  role:Role;
+  kind:Kind;
   id:string; label:string; signing:string; exchange:string; route:string; fingerprint:string;
-  approved:boolean; sharing:boolean; seen:number; addresses?:string[]; platform?:string; version?:string;
+  sharing:boolean; seen:number; addresses?:string[]; platform?:string; version?:string;
 };
 export type Enrollment = DeviceInfo & {registration:string};
 export type DirectoryRequest = {
-  email:string; name?:string;avatar?:string; nextPassword?:string; action:"rename"|"profile"|"password"|"login"|"sync"|"approve"|"revoke"|"logout"; target?:string; role?:Role;
-  nonce:string; at:number; identity:Omit<Enrollment,"seen"|"approved">;
+  email:string; name?:string;avatar?:string; nextPassword?:string; action:"rename"|"profile"|"password"|"login"|"sync"|"revoke"|"logout"; target?:string;
+  nonce:string; at:number; identity:Omit<Enrollment,"seen">;
 };
-export type DirectoryReply = {approved:boolean;devices:DeviceInfo[];nickname?:string;avatar?:string;ticket?:string;audit?:unknown[]};
+export type DirectoryReply = {devices:DeviceInfo[];nickname?:string;avatar?:string;ticket?:string};
 export function deviceId(signing:string, exchange:string) {
   return digest(JSON.stringify([signing,exchange]));
 }
@@ -39,7 +39,7 @@ export function accountDirectory(file:string, disconnect:(route:string)=>void, c
 
   let attempts:number[]=[];
   const authorize = (route:unknown, secret:string) => data.devices.some(d=>
-    d.role==="desktop" && d.approved && d.sharing && d.route===route && (seen.get(d.id)??0)>Date.now()-45000 && equalHash(d.registration,secret));
+    d.kind==="desktop" && d.sharing && d.route===route && (seen.get(d.id)??0)>Date.now()-45000 && equalHash(d.registration,secret));
   async function request(body:{payload:DirectoryRequest;signature:string;password?:string}):Promise<DirectoryReply> {
     const {payload:p,signature}=body;
     const d=p.identity;
@@ -49,7 +49,8 @@ export function accountDirectory(file:string, disconnect:(route:string)=>void, c
         !d.label.trim() || d.label.length>64 || /[\x00-\x1f\u202a-\u202e]/.test(d.label) ||
         typeof d.sharing!=="boolean" || typeof d.signing!=="string" || typeof d.exchange!=="string" ||
         d.id!==deviceId(d.signing,d.exchange)) throw new Error("invalid-device");
-    if(d.role!=="desktop" && (d.role!=="read" || d.sharing)) throw new Error("invalid-device");
+    if(d.kind!=="desktop" && d.kind!=="mobile") throw new Error("invalid-device");
+    if(d.kind==="mobile" && d.sharing) throw new Error("invalid-device");
     const pub=createPublicKey(d.signing);
     if (pub.asymmetricKeyType!=="ed25519" || createPublicKey(d.exchange).asymmetricKeyType!=="x25519" ||
         !verify(null,Buffer.from(JSON.stringify(p)),pub,Buffer.from(signature,"base64"))) throw new Error("invalid-signature");
@@ -74,14 +75,16 @@ export function accountDirectory(file:string, disconnect:(route:string)=>void, c
     let self=rows.find(row=>row.id===d.id);
     if(!self) {
       if(p.action!=="login" || rows.length>=32 || rows.some(row=>row.route===d.route)) throw new Error("device-not-enrolled");
-      if(!rows.length && d.role!=="desktop") throw new Error("desktop-required");
-      self={role:d.role,id:d.id,label:d.label,signing:d.signing,exchange:d.exchange,route:d.route,fingerprint:d.fingerprint,
-        registration:d.registration,approved:rows.length===0,sharing:d.sharing,seen:0};
+      self={kind:d.kind,id:d.id,label:d.label,signing:d.signing,exchange:d.exchange,route:d.route,fingerprint:d.fingerprint,
+        registration:d.registration,sharing:d.sharing,seen:0};
       rows.push(self);
     }
-    if((self.role==="desktop")!==(d.role==="desktop") || self.route!==d.route || self.registration!==d.registration || self.fingerprint!==d.fingerprint) throw new Error("identity-changed");
+    if(self.kind!==d.kind || self.route!==d.route || self.registration!==d.registration || self.fingerprint!==d.fingerprint) throw new Error("identity-changed");
     if(p.action!=="login" && !store.valid(d.id,now)) throw Error("device-not-enrolled");
-    if(["rename","profile","password"].includes(p.action) && (!self.approved || self.role!=="desktop")) throw Error("account-forbidden");
+    if(p.action==="password") {
+      // Changing the password ends every other device session, as the UI confirms.
+      rows.splice(0, rows.length, self);
+    }
     if(p.action==="rename" || p.action==="profile") {
       if(!p.name?.trim() || p.name.length>64 || /[\x00-\x1f\u202a-\u202e]/.test(p.name)) throw Error("invalid-name");
       if(p.action==="profile") {
@@ -97,27 +100,16 @@ export function accountDirectory(file:string, disconnect:(route:string)=>void, c
     let close:string|undefined;
     if(self.sharing && !d.sharing) close=self.route;
     self.sharing=d.sharing;
-    if(d.role==="desktop") {
+    if(d.kind==="desktop") {
       if(Array.isArray(d.addresses) && d.addresses.length<=16 && d.addresses.every(a=>typeof a==="string" && a.length<=32)) self.addresses=d.addresses;
       self.platform=String(d.platform??"").slice(0,40);
       self.version=String(d.version??"").slice(0,32);
     }
-    if(p.action==="password") rows.splice(0,rows.length,self);
-    if(p.action==="approve" || p.action==="revoke" || p.action==="logout") {
+    if(p.action==="revoke" || p.action==="logout") {
       const target=rows.find(row=>row.id===(p.action==="logout"?d.id:p.target));
-      if(!target || (p.action!=="logout" && (!self.approved || self.role!=="desktop" || target===self))) throw new Error("account-forbidden");
-      if(p.action==="approve") {
-        if(target.role!=="desktop") {
-          if(p.role!=="read" && p.role!=="operate" && p.role!=="approve") throw new Error("account-forbidden");
-          target.role=p.role;
-        }
-        target.approved=true;
-      }
-      else {
-        if(target.role==="desktop" && target.approved && rows.length>1 && !rows.some(r=>r!==target&&r.approved&&r.role==="desktop")) throw new Error("last-trusted-device");
-        rows.splice(rows.indexOf(target),1);
-        close=target.route;
-      }
+      if(!target || (p.action==="revoke" && target===self)) throw new Error("account-forbidden");
+      rows.splice(rows.indexOf(target),1);
+      close=target.route;
     }
     const different=JSON.stringify(rows)!==JSON.stringify(data.devices);
     const wasOffline=(seen.get(self.id)??0)<now-45000;
@@ -135,14 +127,12 @@ export function accountDirectory(file:string, disconnect:(route:string)=>void, c
     for(const [k,v] of tickets) if(v.until<now || v.id===self.id) tickets.delete(k);
     const ticket=key();
     if(p.action!=="logout") tickets.set(ticket,{id:self.id,until:now+30000});
-    const admin=self.approved && self.role==="desktop" && p.action!=="logout";
-    return {ticket,nickname:admin?data.nickname:undefined,avatar:admin?data.avatar:undefined,audit:admin?store.history():undefined,
-      approved:self.approved && p.action!=="logout",devices:rows.filter(row=>row.id===self.id || (self.approved && (self.role==="desktop" || (row.approved && row.sharing && row.role==="desktop"))))
-      .map(({registration:_,...row})=>({...row,seen:seen.get(row.id)??0}))};
+    return {ticket,nickname:data.nickname,avatar:data.avatar,
+      devices:rows.map(({registration:_,...row})=>({...row,seen:seen.get(row.id)??0}))};
   }
   return {request,authorize,close:store.close,
     member(id:string){return data.devices.find(row=>row.id===id);},
-    sharing(route:string){return data.devices.some(d=>d.route===route && d.approved && d.sharing && d.role==="desktop");},
+    sharing(route:string){return data.devices.some(d=>d.route===route && d.sharing && d.kind==="desktop");},
     subscribe(ticket:string){
     const entry=tickets.get(ticket);
     tickets.delete(ticket);

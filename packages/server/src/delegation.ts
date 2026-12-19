@@ -1,5 +1,5 @@
-import { createHash, timingSafeEqual } from "node:crypto";
-import { readFile } from "node:fs/promises";
+import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
+import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { BlockList } from "node:net";
 import { isAbsolute, join } from "node:path";
 import { sessionToolsFor } from "./delegation-sessions.js";
@@ -21,14 +21,14 @@ export type Services = {
   workspaces: Pick<WorkspaceService, "get" | "requireUsable">;
 };
 
-export async function loadDelegation(dataDir: string): Promise<Delegation | undefined> {
-  const file = join(dataDir, "mcp-delegation.json");
-  const raw = await readFile(file, "utf8").catch((error: NodeJS.ErrnoException) => {
-    if (error.code === "ENOENT") return undefined;
-    throw error;
-  });
-  if (raw === undefined) return undefined;
-  const config: unknown = JSON.parse(raw);
+export const MCP_DELEGATION_FILE = "mcp-delegation.json";
+export function delegationFilePath(dataDir: string) {
+  return join(dataDir, MCP_DELEGATION_FILE);
+}
+
+/** Validates the on-disk MCP delegation document. Kept in one place so the
+ * loader and the Settings write path cannot disagree about what is valid. */
+export function validateDelegationConfig(config: unknown): Delegation {
   const ids = (value: unknown): value is string[] =>
     Array.isArray(value) && value.length > 0 && value.every((id) => typeof id === "string" && identifier.test(id))
       && new Set(value).size === value.length;
@@ -63,6 +63,43 @@ export async function loadDelegation(dataDir: string): Promise<Delegation | unde
       handoffLan: { host: handoffLan.host, port: handoffLan.port } };
   }
   return { tokenSha256, workspaceIds, harnesses, sessionWorkspaceIds, skillsDir, fileUploads };
+}
+
+export async function readDelegationFile(dataDir: string): Promise<Delegation | undefined> {
+  const raw = await readFile(delegationFilePath(dataDir), "utf8").catch((error: NodeJS.ErrnoException) => {
+    if (error.code === "ENOENT") return undefined;
+    throw error;
+  });
+  if (raw === undefined) return undefined;
+  return validateDelegationConfig(JSON.parse(raw));
+}
+
+export async function loadDelegation(dataDir: string): Promise<Delegation | undefined> {
+  return readDelegationFile(dataDir);
+}
+
+/** Writes the delegation document atomically with owner-only permissions. */
+export async function writeDelegationFile(dataDir: string, config: Delegation) {
+  const file = delegationFilePath(dataDir);
+  const tmp = `${file}.${randomBytes(16).toString("hex")}`;
+  const clean = Object.fromEntries(Object.entries(config).filter(([, value]) => value !== undefined));
+  try {
+    await mkdir(dataDir, { recursive: true });
+    await writeFile(tmp, JSON.stringify(clean, null, 2) + "\n", { flag: "wx", mode: 0o600 });
+    await rename(tmp, file);
+  } finally {
+    await rm(tmp, { force: true });
+  }
+}
+
+export function generateDelegationToken() {
+  const token = randomBytes(32).toString("hex");
+  return { token, tokenSha256: digest(token) };
+}
+
+/** Operations whose change requires an Agent Fabric restart. */
+export function sameDelegation(a: Delegation | undefined, b: Delegation | undefined) {
+  return JSON.stringify(a ?? null) === JSON.stringify(b ?? null);
 }
 
 export function authorized(config: Delegation, header: string | undefined): boolean {

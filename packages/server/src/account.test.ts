@@ -19,7 +19,7 @@ import { key } from "./remote/device-wire.js";
 import { createRemoteRelay } from "./remote/relay.js";
 import { digest } from "./remote/wire.js";
 
-test("account approval, bidirectional remote catalogs, workspace creation and revocation", {timeout:25000}, async t=>{
+test("account login, bidirectional remote catalogs, mobile control, workspace creation and revocation", {timeout:30000}, async t=>{
   const fx=makeFixtures();
   const restore=useBins(fx,{ PI_CODING_AGENT_DIR:join(fx.dir,"pi"),FAKE_PI_SLEEP_MS:"200" });
   t.after(async()=>{restore();await rm(fx.dir,{recursive:true,force:true});});
@@ -55,23 +55,29 @@ test("account approval, bidirectional remote catalogs, workspace creation and re
     const client=accountClient(dataDir,(host.server!.address() as AddressInfo).port,host.summary,
       {encryptString:s=>Buffer.from(s),decryptString:b=>b.toString()},rows=>{router.update(rows);profiles=rows;},host.accountMobile);
     clean.push(()=>{client.close();host.shutdown();host.server!.closeAllConnections();host.server!.close();});
-    return {router,base:"http://127.0.0.1:"+(host.server!.address() as AddressInfo).port,get profiles(){return profiles;},
+    return {router,client,base:"http://127.0.0.1:"+(host.server!.address() as AddressInfo).port,get profiles(){return profiles;},
       edit:(action:string,args:Record<string,string>)=>client.command("account-"+action,{origin,email,label,password,id:"",sharing:true,...args}),
-      cmd:(action:string,id="",pw=password)=>client.command("account-"+(action==="approvePhone"?"approve":action),{origin,email,label,password:pw,id,sharing:true,role:action==="approvePhone"?"read":undefined})};
+      login:(sharing=true)=>client.command("account-login",{origin,email,label,password,id:"",sharing}),
+      cmd:(action:string,id="",pw=password)=>client.command("account-"+action,{origin,email,label,password:pw,id,sharing:true})};
   };
-  const mini=await make("mini"),air=await make("air");
+  const mini=await make("mini"),air=await make("air"),idle=await make("idle");
   await assert.rejects(air.cmd("login","","wrong"),/login-denied/);
-  assert.equal((await mini.cmd("login")).approved,true);
-  const pending=await air.cmd("login");
-  assert.equal(pending.approved,false);
-  assert.equal(pending.devices?.length,1);
-  assert.equal(air.profiles.length,0);
-  await assert.rejects(air.edit("profile",{name:"pending",avatar:""}),/account-forbidden/);
-  await assert.rejects(air.cmd("approve",pending.self),/account-forbidden/);
-  await mini.cmd("approve",pending.self);
-  for(let i=0;i<40&&!air.profiles.length;i++) await delay(50);
-  assert.equal(air.profiles.length,1,"approval must arrive without manual sync");
+  const miniLogin=await mini.login();
+  assert.equal(miniLogin.email,email);
+  assert.ok(!("approved" in miniLogin) && !("audit" in miniLogin));
+  const airLogin=await air.login();
+  assert.ok(airLogin.self);
+  assert.equal(airLogin.devices?.find(d=>d.id===airLogin.self)?.sharing,true);
+  const idleLogin=await idle.login(false);
+  assert.equal(idleLogin.sharing,false);
+  assert.equal((await idle.cmd("status")).host,undefined,"a device with local control off does not host");
   await air.cmd("sync");
+  const directory=await air.cmd("status");
+  assert.equal(directory.devices?.find(d=>d.id===idleLogin.self)?.sharing,false);
+  assert.equal(directory.devices?.find(d=>d.id===idleLogin.self)?.kind,"desktop");
+  for(let i=0;i<40&&!air.profiles.length;i++) await delay(50);
+  assert.equal(air.profiles.length,1,"same-account shared host is usable without approval");
+  await mini.cmd("sync");
   assert.equal(air.profiles[0].label,"mini");
   assert.equal(mini.profiles[0].label,"air");
   const until=async(fn:()=>boolean)=>{for(let i=0;i<120&&!fn();i++) await delay(50);assert.ok(fn());};
@@ -161,19 +167,20 @@ test("account approval, bidirectional remote catalogs, workspace creation and re
   const phone=await newPhone(email,"Phone");
   const send=async (path:string,body:unknown)=> (await fetch(origin+path,{method:"POST",headers:{"content-type":"application/json",origin},body:JSON.stringify(body)})).json();
   const login=await phoneRequest(phone,"login",password);
-  assert.equal((await send("/v1/auth/login",login)).approved,false);
+  const phoneLogin=await send("/v1/auth/login",login);
+  assert.ok(!("approved" in phoneLogin));
+  assert.equal(phoneLogin.devices?.find((d:{id:string})=>d.id===phone.identity.id)?.kind,"mobile");
   assert.equal((await send("/v1/auth/login",login)).code,"login-denied");
-  await mini.cmd("approvePhone",phone.identity.id);
-  const directory=await send("/v1/auth/refresh",await phoneRequest(phone,"sync"));
+  const phoneDirectory=await send("/v1/auth/refresh",await phoneRequest(phone,"sync"));
   const endpoint=origin.replace(/^http/,"ws")+"/v1/events";
-  const subscribe=(browserOrigin:string)=>new WebSocket(endpoint,["fabric-v1","ticket."+directory.ticket],{origin:browserOrigin});
+  const subscribe=(browserOrigin:string)=>new WebSocket(endpoint,["fabric-v1","ticket."+phoneDirectory.ticket],{origin:browserOrigin});
   await once(subscribe("https://wrong.example"),"error");
   const events=subscribe(origin);
   clean.push(()=>events.terminate());
   assert.equal(String((await once(events,"message"))[0]),"changed");
   assert.equal(events.protocol,"fabric-v1");
   await once(subscribe(origin),"error");
-  const mobile=await phoneRoute(phone,directory.devices.find((d:{label:string})=>d.label==="mini"),origin);
+  const mobile=await phoneRoute(phone,phoneDirectory.devices.find((d:{label:string})=>d.label==="mini"),origin);
   for(let i=0;i<40;i++) {
     const result=await phoneRpc(mobile,"catalog",{},async(body:unknown)=>{
       assert.ok(!JSON.stringify(body).includes(mobile.deviceKey));
@@ -186,7 +193,8 @@ test("account approval, bidirectional remote catalogs, workspace creation and re
     assert.equal(result.code,"host-offline");
     await delay(50);
   }
-  assert.equal((await phoneRpc(mobile,"start",{},(body:unknown)=>send("/rpc",body))).code,"scope-denied");
+  const phoneRun=await phoneRpc(mobile,"start",{workspaceId:row.id,harness:"pi",prompt:"Phone dispatch",requestId:digest(mobile.deviceKey)+"_phone_start"},(body:unknown)=>send("/rpc",body));
+  assert.ok(phoneRun.ok,JSON.stringify(phoneRun));
   await assert.rejects(probeDesktop({...remote,deviceKey:mobile.deviceKey}),/device-denied/);
   const hint=once(events,"message",{signal:AbortSignal.timeout(3000)});
   const created=await fetch(proxy.origin+"/api/workspaces",{method:"POST",headers:{...extra,cookie,"content-type":"application/json"},
@@ -196,7 +204,7 @@ test("account approval, bidirectional remote catalogs, workspace creation and re
   const closed=once(events,"close");
   await mini.cmd("revoke",phone.identity.id);
   assert.equal((await closed)[0],4003);
-  await mini.cmd("revoke",pending.self);
+  await mini.cmd("revoke",airLogin.self);
   await assert.rejects(air.cmd("sync"),/device-not-enrolled|login-required/);
   assert.equal(air.profiles.length,0);
   await assert.rejects(probeDesktop(remote),/device-denied/);
@@ -209,10 +217,11 @@ test("account approval, bidirectional remote catalogs, workspace creation and re
   assert.equal(renamed.devices?.[0].label,"Studio");
   await assert.rejects(mini.edit("password",{password:"bad",nextPassword:key()}),/login-denied/);
   const updated=key();
-  await mini.edit("password",{nextPassword:updated});
-  assert.ok((await mini.cmd("status")).audit?.length);
+  const changed=await mini.edit("password",{nextPassword:updated});
+  assert.deepEqual(changed.devices?.map(d=>d.id),[profile.self],"changing the password removes every other device");
+  assert.ok(!("audit" in (await mini.cmd("status"))));
+  await assert.rejects(idle.cmd("sync"),/device-not-enrolled|login-required/);
   await mini.cmd("logout");
-  await assert.rejects(mini.cmd("login"),/login-denied/);
   const relogin=await mini.cmd("login","",updated);
   assert.equal(relogin.self,profile.self,"re-login uses the same device identity");
   assert.equal(relogin.nickname,"Owner");

@@ -2,12 +2,14 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { parsePath } from "../src/router.js";
 
-test("a removed Harness settings bookmark opens General", () => {
-  assert.deepEqual(parsePath("/settings/harness"), { view: "settings", section: "general" });
+test("a removed Harness settings bookmark opens Appearance", () => {
+  assert.deepEqual(parsePath("/settings/harness"), { view: "settings", section: "appearance" });
+  assert.deepEqual(parsePath("/settings/general"), { view: "settings", section: "appearance" });
+  assert.deepEqual(parsePath("/settings/notifications"), { view: "settings", section: "appearance" });
 });
 
 test("the remaining settings routes stay accessible", () => {
-  for (const section of ["general", "llm", "proxy", "notifications", "trash", "about"]) {
+  for (const section of ["appearance", "account", "devices-remote", "daemon", "llm", "proxy", "mcp", "trash", "about"]) {
     assert.deepEqual(parsePath(`/settings/${section}`), { view: "settings", section });
   }
 });

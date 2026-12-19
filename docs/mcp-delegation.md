@@ -2,7 +2,7 @@
 
 [返回 Agent Fabric 首页](../README.md)
 
-Agent Fabric 的 MCP 服务让受信任的本机客户端调用执行主机上的 Codex、Claude Code 或 Pi。桌面设备审批和 Relay 不会开放 MCP；跨机仅有下文单独配置的同网段 Handoff 导出入口。你可以让一个 Agent 把活交给另一个 Harness，不必用同一个模型，也不必把原生会话迁走。
+Agent Fabric 的 MCP 服务让受信任的本机客户端调用执行主机上的 Codex、Claude Code 或 Pi。桌面账号登录和 Relay 不会开放 MCP；跨机仅有下文单独配置的同网段 Handoff 导出入口。你可以让一个 Agent 把活交给另一个 Harness，不必用同一个模型，也不必把原生会话迁走。
 
 | 想做什么 | 入口 | 会发生什么 |
 | --- | --- | --- |
@@ -10,7 +10,15 @@ Agent Fabric 的 MCP 服务让受信任的本机客户端调用执行主机上�
 | 在已有 Fabric 会话里再发一句 | `list_sessions` → `continue_session` | 续接同一个原生会话，不换 Harness。 |
 | 把已有原生会话的进展交给另一个 Agent | `generate_handoff` | 返回 Markdown，不启动 Agent，也不修改原会话。 |
 
-MCP 默认关闭。可以在设置中启用本机 Handoff 入口，或为派单和续发单独配置授权。
+MCP 默认关闭。可以在「设置 → MCP」启用本机 Handoff 入口，或配置 Token 授权入口与授权范围。
+
+## Token 授权入口与设置页配置
+
+「设置 → MCP」展示 MCP 的完整入口：
+
+- **本机 Handoff 入口** `/mcp/handoff`：独立开关、仅本机回环、无需 Token，提供 `list_workspaces`、`generate_handoff`、`list_handoffs`、`get_handoff`。
+- **Token 授权入口**：`/mcp`（完整入口，派单、会话续发与交接）与 `/mcp/agent`（外部 Agent 单次派单，仅 3 个工具）共用同一个 Token、同一份 `mcp-delegation.json` 与同一套工作区 / Harness 授权。页面可切换查看两类入口的地址与 Tools 列表。
+- **Token 与授权配置**：在页面中生成或轮换 Token，并勾选允许的工作区、允许的 Harness、会话续发工作区和可选的 `fileUploads`。生成或轮换后的原始 Token 只显示一次，可立即复制；Fabric 只保存 SHA-256 摘要（`tokenSha256`），关闭提示后无法再次查看原始值，遗失只能重新生成。配置保存到数据目录的 `mcp-delegation.json`，**修改 Token、工作区、Harness、会话续发工作区或 `fileUploads` 后需要重启 Agent Fabric 才生效**（桌面版在「设置 → 后台服务」重启）。页面会提示当前是否还有待重启的配置。
 
 ## 本机 Handoff 快速入口
 
@@ -89,14 +97,14 @@ AGENT_MCP_URL='http://127.0.0.1:7377/mcp/agent'
 
 1. 确认所需的 Harness CLI 在执行主机上装好并登录。启动 Fabric，准备一个本地工作区。需要 ID 时，在仓库根目录执行 `npm run cli -- workspaces list`；用 `npm run cli -- harnesses` 查看执行主机上的 Harness，或用 `npm run cli -- harnesses pi` 查看 Pi 的模型 ID。CLI 默认连接 `http://localhost:7377`。
 2. 确认 MCP 客户端与 Fabric 服务在**同一台机器**。以下以独立服务的默认地址 `http://127.0.0.1:7377` 为例。源码首次使用先执行 `npm install`、`npm run build`，再用 `npm start`；桌面后台的端口以执行主机当前实例为准，不能假定也是 7377。两个 Fabric 实例不要同时写同一个数据目录。
-3. 在当前终端生成专用凭证。客户端使用原始值；只把打印出来的 SHA-256 写进配置。终端关闭前把原始值保存到自己的密码管理器；遗失时重新生成。不要使用 Fabric 管理员 Token，也不要把真实凭证提交到 Git。
+3. 也可以在「设置 → MCP → Token 与授权配置」中完成第 3–4 步：生成或轮换 Token、勾选工作区与 Harness 后重启。若需在终端手动配置，在当前终端生成专用凭证：客户端使用原始值，只把打印出来的 SHA-256 写进配置；终端关闭前把原始值保存到自己的密码管理器，遗失时重新生成。不要使用 Fabric 管理员 Token，也不要把真实凭证提交到 Git。
 
    ```sh
    export AF_MCP_TOKEN="$(openssl rand -hex 32)"
    printf '%s' "$AF_MCP_TOKEN" | openssl dgst -sha256 | awk '{print $NF}'
    ```
 
-4. 在执行主机正在使用的数据目录（默认 `~/.fabric`，可由 `AGENTFABRIC_DATA_DIR` 覆盖）创建或编辑 `mcp-delegation.json`。把示例里的哈希和工作区 ID 换成你刚查到的实际值，只保留要开放的 Harness。仅需要新派单时，删去 `sessionWorkspaceIds` 整行及前面多余的逗号。
+4. 在执行主机正在使用的数据目录（默认 `~/.fabric`，可由 `AGENTFABRIC_DATA_DIR` 覆盖）创建或编辑 `mcp-delegation.json`（设置页保存时写入的是同一文件）。把示例里的哈希和工作区 ID 换成你刚查到的实际值，只保留要开放的 Harness。仅需要新派单时，删去 `sessionWorkspaceIds` 整行及前面多余的逗号。
 
    ```json
    {
@@ -107,7 +115,7 @@ AGENT_MCP_URL='http://127.0.0.1:7377/mcp/agent'
    }
    ```
 
-5. 重启执行主机上的 Fabric 服务；桌面版用「设置 → 后台服务」重启，仅退出窗口不会重新加载配置。连接地址为执行主机的 `/mcp`，传输选 **Streamable HTTP**，认证头为 `Authorization: Bearer <原始凭证>`。更新授权、轮换 Token 或移除配置后，都要重启才生效。重启前先让正在运行的任务结束。
+5. 重启执行主机上的 Fabric 服务；桌面版用「设置 → 后台服务」重启，仅退出窗口不会重新加载配置。连接地址为执行主机的 `/mcp`，传输选 **Streamable HTTP**，认证头为 `Authorization: Bearer <原始凭证>`。通过设置页或文件更新授权、轮换 Token 或移除配置后，都要重启才生效。重启前先让正在运行的任务结束。
 
 ## 2. 连接客户端并检查工具
 

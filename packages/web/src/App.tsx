@@ -250,7 +250,7 @@ export function App() {
   // already says `/settings`, where it decides whether the panel is up at all
   // (a reload) — see the effect below.
   const [settingsOpen, setSettingsOpen] = useState(() => parsed.view === "settings" && readSettingsOpen());
-  const route: Route = settingsOpen && parsed.view !== "settings" ? { view: "settings", section: "general" } : parsed;
+  const route: Route = settingsOpen && parsed.view !== "settings" ? { view: "settings", section: "appearance" } : parsed;
 
   // Keep the session flag in step with where the user actually is.
   //
@@ -609,7 +609,7 @@ export function App() {
             closing it returns to where the user was instead of a blank page. */}
         {route.view === "settings" && (
           <SettingsPanel
-            section={route.section ?? "general"}
+            section={route.section ?? "appearance"}
             onSection={(section: SettingsSection) => navigate(`/settings/${section}`)}
             onClose={settingsReturn.close}
           />

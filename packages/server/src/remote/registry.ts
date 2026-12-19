@@ -85,7 +85,7 @@ export function validateAccess(access: Access) {
   if (!access || (access.kind !== "desktop" && !(access.kind === "browser" &&
     ["read", "operate"].includes(access.role) && ids(access.workspaceIds) && ids(access.harnesses) &&
     (!access.approvals || access.role === "operate" && access.approvals === true)))) {
-    throw new Error("invalid-scope: 请选择手机权限、工作区和 Harness");
+    throw new Error("invalid-scope: 请选择工作区和 Harness");
   }
 }
 

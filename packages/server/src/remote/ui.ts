@@ -20,12 +20,12 @@ pre{font:14px/1.65 system-ui;white-space:pre-wrap;overflow-wrap:anywhere;max-hei
 <header><h1>AgentFabric</h1><select hidden id="hosts" aria-label="切换主机"></select><span id="rights"></span></header>
 <p id="notice" role="status"></p>
 <details id="accounts" open><summary>账号与设备</summary>
-<small>仅使用可信的自建 Relay。手机消息与回复通过设备密钥加密。</small>
+<small>仅使用自建 Relay。手机消息与回复通过设备密钥加密。</small>
 <p id="accountState"></p><form id="signin">
 <input id="email" type="email" required placeholder="邮箱" autocomplete="username">
 <input id="pass" type="password" required placeholder="密码" autocomplete="current-password">
 <input id="phoneLabel" maxlength="64" required placeholder="设备名称" value="手机">
-<button type="submit">登录并申请访问</button></form>
+<button type="submit">登录</button></form>
 <button id="signout" hidden>退出账号</button></details>
 <main id="console" hidden>
 <div class="row"><button id="refresh">刷新</button></div>
@@ -98,7 +98,7 @@ function choose(route) {
   location.reload();
 }
 ${phoneAccount}
-const phoneSlot="fabric.account.v1";
+const phoneSlot="fabric.account.v2";
 let phone=JSON.parse(localStorage.getItem(phoneSlot)||"null"), syncing=false;
 let events,reconnect,failures=0,needsSync=false,refreshTimer;
 function scheduleRefresh() {
@@ -159,9 +159,9 @@ async function accountRequest(action,password) {
     localStorage.setItem(phoneSlot,JSON.stringify(phone));
     el("signin").hidden=true;
     el("signout").hidden=false;
-    el("accountState").textContent=phone.email+" · "+phone.identity.id.slice(0,12)+(data.approved?" · 已批准":" · 请在可信电脑核对并批准此设备");
+    el("accountState").textContent=phone.email+" · "+phone.identity.id.slice(0,12);
     listen(data.ticket);
-    const visible=data.devices.filter(d=>d.approved&&d.sharing&&d.role==="desktop");
+    const visible=data.devices.filter(d=>d.sharing&&d.kind==="desktop");
     const next=await Promise.all(visible.map(d=>phoneRoute(phone,d,location.origin)));
     const combined=profiles.filter(p=>!p.account).concat(next);
     if(JSON.stringify(combined)!==JSON.stringify(profiles)) {
@@ -225,7 +225,7 @@ function renderOffline(){
   const filter=el("filterProject");
   if(!snapshot || Date.now()>=snapshot.at+86400000) {
     snapshot=null;
-    el("rights").textContent="离线只读";
+    el("rights").textContent="离线";
     localStorage.removeItem(indexSlot(host));
     filter.replaceChildren();
     el("list").textContent="暂无有效的离线目录";
@@ -238,7 +238,7 @@ function renderOffline(){
     row.append(node("small",(labels[t.status]||t.status)+" · "+(snapshot.workspaces.find(w=>w.id===t.workspaceId)?.name||"")));
     return row;
   }));
-  el("rights").textContent="离线只读 · "+new Date(snapshot.at).toLocaleString();
+  el("rights").textContent="离线 · "+new Date(snapshot.at).toLocaleString();
   clearTimeout(expiry);
   expiry=setTimeout(renderOffline,Math.max(0,snapshot.at+86400000-Date.now()));
 }
@@ -248,7 +248,7 @@ async function offline(n) {
   changeRun("");
   el("approvals").replaceChildren();
   el("board").replaceChildren();
-  el("rights").textContent="离线只读";
+  el("rights").textContent="离线";
   const cached=localStorage.getItem(indexSlot(host));
   let value=null;
   try { if(cached) value=await openIndex(host,cached,Date.now()); }
@@ -279,8 +279,8 @@ async function refresh(wanted,wantedRun) {
       localStorage.setItem(indexSlot(host),sealed);
     } catch {cacheError=true;}
     if(n!==generation) return;
-    operate=data.role==="operate";
-    el("rights").textContent=operate?"可操作":"只读";
+    operate=true;
+    el("rights").textContent="在线";
     el("create").hidden=!operate || !data.harnesses.length;
     select("workspace",data.workspaces);
     select("runtime",data.harnesses);

@@ -1,6 +1,6 @@
 import { SettingsDirtyContext, useAutosave } from "../settingsAutosave";
 import { useCallback, useContext, useEffect, useRef, useState } from "react";
-import { get, post, put } from "../api";
+import { copyText, get, post, put } from "../api";
 import { ErrorBox, Field, Icon, Modal, type IconName } from "../components";
 import { useI18n } from "../i18n-react";
 import { LlmView } from "./Llm";
@@ -21,16 +21,14 @@ import { RemoteSettings } from "../remote";
 import { localBridge } from "../remoteLink";
 
 const SECTIONS: SectionDef[] = [
-  { id: "general", label: "settings.nav.general", icon: "gear" },
+  { id: "appearance", label: "settings.nav.appearance", icon: "palette" },
   ...(localBridge ? [
     {id:"account",label:"settings.nav.account",icon:"gear"} as const,
-    {id:"devices",label:"settings.nav.devices",icon:"cloud"} as const,
-    {id:"remote",label:"settings.nav.remote",icon:"cloud"} as const,
+    {id:"devices-remote",label:"settings.nav.devicesRemote",icon:"cloud"} as const,
     {id:"daemon",label:"settings.nav.daemon",icon:"cpu"} as const,
   ] : []),
   { id: "llm", label: "settings.nav.llm", icon: "cpu" },
   { id: "proxy", label: "settings.nav.proxy", icon: "cloud" },
-  { id: "notifications", label: "settings.nav.notifications", icon: "bell" },
   { id: "mcp", label: "settings.nav.mcp", icon: "terminal" },
   { id: "sessions", label: "nav.sessions", icon: "terminal" },
   { id: "usage", label: "nav.usage", icon: "chart" },
@@ -111,7 +109,7 @@ export function SettingsView({ section, onSection, onClose }: SettingsProps) {
   }, []);
 
   const current = SECTIONS.find((s) => s.id === section) ?? SECTIONS[0];
-  const dataSection = ["account","devices","remote","daemon"].includes(current.id) || current.id === "sessions" || current.id === "usage";
+  const dataSection = ["account","devices-remote","daemon"].includes(current.id) || current.id === "sessions" || current.id === "usage";
 
   return (
     <SettingsDirtyContext.Provider value={setDirty}>
@@ -147,7 +145,7 @@ export function SettingsView({ section, onSection, onClose }: SettingsProps) {
           <div className="settings-body">
             {!dataSection && error && <ErrorBox message={error} />}
             {!dataSection && !config && !error && <div className="settings-loading" role="status" />}
-            {(current.id==="daemon" || current.id==="remote" || current.id==="account" || current.id==="devices") && <RemoteSettings key={current.id} section={current.id}/>}
+            {(current.id==="daemon" || current.id==="account" || current.id==="devices-remote") && <RemoteSettings key={current.id} section={current.id}/>}
             {current.id === "sessions" && (
               <section className="settings-page settings-page-wide" aria-labelledby="settings-data-title">
                 <h2 id="settings-data-title" className="settings-page-title">{t("sessions.title")}</h2>
@@ -162,7 +160,7 @@ export function SettingsView({ section, onSection, onClose }: SettingsProps) {
                 <UsageView />
               </section>
             )}
-            {config && current.id === "general" && <GeneralSection config={config} />}
+            {config && current.id === "appearance" && <AppearanceSection />}
             {/* Providers and models live in the same file as the other pages
                 (its `providers` section), so they are a section here rather
                 than a separate view with its own idea of where they live. */}
@@ -174,9 +172,6 @@ export function SettingsView({ section, onSection, onClose }: SettingsProps) {
               </div>
             )}
             {config && current.id === "proxy" && <ProxySection config={config} save={saveSection} />}
-            {config && current.id === "notifications" && (
-              <NotificationsSection config={config} save={saveSection} />
-            )}
             {config && current.id === "mcp" && <McpSection config={config} save={saveSection} />}
             {config && current.id === "trash" && (
               <div className="settings-page settings-page-wide">
@@ -239,14 +234,12 @@ function AutosaveStatus({ dirty, saving, hint, error, retry }: {
 /* Sections                                                            */
 /* ------------------------------------------------------------------ */
 
-function GeneralSection({ config }: { config: Record<string, unknown> }) {
+function AppearanceSection() {
   const { t, language, setLanguage } = useI18n();
   const [scale, setScale] = useState(getFontScale);
-  const server = (config.server ?? {}) as { host?: string; port?: number };
   const languages: ReadonlyArray<{ id: Language; label: string }> = LANGUAGES;
-  const dir = (config as { dataDir?: string }).dataDir;
   return (
-    <Page title="settings.nav.general">
+    <Page title="settings.nav.appearance">
       <div className="settings-field-row">
         <div className="settings-field-label">{t("general.language")}</div>
         <div className="settings-segmented" role="group" aria-label={t("general.language")}>
@@ -277,16 +270,6 @@ function GeneralSection({ config }: { config: Record<string, unknown> }) {
         </div>
       </div>
       <div className="settings-hint settings-field-hint">{t("general.fontSize.hint")}</div>
-
-      <dl className="settings-facts">
-        <dt>{t("general.server")}</dt>
-        <dd className="mono">http://{server.host ?? "127.0.0.1"}:{server.port ?? "7377"}</dd>
-        <dt>{t("general.dataDir")}</dt>
-        <dd className="mono">{dir ?? "~/.fabric"}</dd>
-        <dt>{t("general.version")}</dt>
-        <dd className="mono">0.1.0</dd>
-      </dl>
-      <div className="settings-hint settings-field-hint">{t("general.loopback")}</div>
     </Page>
   );
 }
@@ -406,203 +389,443 @@ function ProxySection(props: { config: Record<string, unknown>; save: SaveSectio
   );
 }
 
+type DelegationView = {
+  configured: boolean;
+  tokenSha256?: string;
+  workspaceIds: string[];
+  harnesses: string[];
+  sessionWorkspaceIds: string[];
+  fileUploads: boolean;
+  restartRequired: boolean;
+};
+
+type LocalWorkspace = { id: string; name: string; type?: string };
+
+const HARNESS_OPTIONS = [
+  { id: "codex", label: "Codex" },
+  { id: "claude-code", label: "Claude Code" },
+  { id: "pi", label: "Pi" },
+] as const;
+
+const LOCAL_HANDOFF_TOOLS: ReadonlyArray<{ name: string; desc: MessageKey }> = [
+  { name: "list_workspaces", desc: "mcp.local.tool.workspaces.desc" },
+  { name: "generate_handoff", desc: "mcp.local.tool.generate_handoff.desc" },
+  { name: "list_handoffs", desc: "mcp.local.tool.list_handoffs.desc" },
+  { name: "get_handoff", desc: "mcp.local.tool.get_handoff.desc" },
+];
+
+const FULL_BASE_TOOLS: ReadonlyArray<{ name: string; desc: MessageKey }> = [
+  { name: "list_workspaces", desc: "mcp.tool.list_workspaces.desc" },
+  { name: "submit_task", desc: "mcp.tool.submit_task.desc" },
+  { name: "get_task", desc: "mcp.tool.get_task.desc" },
+  { name: "cancel_task", desc: "mcp.tool.cancel_task.desc" },
+];
+
+const FULL_SESSION_TOOLS: ReadonlyArray<{ name: string; desc: MessageKey }> = [
+  { name: "list_sessions", desc: "mcp.tool.list_sessions.desc" },
+  { name: "continue_session", desc: "mcp.tool.continue_session.desc" },
+  { name: "generate_handoff", desc: "mcp.tool.generate_handoff.desc" },
+];
+
+const AGENT_TOOLS: ReadonlyArray<{ name: string; desc: MessageKey }> = [
+  { name: "list_workspaces", desc: "mcp.agent.tool.list_workspaces.desc" },
+  { name: "submit_task", desc: "mcp.agent.tool.submit_task.desc" },
+  { name: "get_task", desc: "mcp.agent.tool.get_task.desc" },
+];
+
+function sameIds(a: string[], b: string[]) {
+  if (a.length !== b.length) return false;
+  const left = [...a].sort();
+  const right = [...b].sort();
+  return left.every((value, index) => value === right[index]);
+}
+
 function McpSection({ config, save }: { config: Record<string, unknown>; save: SaveSection }) {
   const { t } = useI18n();
   const settings = (config.mcp ?? {}) as { localHandoff?: boolean };
-  const enabled = settings.localHandoff === true;
-  const [saving, setSaving] = useState(false);
+  const localEnabled = settings.localHandoff === true;
+  const [localSaving, setLocalSaving] = useState(false);
+  const [configSaving, setConfigSaving] = useState(false);
+  const [loadState, setLoadState] = useState<"loading" | "ready" | "error">("loading");
+  const [view, setView] = useState<DelegationView | null>(null);
+  const [workspaces, setWorkspaces] = useState<LocalWorkspace[]>([]);
+  const [workspaceIds, setWorkspaceIds] = useState<string[]>([]);
+  const [harnesses, setHarnesses] = useState<string[]>([]);
+  const [sessionWorkspaceIds, setSessionWorkspaceIds] = useState<string[]>([]);
+  const [fileUploads, setFileUploads] = useState(false);
+  const [rawToken, setRawToken] = useState<string | null>(null);
+  const [tokenCopied, setTokenCopied] = useState(false);
+  const [copied, setCopied] = useState<string | null>(null);
+  const [tab, setTab] = useState<"full" | "agent">("full");
   const [error, setError] = useState<string | null>(null);
+  const [notice, setNotice] = useState("");
   const { origin, hostname } = window.location;
   const hostPort = (config.server as { port?: number } | undefined)?.port ?? 7377;
   const localOrigin = ["127.0.0.1", "localhost", "[::1]"].includes(hostname) ? origin : `http://127.0.0.1:${hostPort}`;
-  const endpoint = `${localOrigin}/mcp/handoff`;
 
-  const saveMcp = async (checked: boolean) => {
-    setSaving(true);
+  useEffect(() => {
+    let alive = true;
+    void (async () => {
+      try {
+        const [delegation, rows] = await Promise.all([
+          get<DelegationView>("/api/mcp/delegation"),
+          get<LocalWorkspace[]>("/api/workspaces"),
+        ]);
+        if (!alive) return;
+        const local = rows.filter((workspace) => workspace.type === "local");
+        setView(delegation);
+        setWorkspaces(local);
+        setWorkspaceIds(delegation.configured
+          ? delegation.workspaceIds.filter((id) => local.some((workspace) => workspace.id === id))
+          : local.map((workspace) => workspace.id));
+        setHarnesses(delegation.configured ? delegation.harnesses : HARNESS_OPTIONS.map((entry) => entry.id));
+        setSessionWorkspaceIds(delegation.sessionWorkspaceIds.filter((id) =>
+          delegation.workspaceIds.includes(id) && local.some((workspace) => workspace.id === id)));
+        setFileUploads(delegation.fileUploads);
+        setLoadState("ready");
+      } catch (cause) {
+        if (!alive) return;
+        setError(cause instanceof Error ? cause.message : String(cause));
+        setLoadState("error");
+      }
+    })();
+    return () => { alive = false; };
+  }, []);
+
+  const dirty = view !== null && (
+    !sameIds(workspaceIds, view.workspaceIds.filter((id) => workspaces.some((workspace) => workspace.id === id))) ||
+    !sameIds(harnesses, view.harnesses) ||
+    !sameIds(sessionWorkspaceIds, view.sessionWorkspaceIds.filter((id) => workspaces.some((workspace) => workspace.id === id))) ||
+    fileUploads !== view.fileUploads
+  );
+
+  const saveLocal = async (checked: boolean) => {
+    setLocalSaving(true);
     setError(null);
+    setNotice("");
     try {
       await save({ mcp: { ...settings, localHandoff: checked } });
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : String(cause));
     } finally {
-      setSaving(false);
+      setLocalSaving(false);
     }
   };
+
+  const toggleWorkspace = (id: string, checked: boolean) => {
+    setWorkspaceIds((previous) => checked ? (previous.includes(id) ? previous : [...previous, id]) : previous.filter((value) => value !== id));
+    if (!checked) setSessionWorkspaceIds((previous) => previous.filter((value) => value !== id));
+  };
+
+  const toggleHarness = (id: string, checked: boolean) => {
+    setHarnesses((previous) => checked ? (previous.includes(id) ? previous : [...previous, id]) : previous.filter((value) => value !== id));
+  };
+
+  const toggleSessionWorkspace = (id: string, checked: boolean) => {
+    setSessionWorkspaceIds((previous) => checked ? (previous.includes(id) ? previous : [...previous, id]) : previous.filter((value) => value !== id));
+  };
+
+  const saveDelegation = async (rotate: boolean) => {
+    if (!view) return;
+    if (workspaceIds.length === 0) { setError(t("mcp.validation.workspaces")); return; }
+    if (harnesses.length === 0) { setError(t("mcp.validation.harnesses")); return; }
+    if (rotate && view.configured && !confirm(t("mcp.rotateConfirm"))) return;
+    setConfigSaving(true);
+    setError(null);
+    setNotice("");
+    try {
+      const saved = await put<DelegationView & { token?: string }>("/api/mcp/delegation", {
+        workspaceIds,
+        harnesses,
+        sessionWorkspaceIds: sessionWorkspaceIds.filter((id) => workspaceIds.includes(id)),
+        fileUploads,
+        ...(rotate ? { rotateToken: true } : {}),
+      });
+      setView(saved);
+      setWorkspaceIds(saved.workspaceIds);
+      setHarnesses(saved.harnesses);
+      setSessionWorkspaceIds(saved.sessionWorkspaceIds);
+      setFileUploads(saved.fileUploads);
+      if (saved.token) {
+        setRawToken(saved.token);
+        setTokenCopied(false);
+      }
+      setNotice(saved.token ? t("mcp.tokenGenerated") : t("mcp.saved"));
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : String(cause));
+    } finally {
+      setConfigSaving(false);
+    }
+  };
+
+  const copy = async (key: string, value: string) => {
+    if (await copyText(value)) {
+      setCopied(key);
+      window.setTimeout(() => setCopied((current) => current === key ? null : current), 1500);
+    }
+  };
+
+  const copyToken = async () => {
+    if (!rawToken) return;
+    if (await copyText(rawToken)) setTokenCopied(true);
+  };
+
+  const handoffEndpoint = `${localOrigin}/mcp/handoff`;
+  const fullEndpoint = `${localOrigin}/mcp`;
+  const agentEndpoint = `${localOrigin}/mcp/agent`;
 
   return (
     <Page title="settings.nav.mcp" description={t("settings.mcp.description")}>
-      <label className="settings-switch">
-        <input type="checkbox" checked={enabled} disabled={saving} onChange={(event) => void saveMcp(event.target.checked)} />
-        <span>{t("settings.mcp.localHandoff")}</span>
-      </label>
-      <p className="settings-hint">{t("settings.mcp.scope")}</p>
-      {enabled && <Field label={t("settings.mcp.endpoint")}><code>{endpoint}</code></Field>}
-      <AutosaveStatus dirty={false} saving={saving} hint="settings.autoLive" error={error} />
-    </Page>
-  );
-}
-
-/**
- * Notification header lines, edited as `name: value` text.
- *
- * The read gives every value as a fixed mask; sending the mask back means
- * "unchanged" (the server restores the stored value under that exact name), so
- * a masked line is passed through verbatim and any other value replaces it.
- */
-function NotificationsSection(props: { config: Record<string, unknown>; save: SaveSection }) {
-  const { t } = useI18n();
-  const raw = (props.config.notifications ?? {}) as {
-    enabled?: boolean;
-    url?: string;
-    urlSet?: boolean;
-    headers?: Record<string, string>;
-    timeoutMs?: number;
-  };
-  const initial = {
-    enabled: Boolean(raw.enabled),
-    url: "",
-    clearUrl: false,
-    headers: headerLines(raw.headers ?? {}),
-    timeout: raw.timeoutMs != null ? String(raw.timeoutMs) : "",
-  };
-  const [form, setForm] = useState(initial);
-  const [busy, setBusy] = useState(false);
-  const [formError, setFormError] = useState<string | null>(null);
-  const dirty =
-    form.enabled !== initial.enabled ||
-    form.url !== "" ||
-    form.clearUrl ||
-    form.timeout !== initial.timeout ||
-    form.headers !== initial.headers;
-
-  const save = async () => {
-    const url = form.url.trim();
-    const timeout = form.timeout.trim() ? Number(form.timeout) : undefined;
-    if (timeout !== undefined && (!Number.isSafeInteger(timeout) || timeout < 100)) {
-      setFormError(t("settings.notifications.badTimeout"));
-      return;
-    }
-    if (form.enabled && !url && (!raw.urlSet || form.clearUrl)) {
-      setFormError(t("notifications.needUrl"));
-      return;
-    }
-    setBusy(true);
-    setFormError(null);
-    try {
-      const headers = parseHeaderLines(form.headers, (line) =>
-        t("settings.notifications.badHeader", { line })
-      );
-      const saved = await props.save({
-        notifications: {
-          enabled: form.enabled,
-          ...(form.clearUrl ? { url: "" } : url ? { url } : raw.urlSet ? { url: raw.url } : {}),
-          ...(headers ? { headers } : {}),
-          ...(timeout !== undefined ? { timeoutMs: timeout } : {}),
-        },
-      });
-      const updated = saved.notifications as typeof raw | undefined;
-      setForm((current) => current === form ? {
-        enabled: Boolean(updated?.enabled),
-        url: "",
-        clearUrl: false,
-        headers: headerLines(updated?.headers ?? {}),
-        timeout: updated?.timeoutMs != null ? String(updated.timeoutMs) : "",
-      } : current);
-    } catch (e) {
-      setFormError(e instanceof Error ? e.message : String(e));
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  useAutosave(dirty ? JSON.stringify(form) : null, busy, () => void save());
-
-  return (
-    <Page title="settings.nav.notifications" description={t("notifications.description")}>
-      <label className="settings-switch">
-        <input type="checkbox" checked={form.enabled} onChange={(e) => setForm({ ...form, enabled: e.target.checked })} />
-        <span>{t("notifications.enabled")}</span>
-      </label>
-
-      <Field label={t("notifications.url")}>
-        <input
-          className="mono"
-          value={form.url}
-          placeholder={
-            raw.urlSet && !form.clearUrl
-              ? t("notifications.url.masked", { masked: raw.url ?? "" })
-              : t("notifications.url.placeholder")
-          }
-          onChange={(e) => setForm({ ...form, url: e.target.value, clearUrl: false })}
-        />
-      </Field>
-      <div className="settings-inline-actions">
-        <span className="settings-hint">
-          {raw.urlSet && !form.clearUrl
-            ? t("notifications.url.masked", { masked: raw.url ?? "" })
-            : t("notifications.url.unset")}
-        </span>
-        {raw.urlSet && !form.clearUrl && (
-          <button className="btn-outline" onClick={() => setForm({ ...form, enabled: false, url: "", clearUrl: true })}>
-            {t("notifications.clear")}
-          </button>
-        )}
+      <div className="mcp-overview">
+        <span><b>2</b> {t("mcp.overview.entries")}</span>
+        <span><b>3</b> {t("mcp.overview.paths")}</span>
+        <span><b>11</b> {t("mcp.overview.tools")}</span>
+        <span><b>1</b> {t("mcp.overview.token")}</span>
       </div>
-      <div className="settings-hint">{t("notifications.url.hint")}</div>
 
-      <Field label={t("notifications.headers")}>
-        <textarea
-          rows={3}
-          className="mono"
-          value={form.headers}
-          onChange={(e) => setForm({ ...form, headers: e.target.value })}
-        />
-      </Field>
-      <div className="settings-hint">{t("notifications.headers.hint")}</div>
+      <ErrorBox message={error} />
+      {notice && <p role="status" className="settings-hint mcp-notice">{notice}</p>}
 
-      <Field label={t("notifications.timeout")}>
-        <input
-          className="mono"
-          value={form.timeout}
-          placeholder="5000"
-          inputMode="numeric"
-          onChange={(e) => setForm({ ...form, timeout: e.target.value })}
-        />
-      </Field>
+      <div className={`mcp-card${localEnabled ? "" : " is-off"}`}>
+        <div className="mcp-card-head">
+          <div className="mcp-title-group">
+            <div className="mcp-card-title">
+              {t("mcp.localTitle")}
+              <span className={`mcp-badge${localEnabled ? " ok" : ""}`}>{localEnabled ? t("mcp.localRunning") : t("mcp.localStopped")}</span>
+              <span className="mcp-badge">{t("mcp.localLoopback")}</span>
+            </div>
+            <div className="mcp-card-path">{t("mcp.localPath")}</div>
+          </div>
+        </div>
+        <div className="mcp-card-body">
+          <label className="settings-switch mcp-local-switch">
+            <input type="checkbox" checked={localEnabled} disabled={localSaving} onChange={(event) => void saveLocal(event.target.checked)} />
+            <span>{t("settings.mcp.localHandoff")}</span>
+          </label>
+          <p className="mcp-hint">{t("mcp.localHint")}</p>
+          {localEnabled ? (
+            <div className="mcp-dynamic">
+              <div className="mcp-endpoint">
+                <code>{handoffEndpoint}</code>
+                <button className="mcp-copy" type="button" onClick={() => void copy("handoff", handoffEndpoint)}>
+                  {copied === "handoff" ? t("mcp.copied") : t("mcp.copy")}
+                </button>
+              </div>
+              <div className="mcp-tools">
+                <div className="mcp-tools-head"><span>{t("mcp.toolsProvided")}</span><span className="mcp-count">{t("mcp.count", { n: LOCAL_HANDOFF_TOOLS.length })}</span></div>
+                {LOCAL_HANDOFF_TOOLS.map((tool) => (
+                  <div className="mcp-tool" key={tool.name}>
+                    <div className="mcp-tool-name">{tool.name}</div>
+                    <div className="mcp-tool-desc">{t(tool.desc)}</div>
+                  </div>
+                ))}
+              </div>
+            </div>
+          ) : (
+            <div className="mcp-off-note">{t("mcp.offNote")}</div>
+          )}
+        </div>
+      </div>
 
-      <AutosaveStatus dirty={dirty} saving={busy} hint="settings.autoNextTask" error={formError} retry={() => void save()} />
+      <div className="mcp-card">
+        <div className="mcp-card-head">
+          <div className="mcp-title-group">
+            <div className="mcp-card-title">
+              {t("mcp.tokenCardTitle")}
+              <span className="mcp-badge ok">{t("mcp.sharedToken")}</span>
+              <span className="mcp-badge warn">{t("mcp.restartBadge")}</span>
+            </div>
+            <div className="mcp-card-path">{t("mcp.tokenCardPath")}</div>
+          </div>
+        </div>
+        <div className="mcp-card-body">
+          <p className="mcp-hint">{t("mcp.tokenCardHint")}</p>
+          <div className="mcp-seg" role="group" aria-label={t("mcp.viewLabel")}>
+            <button className="mcp-seg-btn" type="button" aria-pressed={tab === "full"} onClick={() => setTab("full")}>
+              <span className="mcp-seg-title">{t("mcp.fullTab")} <code>/mcp</code></span>
+              <span className="mcp-seg-meta">{t("mcp.fullMeta")}</span>
+            </button>
+            <button className="mcp-seg-btn" type="button" aria-pressed={tab === "agent"} onClick={() => setTab("agent")}>
+              <span className="mcp-seg-title">{t("mcp.agentTab")} <code>/mcp/agent</code></span>
+              <span className="mcp-seg-meta">{t("mcp.agentMeta")}</span>
+            </button>
+          </div>
+
+          {tab === "full" ? (
+            <div className="mcp-view">
+              <p className="mcp-hint">{t("mcp.fullHint")}</p>
+              <div className="mcp-endpoint">
+                <code>{fullEndpoint}</code>
+                <button className="mcp-copy" type="button" onClick={() => void copy("full", fullEndpoint)}>
+                  {copied === "full" ? t("mcp.copied") : t("mcp.copy")}
+                </button>
+              </div>
+              <div className="mcp-tools">
+                <div className="mcp-tools-head"><span>{t("mcp.group.base")}</span><span className="mcp-count">{t("mcp.count", { n: FULL_BASE_TOOLS.length })}</span></div>
+                {FULL_BASE_TOOLS.map((tool) => (
+                  <div className="mcp-tool" key={tool.name}>
+                    <div className="mcp-tool-name">{tool.name}</div>
+                    <div className="mcp-tool-desc">{t(tool.desc)}</div>
+                  </div>
+                ))}
+              </div>
+              <div className="mcp-tools">
+                <div className="mcp-tools-head"><span>{t("mcp.group.session")}</span><span className="mcp-count">{t("mcp.count", { n: FULL_SESSION_TOOLS.length })}</span></div>
+                {FULL_SESSION_TOOLS.map((tool) => (
+                  <div className="mcp-tool" key={tool.name}>
+                    <div className="mcp-tool-name">{tool.name}</div>
+                    <div className="mcp-tool-desc">{t(tool.desc)}</div>
+                  </div>
+                ))}
+              </div>
+              <div className="mcp-tools">
+                <div className="mcp-tools-head"><span>{t("mcp.group.optional")}</span><span className="mcp-count">{t("mcp.count", { n: 2 })}</span></div>
+                <div className="mcp-tool">
+                  <div className="mcp-tool-name">submit_confirmed_task <span className="mcp-tool-tag">Elicitation</span></div>
+                  <div className="mcp-tool-desc">{t("mcp.tool.submit_confirmed_task.desc")}</div>
+                </div>
+                <div className="mcp-tool">
+                  <div className="mcp-tool-name">stage_attachment <span className="mcp-tool-tag">fileUploads</span></div>
+                  <div className="mcp-tool-desc">{t("mcp.tool.stage_attachment.desc")}</div>
+                </div>
+              </div>
+            </div>
+          ) : (
+            <div className="mcp-view">
+              <p className="mcp-hint">{t("mcp.agentHint")}</p>
+              <div className="mcp-endpoint">
+                <code>{agentEndpoint}</code>
+                <button className="mcp-copy" type="button" onClick={() => void copy("agent", agentEndpoint)}>
+                  {copied === "agent" ? t("mcp.copied") : t("mcp.copy")}
+                </button>
+              </div>
+              <div className="mcp-tools">
+                <div className="mcp-tools-head"><span>{t("mcp.agentGroup")}</span><span className="mcp-count">{t("mcp.count", { n: AGENT_TOOLS.length })}</span></div>
+                {AGENT_TOOLS.map((tool) => (
+                  <div className="mcp-tool" key={tool.name}>
+                    <div className="mcp-tool-name">{tool.name}</div>
+                    <div className="mcp-tool-desc">{t(tool.desc)}</div>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+
+          {loadState === "loading" && <div className="mcp-config"><p className="mcp-hint" role="status">{t("mcp.loading")}</p></div>}
+          {loadState === "error" && <div className="mcp-config"><ErrorBox message={error} /></div>}
+          {loadState === "ready" && view && (
+            <div className="mcp-config">
+              <div className="mcp-config-head">
+                <div className="mcp-config-title">{t("mcp.configTitle")}</div>
+                <span className="mcp-config-sub">{t("mcp.configSub")}</span>
+              </div>
+              <div className="mcp-config-panel">
+                <div className="mcp-field-row">
+                  <div className="mcp-field-title">{t("mcp.accessToken")}</div>
+                  <div className="mcp-token-row">
+                    <span className={`mcp-badge${view.configured ? " ok" : ""}`}>{view.configured ? t("mcp.configured") : t("mcp.notConfigured")}</span>
+                    {view.tokenSha256 && (
+                      <span className="mcp-token-meta">
+                        {t("mcp.savedHash")} <code>sha256:{view.tokenSha256.slice(0, 8)}…{view.tokenSha256.slice(-4)}</code>
+                      </span>
+                    )}
+                    <button className="mcp-copy primary" type="button" disabled={configSaving} onClick={() => void saveDelegation(true)}>
+                      {view.configured ? t("mcp.rotateToken") : t("mcp.generateToken")}
+                    </button>
+                  </div>
+                  <p className="mcp-field-hint mcp-field-hint-top">{t("mcp.tokenHint")}</p>
+                  {rawToken && (
+                    <div className="mcp-token-reveal">
+                      <div className="mcp-reveal-title">{t("mcp.tokenOnce")} <span className="mcp-badge">{t("mcp.onceBadge")}</span></div>
+                      <div className="mcp-endpoint">
+                        <code>{rawToken}</code>
+                        <button className="mcp-copy" type="button" onClick={() => void copyToken()}>
+                          {tokenCopied ? t("mcp.copied") : t("mcp.copyToken")}
+                        </button>
+                      </div>
+                      <p className="mcp-reveal-warn">{t("mcp.tokenWarn")}</p>
+                      <div className="mcp-reveal-actions">
+                        <button className="mcp-copy" type="button" onClick={() => { setRawToken(null); setTokenCopied(false); }}>{t("mcp.dismissToken")}</button>
+                      </div>
+                    </div>
+                  )}
+                </div>
+
+                <div className="mcp-config-grid">
+                  <div className="mcp-field">
+                    <div className="mcp-field-title">{t("mcp.workspacesTitle")}</div>
+                    <p className="mcp-field-hint">{t("mcp.workspacesHint")}</p>
+                    <div className="mcp-checks col">
+                      {workspaces.length === 0 && <p className="mcp-hint">{t("mcp.noWorkspaces")}</p>}
+                      {workspaces.map((workspace) => (
+                        <label className="mcp-check" key={workspace.id}>
+                          <input type="checkbox" checked={workspaceIds.includes(workspace.id)} onChange={(event) => toggleWorkspace(workspace.id, event.target.checked)} />
+                          <span><code>{workspace.id}</code><small>{workspace.name}</small></span>
+                        </label>
+                      ))}
+                    </div>
+                  </div>
+
+                  <div className="mcp-field">
+                    <div className="mcp-field-title">{t("mcp.harnessesTitle")}</div>
+                    <p className="mcp-field-hint">{t("mcp.harnessesHint")}</p>
+                    <div className="mcp-checks col">
+                      {HARNESS_OPTIONS.map((harness) => (
+                        <label className="mcp-check" key={harness.id}>
+                          <input type="checkbox" checked={harnesses.includes(harness.id)} onChange={(event) => toggleHarness(harness.id, event.target.checked)} />
+                          <span><code>{harness.id}</code><small>{harness.label}</small></span>
+                        </label>
+                      ))}
+                    </div>
+                  </div>
+
+                  <div className="mcp-field full">
+                    <div className="mcp-field-title">{t("mcp.sessionTitle")}</div>
+                    <p className="mcp-field-hint">{t("mcp.sessionHint")}</p>
+                    <div className="mcp-checks col">
+                      {workspaces.map((workspace) => {
+                        const allowed = workspaceIds.includes(workspace.id);
+                        return (
+                          <label className={`mcp-check${allowed ? "" : " is-disabled"}`} key={workspace.id}>
+                            <input type="checkbox" checked={allowed && sessionWorkspaceIds.includes(workspace.id)} disabled={!allowed}
+                              onChange={(event) => toggleSessionWorkspace(workspace.id, event.target.checked)} />
+                            <span><code>{workspace.id}</code><small>{workspace.name} · {t("mcp.sessionSuffix")}</small></span>
+                          </label>
+                        );
+                      })}
+                    </div>
+                  </div>
+
+                  <div className="mcp-field full">
+                    <div className="mcp-field-title">{t("mcp.optionalTitle")}</div>
+                    <div className="mcp-checks inline">
+                      <label className="mcp-check">
+                        <input type="checkbox" checked={fileUploads} onChange={(event) => setFileUploads(event.target.checked)} />
+                        <span><code>fileUploads</code> {t("mcp.fileUploadsLabel")}</span>
+                      </label>
+                    </div>
+                  </div>
+                </div>
+
+                <div className="mcp-config-actions">
+                  <button className="mcp-copy primary" type="button" disabled={configSaving || (!dirty && view.configured)} onClick={() => void saveDelegation(false)}>
+                    {t("mcp.saveConfig")}
+                  </button>
+                  {configSaving && <span className="mcp-hint" role="status">{t("settings.saving")}</span>}
+                </div>
+
+                <div className="mcp-restart-note">
+                  <span>{view.restartRequired ? t("mcp.restartPending") : t("mcp.restartNote")}</span>
+                </div>
+              </div>
+            </div>
+          )}
+        </div>
+      </div>
     </Page>
   );
 }
 
-function headerLines(headers: Record<string, string>): string {
-  return Object.entries(headers)
-    .map(([name, value]) => `${name}: ${value}`)
-    .join("\n");
-}
-
-/**
- * Parses `name: value` lines; `null` when there are none (nothing to send).
- *
- * The message for a malformed line comes from the caller's dictionary rather
- * than a module-level variable assigned during render: a module `let` written on
- * every render keeps whichever language rendered last, so a second form (or the
- * English copy) reported the other language's wording.
- */
-function parseHeaderLines(text: string, badLine: (line: string) => string): Record<string, string> | null {
-  const entries = text
-    .split("\n")
-    .map((line) => line.trim())
-    .filter(Boolean)
-    .map((line) => {
-      const at = line.indexOf(":");
-      if (at < 0) throw new Error(badLine(line));
-      return [line.slice(0, at).trim(), line.slice(at + 1).trim()];
-    });
-  return entries.length > 0 ? Object.fromEntries(entries) : null;
-}
-
-/** Read-only facts: where things live, and the environment variables that override them. */
 function AboutSection({ config }: { config: Record<string, unknown> }) {
   const { t } = useI18n();
   const envRows: Array<[string, MessageKey]> = [
@@ -613,14 +836,18 @@ function AboutSection({ config }: { config: Record<string, unknown> }) {
     ["AGENTFABRIC_WEB_DIR", "settings.env.webDir"],
   ];
   const server = (config.server ?? {}) as { host?: string; port?: number };
+  const dir = (config as { dataDir?: string }).dataDir;
   return (
     <Page title="settings.nav.about">
       <dl className="settings-facts">
         <dt>{t("general.server")}</dt>
         <dd className="mono">http://{server.host ?? "127.0.0.1"}:{server.port ?? "7377"}</dd>
+        <dt>{t("general.dataDir")}</dt>
+        <dd className="mono">{dir ?? "~/.fabric"}</dd>
         <dt>{t("general.version")}</dt>
-        <dd className="mono">0.1.0</dd>
+        <dd className="mono">0.2.0</dd>
       </dl>
+      <div className="settings-hint settings-about-hint">{t("general.loopback")}</div>
       <h3 className="settings-subtitle">{t("general.env")}</h3>
       <table className="settings-env">
         <tbody>
